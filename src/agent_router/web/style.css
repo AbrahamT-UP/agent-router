@@ -421,6 +421,57 @@ button:focus-visible{outline-offset:1px}
 .task-btn.danger:hover{border-color:rgba(255,138,138,.55);background:rgba(255,138,138,.08)}
 .task-dot.is-error{background:var(--red);box-shadow:0 0 0 3px rgba(255,138,138,.14)}
 .task-dot.is-stopped{background:#8b9a92}
+.task-dot.is-queued{background:#8fb7e8;box-shadow:0 0 0 3px rgba(143,183,232,.12)}
+
+/* T8：任务总览列表 */
+.task-overview{display:flex;flex-direction:column;gap:7px}
+.task-overview-head{display:flex;align-items:center;gap:6px}
+.task-overview-list{
+  list-style:none;margin:0;padding:0;
+  display:flex;flex-direction:column;gap:6px;
+}
+.task-overview-item{
+  position:relative;
+  border:1px solid #202725;border-radius:8px;
+  background:#0f1312;
+  transition:border-color .15s,background .15s;
+}
+.task-overview-item:hover{border-color:#2c3a33;background:#121715}
+.task-overview-item.is-selected{border-color:rgba(127,240,171,.28);background:rgba(127,240,171,.05)}
+.task-overview-main{
+  display:block;width:100%;padding:8px 9px 7px;
+  border:0;background:transparent;text-align:left;cursor:pointer;min-width:0;
+}
+.task-overview-line{display:flex;align-items:center;gap:7px;min-width:0}
+.task-overview-title{
+  flex:1;min-width:0;font-size:11.5px;font-weight:600;color:#c8d5cd;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.task-overview-status{
+  flex:0 0 auto;font-size:9.5px;color:#7d9187;
+  border:1px solid #26312c;border-radius:99px;padding:0 6px;line-height:1.6;
+}
+.task-overview-meta{
+  display:flex;flex-wrap:wrap;gap:2px 9px;margin-top:4px;
+  font-family:var(--mono);font-size:9.5px;color:#66776e;
+  overflow-wrap:anywhere;
+}
+.task-conflict{
+  margin:0 9px 8px;padding:5px 7px;
+  border:1px solid rgba(255,210,63,.22);border-radius:6px;
+  background:rgba(255,210,63,.06);
+  font-size:10px;line-height:1.55;color:#f0d98a;
+  overflow-wrap:anywhere;
+}
+.task-cancel-btn{
+  position:absolute;right:7px;bottom:7px;
+  height:21px;padding:0 8px;
+  border:1px solid rgba(255,138,138,.3);border-radius:5px;
+  background:#121815;color:#ffb0b0;
+  font-size:10px;line-height:1;cursor:pointer;
+}
+.task-cancel-btn:hover{border-color:rgba(255,138,138,.55);background:rgba(255,138,138,.08)}
+.task-overview-item.has-cancel .task-overview-main{padding-right:52px}
 .step{padding:0;overflow:hidden}
 .step-head{
   width:100%;display:flex;align-items:flex-start;gap:9px;

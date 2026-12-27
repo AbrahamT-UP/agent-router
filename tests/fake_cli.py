@@ -3,12 +3,15 @@
 按任务文本里的关键字选场景：
 - 含「慢」：打印一步后长时间 sleep（测停止 / 超时）
 - 含「失败」：打印两步后以退出码 3 结束
+- 含「写文件 <相对路径>」：在当前工作目录写文件，可再带「睡<秒数>」延时（测并行/工作区）
 - 其它：完整走一遍工具调用、结果、最终答复和用量
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 import time
 
@@ -81,6 +84,74 @@ def main() -> int:
             }
         )
         sys.exit(3)
+
+    # T8：并行/工作区测试用——提示里写「写文件 <相对路径>」就在当前工作目录写文件，
+    # 可再带「睡<秒数>」让任务多跑一会儿，方便验证并发与排队。
+    write_match = re.search(r"写文件\s+([A-Za-z0-9_.\-/]+)", prompt)
+    if write_match:
+        rel = write_match.group(1)
+        target = os.path.join(os.getcwd(), rel)
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(prompt + "\n")
+        emit(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tool_write",
+                            "name": "Write",
+                            "input": {"file_path": rel},
+                        }
+                    ],
+                },
+            }
+        )
+        emit(
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tool_write",
+                            "content": "已写入 " + rel,
+                        }
+                    ],
+                },
+            }
+        )
+        sleep_match = re.search(r"睡\s*([0-9]+(?:\.[0-9]+)?)", prompt)
+        if sleep_match:
+            time.sleep(float(sleep_match.group(1)))
+        emit(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "写好了：" + rel}],
+                },
+            }
+        )
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "写好了：" + rel,
+                "total_cost_usd": 0.001,
+                "num_turns": 1,
+                "duration_ms": 50,
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }
+        )
+        return 0
 
     long_command = "pytest -q " + ("x" * 120)
     emit(

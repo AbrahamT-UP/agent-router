@@ -141,6 +141,14 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_steps_task ON steps(task_id, idx, id);
         """,
     ),
+    (
+        4,
+        """
+        -- T8：多任务并行：原目录、改动文件列表（工作副本路径仍存 workdir）
+        ALTER TABLE tasks ADD COLUMN base_dir TEXT NOT NULL DEFAULT '';
+        ALTER TABLE tasks ADD COLUMN changed_files TEXT NOT NULL DEFAULT '[]';
+        """,
+    ),
 ]
 
 
@@ -344,16 +352,19 @@ def create_task(
     branch: str = "",
     meta: dict | None = None,
     mode: str = "readonly",
+    base_dir: str | None = None,
 ) -> str:
     tid = new_id("t_")
     ts = now_ms()
+    # base_dir 存用户原目录；没单独给就沿用 workdir（兼容老调用）
+    original_dir = workdir if base_dir is None else base_dir
     with conn:
         conn.execute(
-            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta, base_dir, changed_files)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 tid, session_id, title, prompt, "queued", workdir, branch, cli, model, mode,
-                ts, json.dumps(meta or {}, ensure_ascii=False),
+                ts, json.dumps(meta or {}, ensure_ascii=False), original_dir, "[]",
             ),
         )
     return tid
@@ -366,7 +377,7 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
         "started_at", "finished_at", "error", "meta", "session_id",
         "mode", "final_answer", "exit_code", "duration_ms",
         "tokens_in", "tokens_out", "cached_tokens", "cost_usd", "num_turns",
-        "assistant_message_id",
+        "assistant_message_id", "base_dir", "changed_files",
     }
     bad = set(fields) - allowed
     if bad:
@@ -375,6 +386,10 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
         raise ValueError(f"状态不对：{fields['status']}")
     if "meta" in fields and not isinstance(fields["meta"], str):
         fields["meta"] = json.dumps(fields["meta"], ensure_ascii=False)
+    if "changed_files" in fields and not isinstance(fields["changed_files"], str):
+        fields["changed_files"] = json.dumps(
+            list(fields["changed_files"] or []), ensure_ascii=False
+        )
     if not fields:
         return
     cols = ", ".join(f"{k}=?" for k in fields)
@@ -382,13 +397,26 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
         conn.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
 
 
+def _parse_task_row(row) -> dict:
+    d = dict(row)
+    d["meta"] = json.loads(d["meta"] or "{}")
+    raw_files = d.get("changed_files")
+    if isinstance(raw_files, str):
+        try:
+            files = json.loads(raw_files or "[]")
+        except (TypeError, ValueError):
+            files = []
+        d["changed_files"] = files if isinstance(files, list) else []
+    elif raw_files is None:
+        d["changed_files"] = []
+    return d
+
+
 def get_task(conn: sqlite3.Connection, task_id: str) -> dict | None:
     row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
         return None
-    d = dict(row)
-    d["meta"] = json.loads(d["meta"] or "{}")
-    return d
+    return _parse_task_row(row)
 
 
 def list_tasks(conn: sqlite3.Connection, session_id: str | None = None, status: str | None = None) -> list[dict]:
@@ -403,12 +431,7 @@ def list_tasks(conn: sqlite3.Connection, session_id: str | None = None, status: 
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY created_at DESC"
-    out = []
-    for r in conn.execute(sql, args):
-        d = dict(r)
-        d["meta"] = json.loads(d["meta"] or "{}")
-        out.append(d)
-    return out
+    return [_parse_task_row(r) for r in conn.execute(sql, args)]
 
 
 def add_task_event(conn: sqlite3.Connection, task_id: str, kind: str, data: dict | None = None) -> int:

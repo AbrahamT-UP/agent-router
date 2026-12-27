@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config as cfgmod
-from . import db, runner
+from . import db, runner, workspace
 
 # 权限模式：对外接受中文或英文，内部统一成这两个值
 MODE_READONLY = "readonly"
@@ -51,6 +52,8 @@ STATUS_LABELS = {
 
 # 默认超时（秒），配置读取失败时兜底用
 DEFAULT_TIMEOUT_SECONDS = 1800.0
+# 默认同时跑的任务数上限
+DEFAULT_MAX_WORKERS = 3
 # 参数要点最多显示多少字、工具输出摘要最多显示多少字
 PARAM_LIMIT = 80
 SUMMARY_LIMIT = 200
@@ -96,8 +99,20 @@ class TaskHandle:
     thread: threading.Thread | None = None
 
 
+@dataclass
+class _PendingTask:
+    """排队等空位的任务（还没起线程/子进程）。"""
+
+    db_path: str
+    task_id: str
+    timeout: object = None
+    on_finish: object = None
+
+
 _active: dict[str, TaskHandle] = {}
-_active_lock = threading.Lock()
+_pending: list[_PendingTask] = []
+# 同一把可重入锁保护「正在跑」和「排队」两份登记表
+_active_lock = threading.RLock()
 
 
 def _register_handle(handle: TaskHandle) -> None:
@@ -119,6 +134,65 @@ def get_handle(task_id: str) -> TaskHandle | None:
 def active_task_ids() -> list[str]:
     with _active_lock:
         return list(_active.keys())
+
+
+def queued_task_ids() -> list[str]:
+    """当前排队中的任务 id（先来先跑的顺序）。"""
+    with _active_lock:
+        return [item.task_id for item in _pending]
+
+
+def _get_max_workers() -> int:
+    """并发上限：环境变量优先，其次配置 tasks.max_workers，默认 3。"""
+    env_val = (os.environ.get("AGENT_ROUTER_MAX_WORKERS") or "").strip()
+    if env_val:
+        try:
+            value = int(env_val)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    try:
+        cfg = cfgmod.load_config()
+        value = int(cfg.get("tasks", {}).get("max_workers", DEFAULT_MAX_WORKERS))
+        if value > 0:
+            return value
+    except Exception:
+        pass
+    return DEFAULT_MAX_WORKERS
+
+
+def _dispatch_locked() -> None:
+    """在锁里按先来先跑从队列取任务，直到并发上限。调用方须持有 _active_lock。"""
+    limit = _get_max_workers()
+    while _pending and len(_active) < limit:
+        item = _pending.pop(0)
+        # 任务可能在建线程前就被标成已停止，跳过
+        try:
+            conn = _open(item.db_path)
+            try:
+                task = db.get_task(conn, item.task_id)
+            finally:
+                conn.close()
+            if not task or task.get("status") != "queued":
+                continue
+        except Exception:
+            pass
+        handle = TaskHandle(task_id=item.task_id)
+        _active[handle.task_id] = handle
+        thread = threading.Thread(
+            target=_run_task,
+            args=(item.db_path, item.task_id, handle, item.timeout, item.on_finish),
+            name=f"task-{item.task_id}",
+            daemon=True,
+        )
+        handle.thread = thread
+        thread.start()
+
+
+def _dispatch() -> None:
+    with _active_lock:
+        _dispatch_locked()
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +585,26 @@ def _task_env() -> dict | None:
     return None
 
 
+def default_base_dir() -> str:
+    """没指定任务目录时用的默认目录（配置 dirs.work_dir）。"""
+    try:
+        cfg = cfgmod.load_config()
+        raw = str(cfg.get("dirs", {}).get("work_dir") or "").strip()
+        if raw:
+            return str(Path(raw).expanduser())
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_base_dir(workdir: str = "") -> str:
+    """把任务的原目录整理好：指定了就展开 ~，没指定用默认工作目录。"""
+    raw = (workdir or "").strip()
+    if raw:
+        return str(Path(raw).expanduser())
+    return default_base_dir()
+
+
 def prepare_task(
     db_path,
     prompt: str,
@@ -522,11 +616,13 @@ def prepare_task(
     workdir: str = "",
     meta: dict | None = None,
     model: str = "",
+    base_dir: str | None = None,
 ) -> str:
     """只建任务记录（queued），不启动线程；返回新任务 id。"""
     normalized = normalize_mode(mode)
     effective_cli = (cli or "claude").strip() or "claude"
     task_title = title or _preview(prompt, 40)
+    original_dir = resolve_base_dir(base_dir if base_dir is not None else workdir)
     conn = _open(db_path)
     try:
         return db.create_task(
@@ -534,7 +630,8 @@ def prepare_task(
             prompt,
             title=task_title,
             session_id=session_id,
-            workdir=workdir or "",
+            workdir=original_dir,
+            base_dir=original_dir,
             cli=effective_cli,
             model=model or "",
             meta=meta or {},
@@ -564,19 +661,18 @@ def _make_parser_callbacks(db_path, task_id):
     return on_step, on_step_update
 
 
-def launch_task(db_path, task_id: str, *, timeout=None, on_finish=None) -> TaskHandle:
-    """起后台线程跑一个已建好的任务。"""
-    handle = TaskHandle(task_id=task_id)
-    _register_handle(handle)
-    thread = threading.Thread(
-        target=_run_task,
-        args=(db_path, task_id, handle, timeout, on_finish),
-        name=f"task-{task_id}",
-        daemon=True,
+def launch_task(db_path, task_id: str, *, timeout=None, on_finish=None) -> TaskHandle | None:
+    """让任务进入调度：有空位就立即起线程，满了就留在排队中（先来先跑）。"""
+    item = _PendingTask(
+        db_path=db_path,
+        task_id=task_id,
+        timeout=timeout,
+        on_finish=on_finish,
     )
-    handle.thread = thread
-    thread.start()
-    return handle
+    with _active_lock:
+        _pending.append(item)
+        _dispatch_locked()
+        return _active.get(task_id)
 
 
 def start_task(
@@ -591,8 +687,9 @@ def start_task(
     meta: dict | None = None,
     timeout=None,
     on_finish=None,
+    base_dir: str | None = None,
 ) -> str:
-    """建任务并起后台线程，返回任务 id。"""
+    """建任务并交给调度器，返回任务 id。"""
     tid = prepare_task(
         db_path,
         prompt,
@@ -601,6 +698,7 @@ def start_task(
         mode=mode,
         title=title,
         workdir=workdir,
+        base_dir=base_dir,
         meta=meta,
     )
     launch_task(db_path, tid, timeout=timeout, on_finish=on_finish)
@@ -608,12 +706,15 @@ def start_task(
 
 
 def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> None:
-    """任务线程主体：起子进程、解析流、落库、回调。"""
+    """任务线程主体：建工作副本、起子进程、解析流、落库、回调。"""
     try:
         conn = _open(db_path)
         try:
             task = db.get_task(conn, task_id)
             if not task:
+                return
+            # 排队期间被取消/删除的任务不再启动
+            if task.get("status") != "queued":
                 return
             db.update_task(conn, task_id, status="running", started_at=db.now_ms(), error="")
         finally:
@@ -622,7 +723,8 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         prompt = task["prompt"]
         cli = task.get("cli") or "claude"
         mode = task.get("mode") or MODE_READONLY
-        workdir = task.get("workdir") or None
+        raw_base = (task.get("base_dir") or task.get("workdir") or "").strip()
+        base_dir = str(Path(raw_base).expanduser()) if raw_base else ""
 
         timeout_seconds = _load_timeout(timeout)
 
@@ -636,12 +738,48 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
 
         parser: StreamParser | None = None
         is_stream = False
-        try:
-            argv, is_stream = build_command(cli, prompt, mode)
-        except Exception as exc:
-            status = "failed"
-            error = str(exc)
-            argv = None
+        workspace_kind = ""
+        base_commit = ""
+        actual_workdir: str | None = None
+        run_allowed = True
+
+        # 有原目录就在独立工作副本里跑；目录不存在（例如旧测试没传目录）沿用空 cwd
+        if base_dir and Path(base_dir).is_dir():
+            try:
+                info = workspace.prepare_workspace(base_dir, task_id)
+            except Exception as exc:
+                status = "failed"
+                error = str(exc)
+                run_allowed = False
+            else:
+                workspace_kind = info.get("kind") or ""
+                base_commit = info.get("base_commit") or ""
+                actual_workdir = info.get("workdir") or base_dir
+                meta = dict(task.get("meta") or {})
+                meta["workspace_kind"] = workspace_kind
+                if base_commit:
+                    meta["base_commit"] = base_commit
+                conn = _open(db_path)
+                try:
+                    db.update_task(
+                        conn,
+                        task_id,
+                        workdir=actual_workdir,
+                        base_dir=base_dir,
+                        branch=info.get("branch") or task.get("branch") or "",
+                        meta=meta,
+                    )
+                finally:
+                    conn.close()
+
+        argv = None
+        if run_allowed:
+            try:
+                argv, is_stream = build_command(cli, prompt, mode)
+            except Exception as exc:
+                status = "failed"
+                error = str(exc)
+                argv = None
 
         if argv is not None:
             if is_stream:
@@ -663,7 +801,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
             try:
                 res = runner.run_process(
                     argv,
-                    cwd=workdir,
+                    cwd=actual_workdir,
                     env=_task_env(),
                     timeout=timeout_seconds,
                     on_line=on_line,
@@ -721,6 +859,19 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     # 非 stream-json 的 CLI：整段输出当最终答复
                     answer = res.output.strip()
 
+        # 任务结束后算出改过哪些文件，存进任务记录
+        changed: list[str] = []
+        if workspace_kind and actual_workdir:
+            try:
+                changed = workspace.changed_files(
+                    workspace_kind,
+                    actual_workdir,
+                    base_dir,
+                    base_commit,
+                )
+            except Exception:
+                changed = []
+
         conn = _open(db_path)
         try:
             db.update_task(
@@ -737,6 +888,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 cached_tokens=cached_tokens,
                 cost_usd=cost_usd,
                 num_turns=num_turns,
+                changed_files=changed,
             )
             final_task = db.get_task(conn, task_id)
         finally:
@@ -749,10 +901,49 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 pass
     finally:
         _unregister_handle(handle)
+        _dispatch()
+
+
+def _mark_task_cancelled(db_path, task_id: str) -> dict | None:
+    if db_path is None:
+        return None
+    conn = _open(db_path)
+    try:
+        task = db.get_task(conn, task_id)
+        if task and task.get("status") in ("queued", "running"):
+            db.update_task(
+                conn,
+                task_id,
+                status="cancelled",
+                finished_at=db.now_ms(),
+                error="任务已停止",
+            )
+            task = db.get_task(conn, task_id)
+        return task
+    finally:
+        conn.close()
 
 
 def stop_task(task_id: str, db_path=None, wait: float = 10.0) -> dict | None:
-    """停止任务：整组终止子进程；已停止但没登记的运行中任务也会标成已停止。"""
+    """停止任务：排队中的直接从队列撤掉；跑着的整组终止子进程。"""
+    queued_item = None
+    with _active_lock:
+        for i, item in enumerate(_pending):
+            if item.task_id == task_id:
+                queued_item = _pending.pop(i)
+                break
+    if queued_item is not None:
+        target_db = db_path if db_path is not None else queued_item.db_path
+        final_task = _mark_task_cancelled(target_db, task_id)
+        if final_task is not None and queued_item.on_finish is not None:
+            try:
+                queued_item.on_finish(final_task)
+            except Exception:
+                pass
+        if db_path is None:
+            return None
+        return final_task
+
     handle = get_handle(task_id)
     if handle is not None:
         handle.stop_event.set()
@@ -768,21 +959,14 @@ def stop_task(task_id: str, db_path=None, wait: float = 10.0) -> dict | None:
             thread.join(timeout=wait)
     if db_path is None:
         return None
-    conn = _open(db_path)
-    try:
-        task = db.get_task(conn, task_id)
-        if task and handle is None and task.get("status") in ("queued", "running"):
-            db.update_task(
-                conn,
-                task_id,
-                status="cancelled",
-                finished_at=db.now_ms(),
-                error="任务已停止",
-            )
+    task = _mark_task_cancelled(db_path, task_id) if handle is None else None
+    if task is None:
+        conn = _open(db_path)
+        try:
             task = db.get_task(conn, task_id)
-        return task
-    finally:
-        conn.close()
+        finally:
+            conn.close()
+    return task
 
 
 def retry_task(
@@ -800,12 +984,14 @@ def retry_task(
             return None
         meta = dict(old.get("meta") or {})
         meta["retry_of"] = task_id
+        original_dir = old.get("base_dir") or old.get("workdir") or ""
         new_id = db.create_task(
             conn,
             old.get("prompt") or "",
             title=old.get("title") or "",
             session_id=old.get("session_id"),
-            workdir=old.get("workdir") or "",
+            workdir=original_dir,
+            base_dir=original_dir,
             cli=old.get("cli") or "claude",
             model=old.get("model") or "",
             meta=meta,

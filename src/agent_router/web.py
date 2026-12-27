@@ -16,9 +16,10 @@ T6 会话接口（全部 JSON，只监听本机 127.0.0.1）：
 
 T7 任务执行接口：
   POST   /api/sessions/<id>/messages         发消息并真的起任务（cli 默认 claude，mode 默认只读）
+  GET    /api/tasks                          任务总览（可 ?status= 过滤，含冲突提示）
   GET    /api/tasks/<id>                     任务状态、步骤与用量
   GET    /api/sessions/<id>/tasks            会话的任务列表
-  POST   /api/tasks/<id>/stop                停止任务（整组终止子进程）
+  POST   /api/tasks/<id>/stop                停止任务（排队的撤出队列，跑着的整组终止）
   POST   /api/tasks/<id>/retry               用同一任务文本重试（新任务 id）
 """
 
@@ -32,7 +33,7 @@ import mimetypes
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from . import config as cfgmod
@@ -116,14 +117,114 @@ def clean_attachment_name(name: str) -> str:
     return cleaned
 
 
-def task_public(task: dict) -> dict:
-    """给前端/接口用的任务视图：补上中文状态和模式文字。"""
+def short_task_id(task_id: str) -> str:
+    """界面提示用的任务短 id。"""
+    return (task_id or "")[:8]
+
+
+def _changed_list(task: dict) -> list[str]:
+    raw = task.get("changed_files")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            raw = []
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip().replace("\\", "/")
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def task_public(task: dict, session_title: str | None = None) -> dict:
+    """给前端/接口用的任务视图：补上中文状态、模式文字、用时和冲突信息。"""
     d = dict(task)
     status = d.get("status") or ""
     d["status_label"] = executor.status_label(status)
     mode = d.get("mode") or executor.MODE_READONLY
     d["mode_label"] = executor.MODE_LABELS.get(mode, mode)
+    d["short_id"] = short_task_id(d.get("id") or "")
+    d["changed_files"] = _changed_list(d)
+
+    tokens_in = int(d.get("tokens_in") or 0)
+    tokens_out = int(d.get("tokens_out") or 0)
+    d["tokens_total"] = tokens_in + tokens_out
+
+    duration_ms = int(d.get("duration_ms") or 0)
+    started = d.get("started_at")
+    finished = d.get("finished_at")
+    if duration_ms > 0:
+        elapsed = duration_ms
+    elif status == "running" and started:
+        elapsed = max(0, db.now_ms() - int(started))
+    elif started and finished:
+        elapsed = max(0, int(finished) - int(started))
+    else:
+        elapsed = 0
+    d["elapsed_ms"] = elapsed
+    if session_title is not None:
+        d["session_title"] = session_title
+        d["session_name"] = session_title
     return d
+
+
+# 已停止/已中断的任务不参与同文件冲突提示
+_CONFLICT_IGNORED_STATUSES = {"cancelled", "interrupted"}
+
+
+def annotate_conflicts(tasks: list[dict]) -> None:
+    """总览里标出：两个未停止的任务改到同一相对路径。"""
+    by_file: dict[str, list[dict]] = {}
+    for task in tasks:
+        if task.get("status") in _CONFLICT_IGNORED_STATUSES:
+            continue
+        for rel in _changed_list(task):
+            by_file.setdefault(rel, []).append(task)
+
+    conflicts: dict[str, list[dict]] = {t.get("id") or "": [] for t in tasks}
+    for rel, owners in by_file.items():
+        if len(owners) < 2:
+            continue
+        for task in owners:
+            tid = task.get("id") or ""
+            for other in owners:
+                oid = other.get("id") or ""
+                if oid == tid:
+                    continue
+                sid = short_task_id(oid)
+                item = {
+                    "task_id": oid,
+                    "short_id": sid,
+                    "file": rel,
+                    "message": f"与任务 {sid} 冲突：{rel}",
+                }
+                bucket = conflicts.setdefault(tid, [])
+                if item not in bucket:
+                    bucket.append(item)
+    for task in tasks:
+        items = conflicts.get(task.get("id") or "", [])
+        items.sort(key=lambda x: (x["file"], x["task_id"]))
+        task["conflicts"] = items
+        task["conflict_text"] = "；".join(x["message"] for x in items)
+
+
+def _overview_tasks(conn, status_filter: str | None = None) -> list[dict]:
+    """所有任务（带会话名、用时、token、冲突提示），可按状态过滤。"""
+    all_tasks = db.list_tasks(conn)
+    titles: dict[str, str] = {}
+    for row in conn.execute("SELECT id, title FROM sessions"):
+        titles[row["id"]] = row["title"] or ""
+    public = [
+        task_public(t, session_title=titles.get(t.get("session_id") or "", ""))
+        for t in all_tasks
+    ]
+    annotate_conflicts(public)
+    if status_filter:
+        public = [t for t in public if t.get("status") == status_filter]
+    return public
 
 
 def _task_finished_text(task: dict) -> str:
@@ -304,6 +405,17 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"sessions": sessions})
             return
 
+        if path == "/api/tasks":
+            query = parse_qs(urlsplit(self.path).query)
+            status_filter = ((query.get("status") or [""])[0] or "").strip() or None
+            conn = self._connect()
+            try:
+                tasks = _overview_tasks(conn, status_filter=status_filter)
+            finally:
+                conn.close()
+            self._send_json({"tasks": tasks})
+            return
+
         m = _MESSAGES_PATH_RE.match(path)
         if m:
             sid = m.group(1)
@@ -338,14 +450,15 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             tid = m.group(1)
             conn = self._connect()
             try:
-                task = db.get_task(conn, tid)
-                if not task:
+                if not db.get_task(conn, tid):
                     self._api_error(404, "任务不存在")
                     return
                 steps = db.list_steps(conn, tid)
+                overview = _overview_tasks(conn)
+                current = next((t for t in overview if t.get("id") == tid), None)
             finally:
                 conn.close()
-            self._send_json({"task": task_public(task), "steps": steps})
+            self._send_json({"task": current or {}, "steps": steps})
             return
 
         self._api_error(404, "接口不存在")
@@ -520,6 +633,19 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._api_error(400, "消息内容不能为空")
             return
 
+        # T8：可选指定任务原目录；没给就用配置里的默认工作目录
+        raw_workdir = data.get("workdir", data.get("base_dir", ""))
+        if raw_workdir is None:
+            raw_workdir = ""
+        if not isinstance(raw_workdir, str):
+            self._api_error(400, "工作目录必须是字符串")
+            return
+        raw_workdir = raw_workdir.strip()
+        if len(raw_workdir) > 1000 or "\x00" in raw_workdir:
+            self._api_error(400, "工作目录不合法")
+            return
+        base_dir = executor.resolve_base_dir(raw_workdir)
+
         prompt = content
         if not prompt and attachments:
             prompt = "请处理附件：" + "、".join(a["name"] for a in attachments)
@@ -544,6 +670,8 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 prompt,
                 title=" ".join(prompt.split())[:40],
                 session_id=sid,
+                workdir=base_dir,
+                base_dir=base_dir,
                 cli=cli,
                 meta={"from_message": user_mid},
                 mode=mode,
@@ -599,17 +727,19 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             if not old:
                 self._api_error(404, "任务不存在")
                 return
-            if executor.get_handle(tid) is not None:
-                self._api_error(409, "任务还在运行，先停止再重试")
+            if executor.get_handle(tid) is not None or tid in executor.queued_task_ids():
+                self._api_error(409, "任务还在运行或排队，先停止再重试")
                 return
             meta = dict(old.get("meta") or {})
             meta["retry_of"] = tid
+            original_dir = old.get("base_dir") or old.get("workdir") or ""
             new_tid = db.create_task(
                 conn,
                 old.get("prompt") or "",
                 title=old.get("title") or "",
                 session_id=old.get("session_id"),
-                workdir=old.get("workdir") or "",
+                workdir=original_dir,
+                base_dir=original_dir,
                 cli=old.get("cli") or "claude",
                 model=old.get("model") or "",
                 meta=meta,

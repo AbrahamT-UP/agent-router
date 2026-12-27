@@ -40,9 +40,12 @@
   var stopTaskBtn = document.getElementById("stopTaskBtn");
   var retryTaskBtn = document.getElementById("retryTaskBtn");
   var stepList = document.getElementById("stepList");
+  var taskOverviewList = document.getElementById("taskOverviewList");
+  var taskOverviewCount = document.getElementById("taskOverviewCount");
 
   var toastTimer = null;
   var taskPollBusy = false;
+  var overviewBusy = false;
 
   var state = {
     sessions: [],
@@ -53,7 +56,10 @@
     view: "chat",
     task: null,
     steps: [],
-    expandedSteps: {}
+    expandedSteps: {},
+    overviewTasks: [],
+    taskPinnedId: null,
+    lastOverviewAt: 0
   };
 
   // ---------- 小工具 ----------
@@ -349,14 +355,16 @@
     return status === "queued" || status === "running";
   }
 
-  function taskElapsedMs() {
-    var task = state.task;
+  function taskElapsedFor(task) {
     if (!task) {
       return 0;
     }
     if (isTaskActive(task.status)) {
       var start = task.started_at || task.created_at || Date.now();
       return Math.max(0, Date.now() - start);
+    }
+    if (typeof task.elapsed_ms === "number" && task.elapsed_ms > 0) {
+      return task.elapsed_ms;
     }
     if (typeof task.duration_ms === "number" && task.duration_ms > 0) {
       return task.duration_ms;
@@ -365,6 +373,29 @@
       return Math.max(0, task.finished_at - task.started_at);
     }
     return 0;
+  }
+
+  function taskElapsedMs() {
+    return taskElapsedFor(state.task);
+  }
+
+  function taskDotClass(status) {
+    if (status === "queued") {
+      return "is-queued";
+    }
+    if (status === "running" || status === "needs_input") {
+      return "is-running";
+    }
+    if (status === "done") {
+      return "is-done";
+    }
+    if (status === "failed" || status === "timeout") {
+      return "is-error";
+    }
+    if (status === "cancelled" || status === "interrupted") {
+      return "is-stopped";
+    }
+    return "";
   }
 
   function formatElapsed(ms) {
@@ -485,11 +516,71 @@
     renderSteps();
   }
 
+  function renderTaskOverview() {
+    taskOverviewList.textContent = "";
+    var tasks = state.overviewTasks || [];
+    taskOverviewCount.textContent = String(tasks.length);
+    if (!tasks.length) {
+      taskOverviewList.appendChild(makeEl("li", "empty-state", "暂无任务"));
+      return;
+    }
+    tasks.forEach(function (task) {
+      var li = makeEl("li", "task-overview-item");
+      li.dataset.id = task.id;
+      if (state.task && state.task.id === task.id) {
+        li.classList.add("is-selected");
+      }
+      var main = makeEl("button", "task-overview-main");
+      main.type = "button";
+      main.dataset.action = "open";
+
+      var line = makeEl("div", "task-overview-line");
+      var dot = makeEl("span", "task-dot " + taskDotClass(task.status));
+      dot.setAttribute("aria-hidden", "true");
+      line.appendChild(dot);
+      line.appendChild(makeEl(
+        "span",
+        "task-overview-title",
+        task.title || task.prompt || "未命名任务"
+      ));
+      line.appendChild(makeEl(
+        "span",
+        "task-overview-status",
+        task.status_label || taskStatusText(task.status)
+      ));
+      main.appendChild(line);
+
+      var meta = makeEl("div", "task-overview-meta");
+      meta.appendChild(makeEl("span", "", "会话：" + (task.session_title || "无会话")));
+      meta.appendChild(makeEl("span", "", "用时 " + formatElapsed(taskElapsedFor(task))));
+      var tokenTotal = typeof task.tokens_total === "number"
+        ? task.tokens_total
+        : ((task.tokens_in || 0) + (task.tokens_out || 0));
+      meta.appendChild(makeEl("span", "", "Token " + tokenTotal));
+      main.appendChild(meta);
+      li.appendChild(main);
+
+      if (task.conflict_text) {
+        li.appendChild(makeEl("div", "task-conflict", task.conflict_text));
+      }
+      if (task.status === "queued") {
+        li.classList.add("has-cancel");
+        var cancelBtn = makeEl("button", "task-cancel-btn", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.dataset.action = "cancel";
+        cancelBtn.title = "取消排队中的任务";
+        li.appendChild(cancelBtn);
+      }
+      taskOverviewList.appendChild(li);
+    });
+  }
+
   function renderAll() {
     renderSessions();
     renderChat();
     renderPending();
     renderTask();
+    renderTaskOverview();
   }
 
   // ---------- 数据加载与操作 ----------
@@ -523,6 +614,21 @@
     });
   }
 
+  function loadTaskOverview() {
+    if (overviewBusy) {
+      return Promise.resolve();
+    }
+    overviewBusy = true;
+    state.lastOverviewAt = Date.now();
+    return api("/api/tasks").then(function (data) {
+      overviewBusy = false;
+      state.overviewTasks = Array.isArray(data.tasks) ? data.tasks : [];
+      renderTaskOverview();
+    }, function () {
+      overviewBusy = false;
+    });
+  }
+
   function refreshTask(tid) {
     if (!tid || taskPollBusy) {
       return Promise.resolve();
@@ -533,17 +639,21 @@
       if (!data || !data.task) {
         return;
       }
-      // 防止切会话后旧任务的结果盖到当前会话面板
-      if (state.activeId && data.task.session_id && data.task.session_id !== state.activeId) {
+      // 防止切会话后旧任务的结果盖到当前会话面板；从总览点开的任务允许跨会话查看
+      var pinned = state.taskPinnedId === data.task.id;
+      if (state.activeId && data.task.session_id && data.task.session_id !== state.activeId && !pinned) {
         return;
       }
       var prev = state.task;
       var wasActive = !!(prev && prev.id === data.task.id && isTaskActive(prev.status));
       state.task = data.task;
       state.steps = Array.isArray(data.steps) ? data.steps : [];
+      state.expandedSteps = state.expandedSteps || {};
       renderTask();
+      renderTaskOverview();
       if (wasActive && !isTaskActive(data.task.status)) {
-        // 任务刚结束：刷新聊天记录，让回填的最终答复显示出来
+        // 任务刚结束：刷新聊天记录和总览
+        loadTaskOverview();
         if (state.activeId) {
           loadMessages(state.activeId).catch(function () {});
           loadSessions().catch(function () {});
@@ -554,7 +664,53 @@
     });
   }
 
+  function openOverviewTask(tid) {
+    var found = null;
+    for (var i = 0; i < state.overviewTasks.length; i += 1) {
+      if (state.overviewTasks[i].id === tid) {
+        found = state.overviewTasks[i];
+        break;
+      }
+    }
+    if (!found) {
+      return;
+    }
+    state.taskPinnedId = tid;
+    state.task = found;
+    state.steps = [];
+    state.expandedSteps = {};
+    renderTask();
+    renderTaskOverview();
+    api("/api/tasks/" + encodeURIComponent(tid)).then(function (data) {
+      if (state.taskPinnedId !== tid || !data || !data.task) {
+        return;
+      }
+      state.task = data.task;
+      state.steps = Array.isArray(data.steps) ? data.steps : [];
+      renderTask();
+      renderTaskOverview();
+    }).catch(function (err) {
+      toast("加载任务步骤失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function cancelQueuedTask(tid) {
+    apiJson("/api/tasks/" + encodeURIComponent(tid) + "/stop", "POST", {})
+      .then(function (data) {
+        toast("已取消排队任务");
+        if (state.task && state.task.id === tid && data.task) {
+          state.task = data.task;
+          renderTask();
+        }
+        loadTaskOverview();
+      })
+      .catch(function (err) {
+        toast("取消失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
   function loadSessionTasks(sid) {
+    state.taskPinnedId = null;
     if (!sid) {
       state.task = null;
       state.steps = [];
@@ -592,6 +748,9 @@
         refreshTask(state.task.id);
       }
     }
+    if (!overviewBusy && Date.now() - state.lastOverviewAt >= 1500) {
+      loadTaskOverview();
+    }
   }
 
   function stopCurrentTask() {
@@ -607,6 +766,7 @@
           renderTask();
         }
         toast("已停止任务");
+        loadTaskOverview();
         if (state.activeId) {
           loadMessages(state.activeId).catch(function () {});
         }
@@ -633,6 +793,7 @@
           renderTask();
         }
         toast("已重新开始任务");
+        loadTaskOverview();
         if (state.activeId) {
           loadMessages(state.activeId).catch(function () {});
           loadSessions().catch(function () {});
@@ -650,6 +811,7 @@
 
   function selectSession(id) {
     state.activeId = id;
+    state.taskPinnedId = null;
     saveActiveId(id);
     state.messages = [];
     state.task = null;
@@ -658,6 +820,7 @@
     renderSessions();
     renderChat();
     renderTask();
+    renderTaskOverview();
     loadMessages(id).catch(function (err) {
       toast("加载消息失败：" + err.message);
     });
@@ -669,6 +832,7 @@
       var session = data.session;
       state.sessions.unshift(session);
       state.activeId = session.id;
+      state.taskPinnedId = null;
       saveActiveId(session.id);
       state.messages = [];
       state.task = null;
@@ -728,11 +892,13 @@
         renderChat();
       }
       if (data.task) {
+        state.taskPinnedId = null;
         state.task = data.task;
         state.steps = [];
         state.expandedSteps = {};
         renderTask();
         refreshTask(data.task.id);
+        loadTaskOverview();
       }
       return loadSessions();
     }).then(function () {
@@ -919,6 +1085,25 @@
   stopTaskBtn.addEventListener("click", stopCurrentTask);
   retryTaskBtn.addEventListener("click", retryCurrentTask);
 
+  taskOverviewList.addEventListener("click", function (event) {
+    var actionEl = event.target.closest("[data-action]");
+    var itemEl = event.target.closest(".task-overview-item");
+    if (!actionEl || !itemEl) {
+      return;
+    }
+    var tid = itemEl.dataset.id;
+    if (!tid) {
+      return;
+    }
+    if (actionEl.dataset.action === "cancel") {
+      cancelQueuedTask(tid);
+      return;
+    }
+    if (actionEl.dataset.action === "open") {
+      openOverviewTask(tid);
+    }
+  });
+
   stepList.addEventListener("click", function (event) {
     var head = event.target.closest(".step-head");
     var li = event.target.closest(".step");
@@ -1070,6 +1255,7 @@
     setView("chat");
     autoResize();
     checkHealth();
+    loadTaskOverview();
     loadSessions()
       .then(function (id) {
         if (id) {
