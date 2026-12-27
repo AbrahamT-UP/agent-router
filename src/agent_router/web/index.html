@@ -23,6 +23,8 @@
       </div>
     </div>
     <div class="top-right">
+      <button type="button" class="top-git-btn" id="filesOpenBtn" aria-pressed="false">工作区</button>
+      <button type="button" class="top-git-btn" id="browserOpenBtn" aria-pressed="false">浏览器</button>
       <button type="button" class="top-git-btn" id="automationOpenBtn" aria-pressed="false">自动化</button>
       <button type="button" class="top-git-btn" id="gitOpenBtn" aria-pressed="false">Git</button>
       <button type="button" class="top-git-btn" id="mobileOpenBtn" aria-pressed="false">手机接入</button>
@@ -804,12 +806,101 @@
         </div>
       </div>
     </section>
+
+    <!-- T19a 工作区页签：左侧文件树，右侧多标签预览（图片/PDF/Markdown/文本） -->
+    <section class="panel files-panel" id="panel-files" aria-label="工作区">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">工作区</div>
+          <div class="lane-sub">文件树、图片 / PDF / Markdown / 代码预览</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="filesBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="files-toolbar">
+        <label class="files-dir-field">
+          <span>项目目录</span>
+          <input id="fileTreeDir" type="text" placeholder="填写项目文件夹的完整路径" autocomplete="off" aria-label="项目目录">
+        </label>
+        <button type="button" class="task-btn" id="fileTreeLoadBtn">打开目录</button>
+        <button type="button" class="task-btn" id="fileTreeRefreshBtn">刷新</button>
+      </div>
+      <div class="files-main">
+        <aside class="files-tree-pane" aria-label="文件树">
+          <div class="files-tree-head">
+            <span class="task-section-title">文件树</span>
+            <span class="files-tree-summary" id="fileTreeSummary">尚未加载</span>
+          </div>
+          <div class="files-tree" id="fileTree"></div>
+        </aside>
+        <section class="files-preview-pane" aria-label="文件预览">
+          <div class="file-tabs" id="fileTabs" role="tablist" aria-label="已打开的文件"></div>
+          <div class="file-preview-toolbar" id="filePreviewToolbar" hidden>
+            <span class="file-preview-name" id="filePreviewName"></span>
+            <span class="file-preview-meta" id="filePreviewMeta"></span>
+            <button type="button" class="task-btn" id="fileOpenBrowserBtn">在浏览器里打开</button>
+          </div>
+          <div class="file-preview" id="filePreview">
+            <div class="file-preview-empty" id="filePreviewEmpty">从左侧文件树点开文件就能在这里预览</div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- T19a 浏览器页签：地址栏 + 同源 iframe + 设计模式右侧抓取面板 -->
+    <section class="panel browser-panel" id="panel-browser" aria-label="浏览器">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">浏览器</div>
+          <div class="lane-sub">打开本地文件或网页；设计模式点元素抓 HTML 和样式</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="browserBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="browser-toolbar">
+        <button type="button" class="task-btn" id="browserNavBackBtn" title="后退">后退</button>
+        <button type="button" class="task-btn" id="browserNavForwardBtn" title="前进">前进</button>
+        <button type="button" class="task-btn" id="browserNavReloadBtn" title="刷新">刷新</button>
+        <input id="browserUrlInput" class="browser-url-input" type="text" placeholder="输入本地文件绝对路径或 http(s) 地址" autocomplete="off" aria-label="地址栏">
+        <button type="button" class="task-btn primary" id="browserGoBtn">打开</button>
+        <button type="button" class="task-btn" id="browserExternalBtn">在外层浏览器打开</button>
+        <button type="button" class="task-btn" id="browserDesignBtn" aria-pressed="false">设计模式</button>
+      </div>
+      <div class="browser-hint" id="browserHint">本地文件直接打开同源预览；外部网址用 iframe 打开。跨域页面读不到样式，要抓请打开本地文件或本地起服务的页面。</div>
+      <div class="browser-main">
+        <div class="browser-frame-wrap">
+          <iframe id="browserFrame" class="browser-frame" title="内置浏览器" src="about:blank"></iframe>
+        </div>
+        <aside class="design-panel" id="designPanel" aria-label="设计模式抓取面板">
+          <div class="design-head">
+            <span class="task-section-title">设计模式</span>
+            <span class="design-selector" id="designSelector">未选中元素</span>
+          </div>
+          <div class="design-block">
+            <div class="design-label">元素 HTML（截断）</div>
+            <pre class="design-html" id="designHtml">打开同源页面后点「设计模式」，鼠标悬停高亮，点一下选中元素</pre>
+          </div>
+          <div class="design-block">
+            <div class="design-label">关键计算样式</div>
+            <div class="design-styles" id="designStyles"></div>
+          </div>
+          <div class="design-actions">
+            <button type="button" class="task-btn primary" id="designCopyBtn" disabled>复制给智能体</button>
+          </div>
+          <div class="design-note" id="designNote">Esc 退出设计模式；选中元素不会触发页面跳转。</div>
+        </aside>
+      </div>
+    </section>
   </main>
 
   <nav class="tabbar" id="tabbar" aria-label="视图切换">
     <button type="button" class="tab-btn" data-view="sessions" aria-pressed="false">会话</button>
     <button type="button" class="tab-btn is-active" data-view="chat" aria-pressed="true">聊天</button>
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
+    <button type="button" class="tab-btn" data-view="files" aria-pressed="false">工作区</button>
+    <button type="button" class="tab-btn" data-view="browser" aria-pressed="false">浏览器</button>
     <button type="button" class="tab-btn" data-view="git" aria-pressed="false">Git</button>
     <button type="button" class="tab-btn" data-view="map" aria-pressed="false">地图</button>
     <button type="button" class="tab-btn" data-view="automation" aria-pressed="false">自动化</button>

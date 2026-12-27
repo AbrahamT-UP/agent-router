@@ -241,6 +241,41 @@
   var memoryClearBtn = document.getElementById("memoryClearBtn");
   var memoryReloadBtn = document.getElementById("memoryReloadBtn");
 
+  // T19a 工作区（文件树 + 预览）
+  var filesOpenBtn = document.getElementById("filesOpenBtn");
+  var panelFiles = document.getElementById("panel-files");
+  var filesBackBtn = document.getElementById("filesBackBtn");
+  var fileTreeDir = document.getElementById("fileTreeDir");
+  var fileTreeLoadBtn = document.getElementById("fileTreeLoadBtn");
+  var fileTreeRefreshBtn = document.getElementById("fileTreeRefreshBtn");
+  var fileTree = document.getElementById("fileTree");
+  var fileTreeSummary = document.getElementById("fileTreeSummary");
+  var fileTabs = document.getElementById("fileTabs");
+  var filePreviewToolbar = document.getElementById("filePreviewToolbar");
+  var filePreviewName = document.getElementById("filePreviewName");
+  var filePreviewMeta = document.getElementById("filePreviewMeta");
+  var fileOpenBrowserBtn = document.getElementById("fileOpenBrowserBtn");
+  var filePreview = document.getElementById("filePreview");
+
+  // T19a 内置浏览器与设计模式
+  var browserOpenBtn = document.getElementById("browserOpenBtn");
+  var panelBrowser = document.getElementById("panel-browser");
+  var browserBackBtn = document.getElementById("browserBackBtn");
+  var browserNavBackBtn = document.getElementById("browserNavBackBtn");
+  var browserNavForwardBtn = document.getElementById("browserNavForwardBtn");
+  var browserNavReloadBtn = document.getElementById("browserNavReloadBtn");
+  var browserUrlInput = document.getElementById("browserUrlInput");
+  var browserGoBtn = document.getElementById("browserGoBtn");
+  var browserExternalBtn = document.getElementById("browserExternalBtn");
+  var browserDesignBtn = document.getElementById("browserDesignBtn");
+  var browserHint = document.getElementById("browserHint");
+  var browserFrame = document.getElementById("browserFrame");
+  var designSelector = document.getElementById("designSelector");
+  var designHtml = document.getElementById("designHtml");
+  var designStyles = document.getElementById("designStyles");
+  var designCopyBtn = document.getElementById("designCopyBtn");
+  var designNote = document.getElementById("designNote");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -342,6 +377,27 @@
       memoryInfo: null,
       ruleSeq: 0,
       ruleTimer: null
+    },
+    files: {
+      rootDir: "",
+      sessionId: "",
+      children: {},
+      expanded: {},
+      tabs: [],
+      activePath: "",
+      requestSeq: 0
+    },
+    browser: {
+      hasPage: false,
+      target: null,
+      localPath: "",
+      url: "",
+      sameOrigin: false,
+      history: [],
+      index: -1,
+      designMode: false,
+      designScript: "",
+      selected: null
     }
   };
 
@@ -4716,8 +4772,916 @@
     }
   }
 
+  // ---------- T19a 工作区（文件树 + 预览） ----------
+
+  function filesSessionQuery() {
+    if (!state.activeId) {
+      return "";
+    }
+    return "&session_id=" + encodeURIComponent(state.activeId);
+  }
+
+  function filesRawUrl(path) {
+    return "/api/files/raw?path=" + encodeURIComponent(path) + filesSessionQuery();
+  }
+
+  function filesKindLabel(kind) {
+    var labels = { text: "文本", markdown: "Markdown", image: "图片", pdf: "PDF", other: "其他" };
+    return labels[kind] || "文件";
+  }
+
+  function filesLanguage(name) {
+    var lower = String(name || "").toLowerCase();
+    var dot = lower.lastIndexOf(".");
+    var ext = dot >= 0 ? lower.slice(dot) : "";
+    if (ext === ".py" || ext === ".pyi") { return "python"; }
+    if (ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".jsx" ||
+        ext === ".ts" || ext === ".tsx") { return "javascript"; }
+    if (ext === ".css" || ext === ".scss" || ext === ".less") { return "css"; }
+    if (ext === ".html" || ext === ".htm" || ext === ".xml" || ext === ".vue" ||
+        ext === ".svelte") { return "html"; }
+    if (ext === ".sh" || ext === ".bash" || ext === ".zsh" || ext === ".fish") { return "shell"; }
+    if (ext === ".json" || ext === ".jsonc") { return "json"; }
+    if (ext === ".sql") { return "sql"; }
+    if (ext === ".go") { return "go"; }
+    if (ext === ".rs") { return "rust"; }
+    if (ext === ".java" || ext === ".kt" || ext === ".swift") { return "java"; }
+    if (ext === ".c" || ext === ".h" || ext === ".cpp" || ext === ".hpp" ||
+        ext === ".cc" || ext === ".cxx") { return "c"; }
+    return "text";
+  }
+
+  function filesCommentMarker(lang) {
+    if (lang === "python" || lang === "shell" || lang === "text") { return "#"; }
+    if (lang === "sql") { return "--"; }
+    if (lang === "html") { return "<!--"; }
+    if (lang === "css") { return "/*"; }
+    return "//";
+  }
+
+  var FILE_KEYWORDS = {
+    "def": 1, "class": 1, "return": 1, "if": 1, "else": 1, "elif": 1, "for": 1,
+    "while": 1, "import": 1, "from": 1, "as": 1, "in": 1, "not": 1, "and": 1,
+    "or": 1, "try": 1, "except": 1, "finally": 1, "with": 1, "pass": 1,
+    "break": 1, "continue": 1, "lambda": 1, "yield": 1, "True": 1, "False": 1,
+    "None": 1, "function": 1, "var": 1, "let": 1, "const": 1, "new": 1,
+    "this": 1, "async": 1, "await": 1, "export": 1, "default": 1, "switch": 1,
+    "case": 1, "throw": 1, "typeof": 1, "instanceof": 1, "null": 1,
+    "undefined": 1, "true": 1, "false": 1, "public": 1, "private": 1,
+    "protected": 1, "static": 1, "void": 1, "int": 1, "float": 1, "str": 1,
+    "bool": 1, "struct": 1, "fn": 1, "pub": 1, "use": 1, "mod": 1, "impl": 1,
+    "match": 1, "package": 1, "func": 1, "defer": 1, "go": 1, "type": 1,
+    "interface": 1, "select": 1, "do": 1, "then": 1, "fi": 1, "done": 1,
+    "esac": 1, "echo": 1, "local": 1, "include": 1, "define": 1, "enum": 1
+  };
+
+  function appendHighlightedLine(container, line, lang) {
+    var text = String(line || "");
+    var marker = filesCommentMarker(lang);
+    var i = 0;
+    var plain = "";
+    function flushPlain() {
+      if (plain) {
+        container.appendChild(document.createTextNode(plain));
+        plain = "";
+      }
+    }
+    while (i < text.length) {
+      if (marker && text.slice(i, i + marker.length) === marker) {
+        flushPlain();
+        container.appendChild(makeEl("span", "tok-com", text.slice(i)));
+        return;
+      }
+      var ch = text.charAt(i);
+      if (lang === "html" && marker === "<!--" && text.slice(i, i + 4) === "<!--") {
+        flushPlain();
+        container.appendChild(makeEl("span", "tok-com", text.slice(i)));
+        return;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        flushPlain();
+        var quoteChar = ch;
+        var j = i + 1;
+        while (j < text.length) {
+          if (text.charAt(j) === "\\") {
+            j += 2;
+            continue;
+          }
+          if (text.charAt(j) === quoteChar) {
+            j += 1;
+            break;
+          }
+          j += 1;
+        }
+        container.appendChild(makeEl("span", "tok-str", text.slice(i, j)));
+        i = j;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        var start = i;
+        i += 1;
+        while (i < text.length && /[A-Za-z0-9_$]/.test(text.charAt(i))) {
+          i += 1;
+        }
+        var word = text.slice(start, i);
+        if (FILE_KEYWORDS[word]) {
+          flushPlain();
+          container.appendChild(makeEl("span", "tok-kw", word));
+        } else {
+          plain += word;
+        }
+        continue;
+      }
+      plain += ch;
+      i += 1;
+    }
+    flushPlain();
+  }
+
+  function renderFileTree() {
+    fileTree.textContent = "";
+    var root = state.files.rootDir;
+    if (!root) {
+      fileTree.appendChild(makeEl("div", "files-empty", "填写项目目录的完整路径后点「打开目录」"));
+      fileTreeSummary.textContent = "尚未加载";
+      return;
+    }
+    var children = state.files.children[root] || [];
+    fileTreeSummary.textContent = root + " · " + children.length + " 项";
+    if (!children.length) {
+      fileTree.appendChild(makeEl("div", "files-empty", "这个目录是空的"));
+      return;
+    }
+    renderTreeLevel(root, 0, fileTree);
+  }
+
+  function renderTreeLevel(dir, depth, container) {
+    var entries = state.files.children[dir] || [];
+    entries.forEach(function (entry) {
+      var isDir = entry.type === "dir";
+      var row = makeEl("div", "file-node");
+      row.style.paddingLeft = (depth * 14 + 4) + "px";
+      var expanded = !!state.files.expanded[entry.path];
+      var main = makeEl("button", "file-node-main");
+      main.type = "button";
+      main.title = entry.path;
+      main.appendChild(makeEl("span", "file-node-arrow", isDir ? (expanded ? "▾" : "▸") : " "));
+      main.appendChild(makeEl("span", "file-node-name", entry.name));
+      if (isDir) {
+        main.addEventListener("click", function () {
+          filesToggleDir(entry.path);
+        });
+      } else {
+        if (!entry.previewable) {
+          main.classList.add("is-muted");
+        }
+        main.addEventListener("click", function () {
+          openFilePreview(entry.path, entry.name);
+        });
+      }
+      row.appendChild(main);
+      if (!isDir) {
+        var openBtn = makeEl("button", "file-node-open", "浏览器");
+        openBtn.type = "button";
+        openBtn.title = "在浏览器里打开";
+        openBtn.addEventListener("click", function (event) {
+          event.stopPropagation();
+          openFileInBrowser(entry.path);
+        });
+        row.appendChild(openBtn);
+      }
+      container.appendChild(row);
+      if (isDir && expanded) {
+        if (!state.files.children[entry.path]) {
+          container.appendChild(makeEl("div", "files-tree-loading", "正在读取…"));
+          loadTreeDir(entry.path);
+        } else {
+          renderTreeLevel(entry.path, depth + 1, container);
+        }
+      }
+    });
+  }
+
+  function filesToggleDir(path) {
+    state.files.expanded[path] = !state.files.expanded[path];
+    renderFileTree();
+    if (state.files.expanded[path] && !state.files.children[path]) {
+      loadTreeDir(path);
+    }
+  }
+
+  function loadTreeDir(dir) {
+    return api("/api/files/tree?dir=" + encodeURIComponent(dir) + filesSessionQuery())
+      .then(function (data) {
+        var resolved = data.dir || dir;
+        var entries = Array.isArray(data.entries) ? data.entries : [];
+        state.files.children[dir] = entries;
+        state.files.children[resolved] = entries;
+        if (state.files.rootDir === dir) {
+          state.files.rootDir = resolved;
+        }
+        renderFileTree();
+        return data;
+      })
+      .catch(function (err) {
+        toast("读取目录失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function filesLoadRoot() {
+    var dir = fileTreeDir.value.trim();
+    if (!dir) {
+      toast("请先填写项目目录的完整路径");
+      return Promise.resolve();
+    }
+    state.files.rootDir = dir;
+    state.files.children = {};
+    state.files.expanded = {};
+    state.files.sessionId = state.activeId || "";
+    fileTreeSummary.textContent = "正在读取…";
+    return api("/api/files/tree?dir=" + encodeURIComponent(dir) + filesSessionQuery())
+      .then(function (data) {
+        var resolved = data.dir || dir;
+        var entries = Array.isArray(data.entries) ? data.entries : [];
+        state.files.rootDir = resolved;
+        state.files.children = {};
+        state.files.children[resolved] = entries;
+        state.files.children[dir] = entries;
+        state.files.expanded = {};
+        if (fileTreeDir.value.trim() === dir) {
+          fileTreeDir.value = resolved;
+        }
+        renderFileTree();
+        return data;
+      })
+      .catch(function (err) {
+        state.files.rootDir = "";
+        fileTree.textContent = "";
+        fileTree.appendChild(makeEl(
+          "div",
+          "files-empty",
+          "读取目录失败：" + (err && err.message ? err.message : "网络错误")
+        ));
+        fileTreeSummary.textContent = "读取失败";
+      });
+  }
+
+  function filesOnShow() {
+    if (fileTreeDir.value.trim()) {
+      if (!state.files.rootDir || state.files.sessionId !== (state.activeId || "")) {
+        filesLoadRoot();
+      }
+      return;
+    }
+    if (state.files.rootDir) {
+      fileTreeDir.value = state.files.rootDir;
+      return;
+    }
+    api("/api/tasks").then(function (data) {
+      var tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      var pick = "";
+      for (var i = 0; i < tasks.length; i += 1) {
+        var d = String(tasks[i].base_dir || tasks[i].workdir || "").trim();
+        if (d) {
+          pick = d;
+          break;
+        }
+      }
+      if (pick && !fileTreeDir.value.trim() && !state.files.rootDir) {
+        fileTreeDir.value = pick;
+        filesLoadRoot();
+      } else {
+        renderFileTree();
+      }
+    }).catch(function () {
+      renderFileTree();
+    });
+  }
+
+  function openFilePreview(path, name, force) {
+    if (!force) {
+      for (var i = 0; i < state.files.tabs.length; i += 1) {
+        if (state.files.tabs[i].path === path) {
+          state.files.activePath = path;
+          renderFileTabs();
+          renderFilePreview();
+          return Promise.resolve();
+        }
+      }
+    }
+    return api("/api/files/preview?path=" + encodeURIComponent(path) + filesSessionQuery())
+      .then(function (data) {
+        var tabPath = data.path || path;
+        for (var j = 0; j < state.files.tabs.length; j += 1) {
+          if (state.files.tabs[j].path === tabPath) {
+            state.files.tabs[j].name = data.name || name || tabPath;
+            state.files.tabs[j].data = data;
+            state.files.activePath = tabPath;
+            renderFileTabs();
+            renderFilePreview();
+            return;
+          }
+        }
+        state.files.tabs.push({
+          path: tabPath,
+          name: data.name || name || tabPath,
+          data: data
+        });
+        state.files.activePath = tabPath;
+        renderFileTabs();
+        renderFilePreview();
+      })
+      .catch(function (err) {
+        toast("预览失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function closeFileTab(path) {
+    var idx = -1;
+    for (var i = 0; i < state.files.tabs.length; i += 1) {
+      if (state.files.tabs[i].path === path) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      return;
+    }
+    state.files.tabs.splice(idx, 1);
+    if (state.files.activePath === path) {
+      var next = state.files.tabs[idx] || state.files.tabs[idx - 1];
+      state.files.activePath = next ? next.path : "";
+    }
+    renderFileTabs();
+    renderFilePreview();
+  }
+
+  function activeFileTab() {
+    for (var i = 0; i < state.files.tabs.length; i += 1) {
+      if (state.files.tabs[i].path === state.files.activePath) {
+        return state.files.tabs[i];
+      }
+    }
+    return null;
+  }
+
+  function renderFileTabs() {
+    fileTabs.textContent = "";
+    state.files.tabs.forEach(function (tab) {
+      var wrap = makeEl("div", "file-tab");
+      if (tab.path === state.files.activePath) {
+        wrap.classList.add("is-active");
+      }
+      var main = makeEl("button", "file-tab-main", tab.name);
+      main.type = "button";
+      main.role = "tab";
+      main.title = tab.path;
+      main.addEventListener("click", function () {
+        state.files.activePath = tab.path;
+        renderFileTabs();
+        renderFilePreview();
+      });
+      wrap.appendChild(main);
+      var closeBtn = makeEl("button", "file-tab-close", "×");
+      closeBtn.type = "button";
+      closeBtn.title = "关闭";
+      closeBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        closeFileTab(tab.path);
+      });
+      wrap.appendChild(closeBtn);
+      fileTabs.appendChild(wrap);
+    });
+  }
+
+  function renderTextPreview(data) {
+    var wrap = makeEl("div", "file-code");
+    var sourceLines = Array.isArray(data.lines) ? data.lines : [];
+    if (!sourceLines.length && data.content) {
+      sourceLines = String(data.content).split(/\r?\n/).map(function (line, idx) {
+        return { no: idx + 1, text: line };
+      });
+    }
+    var lang = filesLanguage(data.name || "");
+    sourceLines.forEach(function (item) {
+      var row = makeEl("div", "code-line");
+      row.appendChild(makeEl("span", "code-no", String(item.no)));
+      var code = makeEl("span", "code-text");
+      appendHighlightedLine(code, item.text, lang);
+      row.appendChild(code);
+      wrap.appendChild(row);
+    });
+    filePreview.appendChild(wrap);
+    if (data.truncated) {
+      filePreview.appendChild(makeEl("div", "file-trunc-note", "文件太大，只显示前 200KB"));
+    }
+  }
+
+  function renderFilePreview() {
+    var tab = activeFileTab();
+    filePreview.textContent = "";
+    if (!tab) {
+      filePreviewToolbar.hidden = true;
+      filePreview.appendChild(makeEl(
+        "div",
+        "file-preview-empty",
+        "从左侧文件树点开文件就能在这里预览"
+      ));
+      return;
+    }
+    var data = tab.data || {};
+    filePreviewToolbar.hidden = false;
+    filePreviewName.textContent = tab.name;
+    filePreviewMeta.textContent = filesKindLabel(data.kind) + " · " + formatSize(data.size || 0);
+
+    if (data.kind === "text") {
+      renderTextPreview(data);
+      return;
+    }
+    if (data.kind === "markdown") {
+      var md = makeEl("div", "file-markdown");
+      // 渲染结果由后端安全渲染器生成（原 HTML 已全部转义），用 DOM 解析后逐节点插入
+      try {
+        var parsed = new DOMParser().parseFromString(data.html || "", "text/html");
+        var body = parsed.body;
+        while (body && body.firstChild) {
+          md.appendChild(document.importNode(body.firstChild, true));
+        }
+      } catch (err) {
+        md.textContent = data.content || "";
+      }
+      filePreview.appendChild(md);
+      if (data.truncated) {
+        filePreview.appendChild(makeEl("div", "file-trunc-note", "文件太大，只显示前 200KB"));
+      }
+      return;
+    }
+    if (data.kind === "image") {
+      var imgWrap = makeEl("div", "file-image-wrap");
+      var img = document.createElement("img");
+      img.className = "file-image";
+      img.src = data.url || "";
+      img.alt = data.name || "图片预览";
+      img.title = "点一下放大/缩小";
+      img.addEventListener("click", function () {
+        imgWrap.classList.toggle("is-zoomed");
+        img.classList.toggle("is-zoomed");
+      });
+      imgWrap.appendChild(img);
+      filePreview.appendChild(imgWrap);
+      return;
+    }
+    if (data.kind === "pdf") {
+      var frame = document.createElement("iframe");
+      frame.className = "file-pdf-frame";
+      frame.title = "PDF 预览";
+      frame.src = data.url || "";
+      filePreview.appendChild(frame);
+      return;
+    }
+    var other = makeEl(
+      "div",
+      "file-preview-empty",
+      "这种文件暂不支持预览（" + formatSize(data.size || 0) + "），可以在浏览器里打开试试"
+    );
+    filePreview.appendChild(other);
+  }
+
+  function filesBindEvents() {
+    if (filesOpenBtn) {
+      filesOpenBtn.addEventListener("click", function () {
+        setView(state.view === "files" ? "chat" : "files");
+      });
+    }
+    if (filesBackBtn) {
+      filesBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (fileTreeLoadBtn) {
+      fileTreeLoadBtn.addEventListener("click", function () { filesLoadRoot(); });
+    }
+    if (fileTreeRefreshBtn) {
+      fileTreeRefreshBtn.addEventListener("click", function () {
+        if (!fileTreeDir.value.trim()) {
+          toast("请先填写项目目录的完整路径");
+          return;
+        }
+        filesLoadRoot().then(function () {
+          var tab = activeFileTab();
+          if (tab) {
+            openFilePreview(tab.path, tab.name, true);
+          }
+        });
+      });
+    }
+    if (fileTreeDir) {
+      fileTreeDir.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          filesLoadRoot();
+        }
+      });
+    }
+    if (fileOpenBrowserBtn) {
+      fileOpenBrowserBtn.addEventListener("click", function () {
+        var tab = activeFileTab();
+        if (tab) {
+          openFileInBrowser(tab.path);
+        }
+      });
+    }
+  }
+
+  // ---------- T19a 内置浏览器与设计模式 ----------
+
+  function browserResolveTarget(input) {
+    var text = String(input || "").trim();
+    if (!text) {
+      return null;
+    }
+    if (/^file:\/\//i.test(text)) {
+      try {
+        var local = decodeURIComponent(text.replace(/^file:\/\//i, ""));
+        if (/^\/[A-Za-z]:/.test(local)) {
+          local = local.slice(1);
+        }
+        text = local;
+      } catch (err) {}
+    }
+    if (/^https?:\/\//i.test(text)) {
+      return { input: text, src: text, localPath: "" };
+    }
+    return { input: text, src: filesRawUrl(text), localPath: text };
+  }
+
+  function browserIsSameOriginSrc(src) {
+    if (!src) {
+      return false;
+    }
+    if (src.charAt(0) === "/") {
+      return true;
+    }
+    try {
+      var url = new URL(src, window.location.href);
+      return url.origin === window.location.origin;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function browserFrameWin() {
+    try {
+      return browserFrame.contentWindow;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function browserFrameDoc() {
+    try {
+      if (browserFrame.contentDocument) {
+        return browserFrame.contentDocument;
+      }
+      var win = browserFrame.contentWindow;
+      return win ? win.document : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function browserSyncDesignButton() {
+    var cross = state.browser.hasPage && !state.browser.sameOrigin;
+    var canDesign = state.browser.hasPage && state.browser.sameOrigin;
+    browserDesignBtn.disabled = !canDesign;
+    var active = state.browser.designMode && canDesign;
+    browserDesignBtn.classList.toggle("is-active", active);
+    browserDesignBtn.setAttribute("aria-pressed", active ? "true" : "false");
+    if (cross) {
+      browserHint.textContent = "跨域页面读不到样式，要抓请打开本地文件或本地起服务的页面";
+      browserHint.classList.add("is-warn");
+    } else if (canDesign) {
+      browserHint.textContent = "同源页面可开启设计模式：悬停高亮，点一下选中元素，Esc 退出。";
+      browserHint.classList.remove("is-warn");
+    } else {
+      browserHint.textContent = "输入本地文件绝对路径或 http(s) 地址打开页面。跨域页面读不到样式，要抓请打开本地文件或本地起服务的页面";
+      browserHint.classList.remove("is-warn");
+    }
+  }
+
+  function syncBrowserControls() {
+    browserNavBackBtn.disabled = state.browser.index <= 0;
+    browserNavForwardBtn.disabled = state.browser.index >= state.browser.history.length - 1;
+    browserNavReloadBtn.disabled = !state.browser.hasPage;
+    browserExternalBtn.disabled = !state.browser.hasPage && !browserUrlInput.value.trim();
+    browserSyncDesignButton();
+  }
+
+  function browserInjectDesignScriptOnce(script) {
+    var win = browserFrameWin();
+    var doc = browserFrameDoc();
+    if (!win || !doc) {
+      return false;
+    }
+    if (win.__agentRouterDesignMode || doc.getElementById("__ar-design-overlay")) {
+      return false;
+    }
+    var el = doc.createElement("script");
+    el.textContent = script;
+    (doc.head || doc.documentElement).appendChild(el);
+    if (el.parentNode) {
+      el.parentNode.removeChild(el);
+    }
+    return true;
+  }
+
+  function browserEnsureDesignScript() {
+    if (state.browser.designScript) {
+      return Promise.resolve(state.browser.designScript);
+    }
+    return api("/api/files/design-script").then(function (data) {
+      state.browser.designScript = data.script || "";
+      return state.browser.designScript;
+    });
+  }
+
+  function browserExitDesignMode() {
+    var win = browserFrameWin();
+    if (win) {
+      try {
+        if (typeof win.__agentRouterDesignCleanup === "function") {
+          win.__agentRouterDesignCleanup();
+        } else {
+          win.__agentRouterDesignMode = false;
+        }
+      } catch (err) {}
+    }
+    state.browser.designMode = false;
+    browserSyncDesignButton();
+  }
+
+  function browserSetDesignMode(on) {
+    if (!on) {
+      browserExitDesignMode();
+      return;
+    }
+    if (!state.browser.hasPage || !state.browser.sameOrigin) {
+      toast("跨域页面读不到样式，要抓请打开本地文件或本地起服务的页面");
+      browserSyncDesignButton();
+      return;
+    }
+    browserEnsureDesignScript().then(function (script) {
+      if (!script) {
+        toast("设计模式脚本是空的");
+        return;
+      }
+      var injected = browserInjectDesignScriptOnce(script);
+      var win = browserFrameWin();
+      if (!injected) {
+        if (win && win.__agentRouterDesignMode) {
+          state.browser.designMode = true;
+          browserSyncDesignButton();
+          return;
+        }
+        try {
+          if (win) {
+            win.eval(script);
+          }
+        } catch (err) {
+          toast("注入设计模式失败：" + (err && err.message ? err.message : "未知错误"));
+          return;
+        }
+      }
+      state.browser.designMode = true;
+      browserSyncDesignButton();
+      toast("设计模式已开启：悬停高亮，点一下选中，Esc 退出");
+    }).catch(function (err) {
+      toast("加载设计模式脚本失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function browserNavigate(target, pushHistory) {
+    if (!target) {
+      return;
+    }
+    browserExitDesignMode();
+    if (pushHistory) {
+      var hist = state.browser.history.slice(0, state.browser.index + 1);
+      hist.push(target);
+      state.browser.history = hist;
+      state.browser.index = hist.length - 1;
+    }
+    state.browser.target = target;
+    state.browser.hasPage = true;
+    state.browser.sameOrigin = browserIsSameOriginSrc(target.src);
+    state.browser.selected = null;
+    state.browser.localPath = target.localPath || "";
+    state.browser.url = target.localPath || target.input || target.src;
+    browserUrlInput.value = target.localPath || target.input || target.src;
+    renderDesignPanel(null);
+    browserFrame.src = target.src;
+    syncBrowserControls();
+  }
+
+  function browserHistoryGo(delta) {
+    var next = state.browser.index + delta;
+    if (next < 0 || next >= state.browser.history.length) {
+      return;
+    }
+    state.browser.index = next;
+    browserNavigate(state.browser.history[next], false);
+  }
+
+  function browserOpenFromInput() {
+    var target = browserResolveTarget(browserUrlInput.value);
+    if (!target) {
+      toast("先输入本地文件路径或 http(s) 地址");
+      return;
+    }
+    browserNavigate(target, true);
+  }
+
+  function browserReload() {
+    if (!state.browser.target) {
+      toast("还没有打开页面");
+      return;
+    }
+    try {
+      var win = browserFrameWin();
+      if (state.browser.sameOrigin && win && win.location) {
+        win.location.reload();
+        return;
+      }
+    } catch (err) {}
+    browserFrame.src = state.browser.target.src;
+  }
+
+  function browserOpenExternal() {
+    var target = state.browser.target;
+    if (!target) {
+      target = browserResolveTarget(browserUrlInput.value);
+    }
+    if (!target) {
+      toast("先输入要打开的地址或路径");
+      return;
+    }
+    var url = target.src;
+    if (url.charAt(0) === "/") {
+      url = window.location.origin + url;
+    }
+    window.open(url, "_blank", "noopener");
+  }
+
+  function openFileInBrowser(path) {
+    var target = { input: path, src: filesRawUrl(path), localPath: path };
+    setView("browser");
+    browserNavigate(target, true);
+  }
+
+  function renderDesignPanel(data) {
+    designStyles.textContent = "";
+    if (!data) {
+      designSelector.textContent = "未选中元素";
+      designHtml.textContent = "打开同源页面后点「设计模式」，鼠标悬停高亮，点一下选中元素";
+      designCopyBtn.disabled = true;
+      return;
+    }
+    designSelector.textContent = (data.selector || "") +
+      "（" + (data.width || 0) + "×" + (data.height || 0) + "）";
+    designHtml.textContent = data.outerHTML || "";
+    var styles = data.styles || {};
+    var keys = Object.keys(styles);
+    keys.forEach(function (key) {
+      var row = makeEl("div", "design-style-row");
+      row.appendChild(makeEl("span", "design-style-key", key));
+      row.appendChild(makeEl("span", "design-style-val", String(styles[key])));
+      designStyles.appendChild(row);
+    });
+    designCopyBtn.disabled = false;
+  }
+
+  function designTaskText(data) {
+    var filePath = state.browser.localPath || state.browser.url || "";
+    if (!filePath && state.browser.target) {
+      filePath = state.browser.target.localPath || state.browser.target.input || state.browser.target.src || "";
+    }
+    if (!filePath && data && data.url) {
+      filePath = data.url;
+    }
+    var lines = [
+      "【设计模式选中元素】",
+      "文件路径：" + (filePath || "未知"),
+      "页面地址：" + ((data && data.url) || (state.browser.target && state.browser.target.src) || ""),
+      "选中元素：" + ((data && data.selector) || "") +
+        "（" + ((data && data.width) || 0) + "×" + ((data && data.height) || 0) + "）",
+      "HTML：",
+      ((data && data.outerHTML) || ""),
+      "关键样式："
+    ];
+    var styles = (data && data.styles) || {};
+    Object.keys(styles).forEach(function (key) {
+      lines.push("  " + key + ": " + styles[key]);
+    });
+    return lines.join("\n");
+  }
+
+  function designCopyToComposer() {
+    if (!state.browser.selected) {
+      toast("先在设计模式里点一下要抓的元素");
+      return;
+    }
+    var text = designTaskText(state.browser.selected);
+    var current = messageInput.value.trim();
+    messageInput.value = current ? (current + "\n\n" + text) : text;
+    autoResize();
+    setView("chat");
+    messageInput.focus();
+    try {
+      messageInput.setSelectionRange(messageInput.value.length, messageInput.value.length);
+    } catch (err) {}
+    toast("已把选中元素的 HTML、样式和文件路径放进输入框，可修改后再发送");
+  }
+
+  function browserBindEvents() {
+    if (browserOpenBtn) {
+      browserOpenBtn.addEventListener("click", function () {
+        setView(state.view === "browser" ? "chat" : "browser");
+      });
+    }
+    if (browserBackBtn) {
+      browserBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (browserNavBackBtn) {
+      browserNavBackBtn.addEventListener("click", function () { browserHistoryGo(-1); });
+    }
+    if (browserNavForwardBtn) {
+      browserNavForwardBtn.addEventListener("click", function () { browserHistoryGo(1); });
+    }
+    if (browserNavReloadBtn) {
+      browserNavReloadBtn.addEventListener("click", browserReload);
+    }
+    if (browserGoBtn) {
+      browserGoBtn.addEventListener("click", browserOpenFromInput);
+    }
+    if (browserUrlInput) {
+      browserUrlInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          browserOpenFromInput();
+        }
+      });
+      browserUrlInput.addEventListener("input", syncBrowserControls);
+    }
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && state.browser.designMode) {
+        browserExitDesignMode();
+      }
+    });
+    if (browserExternalBtn) {
+      browserExternalBtn.addEventListener("click", browserOpenExternal);
+    }
+    if (browserDesignBtn) {
+      browserDesignBtn.addEventListener("click", function () {
+        if (state.browser.designMode) {
+          browserSetDesignMode(false);
+        } else {
+          browserSetDesignMode(true);
+        }
+      });
+    }
+    if (browserFrame) {
+      browserFrame.addEventListener("load", function () {
+        if (state.browser.designMode) {
+          state.browser.designMode = false;
+        }
+        if (state.browser.target) {
+          state.browser.sameOrigin = browserIsSameOriginSrc(state.browser.target.src);
+        }
+        syncBrowserControls();
+      });
+    }
+    if (designCopyBtn) {
+      designCopyBtn.addEventListener("click", designCopyToComposer);
+    }
+    window.addEventListener("message", function (event) {
+      var win = browserFrameWin();
+      if (!win || event.source !== win) {
+        return;
+      }
+      var data = event.data || {};
+      if (data.type === "agent-router-design-select") {
+        state.browser.selected = data;
+        state.browser.designMode = true;
+        renderDesignPanel(data);
+        browserSyncDesignButton();
+      } else if (data.type === "agent-router-design-exit") {
+        state.browser.designMode = false;
+        browserSyncDesignButton();
+      }
+    });
+    syncBrowserControls();
+  }
+
   function setView(view) {
-    if (["sessions", "chat", "task", "git", "map", "automation", "settings"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "files", "browser", "git", "map", "automation", "settings"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -4731,6 +5695,16 @@
     var onGit = view === "git";
     var onSettings = view === "settings";
     var onAutomation = view === "automation";
+    var onFiles = view === "files";
+    var onBrowser = view === "browser";
+    if (filesOpenBtn) {
+      filesOpenBtn.classList.toggle("is-active", onFiles);
+      filesOpenBtn.setAttribute("aria-pressed", onFiles ? "true" : "false");
+    }
+    if (browserOpenBtn) {
+      browserOpenBtn.classList.toggle("is-active", onBrowser);
+      browserOpenBtn.setAttribute("aria-pressed", onBrowser ? "true" : "false");
+    }
     if (automationOpenBtn) {
       automationOpenBtn.classList.toggle("is-active", onAutomation);
       automationOpenBtn.setAttribute("aria-pressed", onAutomation ? "true" : "false");
@@ -4786,6 +5760,12 @@
     }
     if (onAutomation) {
       loadAutomation();
+    }
+    if (onFiles) {
+      filesOnShow();
+    }
+    if (onBrowser) {
+      syncBrowserControls();
     }
   }
 
@@ -5403,6 +6383,8 @@
   function boot() {
     renderAll();
     mapBindEvents();
+    filesBindEvents();
+    browserBindEvents();
     automationBindEvents();
     setView("chat");
     autoResize();

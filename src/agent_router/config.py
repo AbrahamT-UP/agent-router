@@ -25,6 +25,8 @@ DEFAULTS: dict = {
     # 目录：工作目录是所有任务的默认落脚点
     "dirs": {
         "work_dir": str(Path.home() / "agent-router-work"),
+        # T19a 文件浏览额外允许的目录列表（当前会话项目目录和主目录白名单之外）
+        "allowed_dirs": [],
     },
     # 模型供应商：默认用 DeepSeek，key 由首次向导填
     "provider": {

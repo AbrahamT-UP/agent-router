@@ -95,6 +95,10 @@ T18 自动化接口：
   POST   /api/templates/run                  从模板一键起任务 {"id"}
   GET    /api/memory?scope=&project_dir=     读记忆文件（全局或项目）
   POST   /api/memory                         保存/清空记忆文件 {"scope","project_dir","text"}
+  GET    /api/files/tree?dir=<绝对目录>       列一层目录（文件树）
+  GET    /api/files/preview?path=<文件>       按类型预览（text/image/markdown/pdf/other）
+  GET    /api/files/raw?path=<文件>           原样回二进制（Content-Disposition: inline）
+  GET    /api/files/design-script            设计模式注入到同源页面的脚本
 """
 
 from __future__ import annotations
@@ -111,14 +115,14 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
 from . import automation
 from . import codemap
 from . import compress
 from . import config as cfgmod
-from . import coordinator, db, executor, git_hosts, mobile, notifications, remote_hosts, review, voice
+from . import coordinator, db, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, voice
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -922,6 +926,23 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/memory":
             self._memory_get()
+            return
+
+        # ---------- T19a 文件树与预览 ----------
+        if path == "/api/files/tree":
+            self._files_tree()
+            return
+
+        if path == "/api/files/preview":
+            self._files_preview()
+            return
+
+        if path == "/api/files/raw":
+            self._files_raw()
+            return
+
+        if path == "/api/files/design-script":
+            self._files_design_script()
             return
 
         self._api_error(404, "接口不存在")
@@ -4204,6 +4225,89 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return None
         return data
 
+    # ---------- T19a 文件树、预览与设计模式脚本 ----------
+
+    def _files_request_context(self):
+        """解析查询参数并汇总本次请求允许访问的目录白名单。"""
+        query = parse_qs(urlsplit(self.path).query)
+        session_id = ((query.get("session_id") or [""])[0] or "").strip()
+        if session_id and not _SESSION_ID_RE.match(session_id):
+            raise files_mod.FileAccessError(400, "会话编号格式不对")
+        project_dirs: list[str] = []
+        if session_id:
+            conn = self._connect()
+            try:
+                for task in db.list_tasks(conn, session_id=session_id):
+                    for key in ("base_dir", "workdir"):
+                        value = str(task.get(key) or "").strip()
+                        if value and value not in project_dirs:
+                            project_dirs.append(value)
+            finally:
+                conn.close()
+        try:
+            cfg = cfgmod.load_config()
+        except Exception:
+            cfg = {}
+        roots = files_mod.allowed_roots(config=cfg, project_dirs=project_dirs)
+        return query, session_id, roots
+
+    def _files_tree(self) -> None:
+        try:
+            query, _sid, roots = self._files_request_context()
+            raw_dir = (query.get("dir") or [""])[0]
+            data = files_mod.list_directory(raw_dir, roots)
+        except files_mod.FileAccessError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except OSError as exc:
+            self._api_error(500, f"读取目录失败：{exc}")
+            return
+        self._send_json(data)
+
+    def _files_preview(self) -> None:
+        try:
+            query, session_id, roots = self._files_request_context()
+            raw_path = (query.get("path") or [""])[0]
+            data = files_mod.preview_file(raw_path, roots)
+            if session_id and data.get("url"):
+                data["url"] = data["url"] + "&session_id=" + quote(session_id, safe="")
+        except files_mod.FileAccessError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except OSError as exc:
+            self._api_error(500, f"读取文件失败：{exc}")
+            return
+        self._send_json(data)
+
+    def _files_raw(self) -> None:
+        try:
+            query, _session_id, roots = self._files_request_context()
+            raw_path = (query.get("path") or [""])[0]
+            info = files_mod.read_raw(raw_path, roots)
+        except files_mod.FileAccessError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except OSError as exc:
+            self._api_error(500, f"读取文件失败：{exc}")
+            return
+        self._send_bytes(
+            200,
+            info["content_type"],
+            info["data"],
+            send_body=True,
+            cache_control="no-store",
+            extra_headers={"Content-Disposition": info["content_disposition"]},
+        )
+
+    def _files_design_script(self) -> None:
+        self._send_json(
+            {
+                "ok": True,
+                "script": files_mod.design_mode_script(),
+                "message": "设计模式脚本已就绪",
+            }
+        )
+
     # ---------- 响应 ----------
 
     def _api_error(self, status: int, message: str, send_body: bool = True) -> None:
@@ -4237,6 +4341,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         *,
         send_body: bool,
         cache_control: str,
+        extra_headers: dict | None = None,
     ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -4244,6 +4349,8 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         if send_body:
             try:
