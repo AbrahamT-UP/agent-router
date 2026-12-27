@@ -131,12 +131,21 @@ class LifecycleTest(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
 
+    def _occupy_low_port(self):
+        """占一个固定范围的端口（20000 起）；Windows 动态端口段常被系统保留、绑不上，不能拿 0 号端口凑合。"""
+        for candidate in range(20000, 24000):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", candidate))
+                s.listen(1)
+                return s, candidate
+            except OSError:
+                s.close()
+        self.skipTest("本机找不到可用的低位端口")
+
     def test_find_available_port_skips_occupied(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv, occupied = self._occupy_low_port()
         try:
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(1)
-            occupied = srv.getsockname()[1]
             port = lifecycle.find_available_port("127.0.0.1", occupied, max_tries=100)
             self.assertNotEqual(port, occupied)
             self.assertGreater(port, occupied)
@@ -151,12 +160,8 @@ class LifecycleTest(unittest.TestCase):
             lifecycle.find_available_port("127.0.0.1", 70000)
 
     def test_runtime_auto_port_logs_and_writes_state(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv, occupied = self._occupy_low_port()
         try:
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(1)
-            occupied = srv.getsockname()[1]
-
             cfg = cfgmod.load_config()
             cfg["server"]["host"] = "127.0.0.1"
             cfg["server"]["port"] = occupied
