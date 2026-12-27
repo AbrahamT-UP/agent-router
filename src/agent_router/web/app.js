@@ -939,6 +939,13 @@
       return title.indexOf(query) !== -1 || preview.indexOf(query) !== -1;
     });
 
+    // 群聊置顶：群聊排在全部单聊前面，其余保持原顺序
+    visible.sort(function (a, b) {
+      var ga = a.kind === "group" ? 0 : 1;
+      var gb = b.kind === "group" ? 0 : 1;
+      return ga - gb;
+    });
+
     if (visible.length === 0) {
       var emptyText = query
         ? "没有找到匹配的会话"

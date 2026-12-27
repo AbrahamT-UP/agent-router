@@ -177,6 +177,9 @@ button:focus-visible{outline-offset:1px}
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
 .conv-item.active .conv-title{color:#edf9f1}
+/* 群聊在列表里的名字用红色，方便一眼认出 */
+.conv-item.is-group .conv-title{color:#ff6b6b}
+.conv-item.is-group.active .conv-title{color:#ffb3b3}
 .conv-time{
   flex:0 0 auto;font-family:var(--mono);font-size:9px;color:#5f7068;
   font-variant-numeric:tabular-nums;
