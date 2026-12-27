@@ -322,6 +322,10 @@ def _make_tray_image(pil_image, pil_draw):
 
 def start_tray(window, url: str, importer=None):
     """尝试起系统托盘；pystray / pillow 缺失或启动失败都返回 None，不报错。"""
+    # macOS 上 pystray 的菜单栏图标必须在主线程起自己的事件循环，会和 pywebview 抢主线程，
+    # 表现是窗口一闪就整个退出。所以 macOS 不开托盘：关窗口就当退出（Windows 照旧）。
+    if sys.platform == "darwin":
+        return None
     import_fn = importer if importer is not None else try_import_module
     pystray = import_fn("pystray")
     if pystray is None:

@@ -290,11 +290,13 @@ class LauncherUnitTest(unittest.TestCase):
             return None
 
         opened = []
-        mode = launcher.open_ui(
-            "http://127.0.0.1:8765/",
-            importer=importer,
-            opener=lambda url: opened.append(url) or True,
-        )
+        # 托盘只在 Windows/Linux 起；macOS 上会和 pywebview 抢主线程，这里固定成 Windows 测原路径
+        with mock.patch("agent_router.launcher.sys.platform", "win32"):
+            mode = launcher.open_ui(
+                "http://127.0.0.1:8765/",
+                importer=importer,
+                opener=lambda url: opened.append(url) or True,
+            )
         self.assertEqual(mode, "window")
         self.assertEqual(calls["title"], "agent router")
         self.assertEqual(calls["url"], "http://127.0.0.1:8765/")
@@ -302,6 +304,17 @@ class LauncherUnitTest(unittest.TestCase):
         self.assertTrue(calls.get("started"))
         self.assertEqual(opened, [])
         self.assertIn("pystray", imported)
+
+    def test_start_tray_disabled_on_macos(self):
+        imported = []
+
+        def importer(name):
+            imported.append(name)
+            return None
+
+        with mock.patch("agent_router.launcher.sys.platform", "darwin"):
+            self.assertIsNone(launcher.start_tray(None, "http://127.0.0.1:8765/", importer=importer))
+        self.assertEqual(imported, [])
 
     def test_open_ui_no_window_skips_pywebview_import(self):
         imported = []
