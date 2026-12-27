@@ -45,6 +45,22 @@
   <main class="workspace" id="workspace" data-view="chat">
     <!-- 左栏：会话列表 -->
     <aside class="panel left-panel" id="panel-sessions" aria-label="会话列表">
+      <!-- T31 智能体区块：常驻在会话列表上方，可折叠 -->
+      <section class="agent-side" id="agentSidebar" aria-label="智能体">
+        <div class="agent-side-head">
+          <button type="button" class="agent-side-toggle" id="agentSidebarToggle" aria-expanded="true" aria-controls="agentSidebarBody">
+            <span class="agent-side-caret" aria-hidden="true">▾</span>
+            <span class="agent-side-title">智能体</span>
+            <span class="pane-count" id="agentCount">0</span>
+          </button>
+          <button type="button" class="new-btn" id="agentAddBtn">＋ 添加</button>
+        </div>
+        <div class="agent-side-body" id="agentSidebarBody">
+          <ul class="agent-side-list" id="agentSideList">
+            <li class="agent-side-empty">正在读取智能体…</li>
+          </ul>
+        </div>
+      </section>
       <div class="pane-head">
         <div class="pane-title">
           <span>会话</span>
@@ -86,6 +102,7 @@
           <div class="lane-sub" id="chatSub">在左侧选择或新建一个会话</div>
         </div>
         <div class="lane-side">
+          <span class="lane-chip" id="chatAgentChip" hidden></span>
           <span class="lane-chip">本地</span>
         </div>
       </div>
@@ -1082,6 +1099,103 @@
   </nav>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- T31 添加智能体弹窗：检测本机 CLI 候选 + 手动添加 -->
+<div class="modal-backdrop agent-modal-backdrop" id="agentAddOverlay" hidden>
+  <div class="agent-modal" id="agentAddModal" role="dialog" aria-modal="true" aria-labelledby="agentAddTitle">
+    <div class="agent-modal-head">
+      <div>
+        <div class="agent-modal-kicker">AGENTS</div>
+        <h2 class="agent-modal-title" id="agentAddTitle">添加智能体</h2>
+        <div class="agent-modal-sub">先检测本机命令行 AI；没检测到的可以点下面的「＋ 自己填一个（手动添加）」。</div>
+      </div>
+      <button type="button" class="agent-modal-close" id="agentAddCloseBtn" aria-label="关闭">×</button>
+    </div>
+    <div class="agent-modal-body">
+      <div class="agent-cand-list" id="agentCandidateList">
+        <div class="agent-empty">正在检测本机命令行 AI…</div>
+      </div>
+      <div class="agent-manual-box">
+        <button type="button" class="task-btn" id="agentManualToggle">＋ 自己填一个（手动添加）</button>
+        <div class="agent-cand-form agent-manual-form" id="agentManualForm" hidden>
+          <div class="agent-form-grid">
+            <label class="agent-field">
+              <span>名字</span>
+              <input id="agentManualName" type="text" placeholder="比如：我的命令行 AI" autocomplete="off">
+            </label>
+            <label class="agent-field">
+              <span>命令</span>
+              <input id="agentManualCommand" type="text" placeholder="my-cli --chat" autocomplete="off">
+            </label>
+            <label class="agent-field">
+              <span>供应商</span>
+              <select id="agentManualProvider" aria-label="手动添加的供应商"></select>
+            </label>
+            <label class="agent-field">
+              <span>模型</span>
+              <input id="agentManualModel" type="text" placeholder="留空就用供应商默认模型" autocomplete="off">
+            </label>
+            <label class="agent-field agent-field-wide">
+              <span>API Key（可不填）</span>
+              <input id="agentManualKey" type="password" placeholder="可不填：不填就用该供应商已存的 Key；填了就单独存给这个智能体" autocomplete="new-password">
+            </label>
+          </div>
+          <div class="agent-form-hint">没检测到的 CLI 可以在这里按实际可执行的命令添加，保存后就能在主界面选中它。</div>
+          <div class="agent-form-error" id="agentManualError"></div>
+          <div class="agent-form-actions">
+            <button type="button" class="task-btn" id="agentManualCancelBtn">取消</button>
+            <button type="button" class="task-btn primary" id="agentManualSaveBtn">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- T31 编辑智能体弹窗 -->
+<div class="modal-backdrop agent-modal-backdrop" id="agentEditOverlay" hidden>
+  <div class="agent-modal agent-edit-modal" id="agentEditModal" role="dialog" aria-modal="true" aria-labelledby="agentEditTitle">
+    <div class="agent-modal-head">
+      <div>
+        <div class="agent-modal-kicker">AGENTS</div>
+        <h2 class="agent-modal-title" id="agentEditTitle">编辑智能体</h2>
+        <div class="agent-modal-sub" id="agentEditSub"></div>
+      </div>
+      <button type="button" class="agent-modal-close" id="agentEditCloseBtn" aria-label="关闭">×</button>
+    </div>
+    <div class="agent-modal-body">
+      <div class="agent-form-grid">
+        <label class="agent-field">
+          <span>名字</span>
+          <input id="agentEditName" type="text" autocomplete="off">
+        </label>
+        <label class="agent-field">
+          <span>供应商</span>
+          <select id="agentEditProvider" aria-label="编辑的供应商"></select>
+        </label>
+        <label class="agent-field agent-field-wide">
+          <span>模型</span>
+          <input id="agentEditModel" type="text" placeholder="留空就用供应商默认模型" autocomplete="off">
+        </label>
+        <label class="agent-field agent-field-wide">
+          <span>API Key（留空 = 不改）</span>
+          <input id="agentEditKey" type="password" placeholder="留空 = 不改 Key；输入新 Key 保存后单独存给这个智能体" autocomplete="new-password">
+        </label>
+      </div>
+      <div class="agent-edit-mask" id="agentEditKeyMasked"></div>
+      <div class="agent-form-hint">只改填了的内容；Key 只保存在本机，界面只显示打码，不会回显明文。</div>
+      <div class="agent-edit-actions">
+        <button type="button" class="task-btn" id="agentEditTestBtn">测试</button>
+        <button type="button" class="task-btn danger" id="agentEditDeleteBtn">删除</button>
+        <span class="agent-edit-spacer"></span>
+        <button type="button" class="task-btn" id="agentEditCancelBtn">取消</button>
+        <button type="button" class="task-btn primary" id="agentEditSaveBtn">保存</button>
+      </div>
+      <div class="agent-result" id="agentEditTestResult"></div>
+      <div class="agent-form-error" id="agentEditError"></div>
+    </div>
+  </div>
+</div>
 
 <!-- T20 首次向导：四步全屏向导（没完成时打开首页自动弹出） -->
 <div class="modal-backdrop wizard-backdrop" id="wizardOverlay" hidden>

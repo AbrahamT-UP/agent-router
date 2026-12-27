@@ -4,7 +4,21 @@
   "use strict";
 
   var STORAGE_KEY = "agent-router.activeSessionId";
+  var SESSION_AGENTS_KEY = "agent-router.sessionAgents";
   var MAX_FILE_BYTES = 20 * 1024 * 1024;
+  // 内置供应商兜底列表（接口没返回供应商时用，和 T29 设置卡片的 PRESETS 一致）
+  var FALLBACK_PROVIDER_PRESETS = [
+    { id: "deepseek", name: "DeepSeek（深度求索）", model: "deepseek-v4-flash" },
+    { id: "kimi", name: "Kimi（月之暗面）", model: "kimi-latest" },
+    { id: "qwen", name: "通义千问（DashScope）", model: "qwen-max" },
+    { id: "zhipu", name: "智谱 GLM", model: "glm-4.5" },
+    { id: "siliconflow", name: "硅基流动 SiliconFlow", model: "deepseek-ai/DeepSeek-V3" },
+    { id: "doubao", name: "火山方舟（豆包）", model: "doubao-seed-1-6-250615" },
+    { id: "minimax", name: "MiniMax", model: "MiniMax-M2" },
+    { id: "openai", name: "OpenAI", model: "gpt-5" },
+    { id: "anthropic", name: "Anthropic（Claude）", model: "claude-sonnet-5-5" },
+    { id: "hunyuan", name: "腾讯混元", model: "hunyuan-turbos-latest" }
+  ];
 
   var workspace = document.getElementById("workspace");
   var sessionList = document.getElementById("sessionList");
@@ -200,6 +214,44 @@
   var agentCliRefreshBtn = document.getElementById("agentCliRefreshBtn");
   var agentCliList = document.getElementById("agentCliList");
   var agentProviderList = document.getElementById("agentProviderList");
+
+  // T31 主界面常驻「智能体」区块 + 添加/编辑弹窗
+  var agentSidebar = document.getElementById("agentSidebar");
+  var agentSidebarToggle = document.getElementById("agentSidebarToggle");
+  var agentSidebarBody = document.getElementById("agentSidebarBody");
+  var agentCount = document.getElementById("agentCount");
+  var agentAddBtn = document.getElementById("agentAddBtn");
+  var agentSideList = document.getElementById("agentSideList");
+  var chatAgentChip = document.getElementById("chatAgentChip");
+  var agentAddOverlay = document.getElementById("agentAddOverlay");
+  var agentAddModal = document.getElementById("agentAddModal");
+  var agentAddCloseBtn = document.getElementById("agentAddCloseBtn");
+  var agentCandidateList = document.getElementById("agentCandidateList");
+  var agentManualToggle = document.getElementById("agentManualToggle");
+  var agentManualForm = document.getElementById("agentManualForm");
+  var agentManualName = document.getElementById("agentManualName");
+  var agentManualCommand = document.getElementById("agentManualCommand");
+  var agentManualProvider = document.getElementById("agentManualProvider");
+  var agentManualModel = document.getElementById("agentManualModel");
+  var agentManualKey = document.getElementById("agentManualKey");
+  var agentManualError = document.getElementById("agentManualError");
+  var agentManualSaveBtn = document.getElementById("agentManualSaveBtn");
+  var agentManualCancelBtn = document.getElementById("agentManualCancelBtn");
+  var agentEditOverlay = document.getElementById("agentEditOverlay");
+  var agentEditModal = document.getElementById("agentEditModal");
+  var agentEditCloseBtn = document.getElementById("agentEditCloseBtn");
+  var agentEditSub = document.getElementById("agentEditSub");
+  var agentEditName = document.getElementById("agentEditName");
+  var agentEditProvider = document.getElementById("agentEditProvider");
+  var agentEditModel = document.getElementById("agentEditModel");
+  var agentEditKey = document.getElementById("agentEditKey");
+  var agentEditKeyMasked = document.getElementById("agentEditKeyMasked");
+  var agentEditTestBtn = document.getElementById("agentEditTestBtn");
+  var agentEditDeleteBtn = document.getElementById("agentEditDeleteBtn");
+  var agentEditSaveBtn = document.getElementById("agentEditSaveBtn");
+  var agentEditCancelBtn = document.getElementById("agentEditCancelBtn");
+  var agentEditTestResult = document.getElementById("agentEditTestResult");
+  var agentEditError = document.getElementById("agentEditError");
   var compressEnabled = document.getElementById("compressEnabled");
   var compressStats = document.getElementById("compressStats");
   var taskCompress = document.getElementById("taskCompress");
@@ -418,6 +470,7 @@
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
+  var agentRowEls = {};
 
   var state = {
     sessions: [],
@@ -485,6 +538,16 @@
       cli: { current: "", items: [] },
       providers: { current: "", items: [] }
     },
+    agents: {
+      items: [],
+      defaultId: "",
+      candidates: [],
+      editingId: "",
+      lastAt: 0,
+      busy: false,
+      loaded: false
+    },
+    sessionAgents: {},
     voice: {
       level: "normal",
       levels: [],
@@ -810,6 +873,7 @@
 
   function renderChat() {
     var session = activeSession();
+    renderChatAgentChip();
     messageFeed.textContent = "";
 
     if (!session) {
@@ -1888,6 +1952,946 @@
     });
   }
 
+  // ---------- T31 主界面常驻「智能体」列表 + 添加/编辑弹窗 ----------
+
+  function loadSessionAgents() {
+    try {
+      var raw = window.localStorage.getItem(SESSION_AGENTS_KEY);
+      if (!raw) {
+        return;
+      }
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        state.sessionAgents = parsed;
+      }
+    } catch (e) {
+      /* localStorage 不可用或内容损坏时忽略 */
+    }
+  }
+
+  function saveSessionAgents() {
+    try {
+      window.localStorage.setItem(SESSION_AGENTS_KEY, JSON.stringify(state.sessionAgents || {}));
+    } catch (e) {
+      /* 隐私模式下 localStorage 不可用，忽略即可 */
+    }
+  }
+
+  function findAgent(id) {
+    if (!id) {
+      return null;
+    }
+    var items = state.agents.items || [];
+    for (var i = 0; i < items.length; i += 1) {
+      if (items[i] && items[i].id === id) {
+        return items[i];
+      }
+    }
+    return null;
+  }
+
+  function agentForSession(sid) {
+    if (!sid) {
+      return "";
+    }
+    var mapped = state.sessionAgents ? state.sessionAgents[sid] : "";
+    if (mapped && findAgent(mapped)) {
+      return mapped;
+    }
+    var def = state.agents.defaultId;
+    if (def && findAgent(def)) {
+      return def;
+    }
+    var items = state.agents.items || [];
+    return items.length ? (items[0].id || "") : "";
+  }
+
+  function renderChatAgentChip() {
+    if (!chatAgentChip) {
+      return;
+    }
+    var session = activeSession();
+    var aid = session ? agentForSession(session.id) : "";
+    var agent = aid ? findAgent(aid) : null;
+    if (!agent) {
+      chatAgentChip.hidden = true;
+      chatAgentChip.textContent = "";
+      chatAgentChip.removeAttribute("title");
+      return;
+    }
+    chatAgentChip.hidden = false;
+    chatAgentChip.textContent = "智能体：" + (agent.name || agent.id || "");
+    var meta = [];
+    if (agent.provider_name || agent.provider_id) {
+      meta.push(agent.provider_name || agent.provider_id);
+    }
+    if (agent.model) {
+      meta.push(agent.model);
+    }
+    chatAgentChip.title = meta.join(" · ");
+  }
+
+  function providerOptions() {
+    var items = state.agent && state.agent.providers && Array.isArray(state.agent.providers.items)
+      ? state.agent.providers.items : [];
+    var out = [];
+    items.forEach(function (item) {
+      if (item && item.id) {
+        out.push(item);
+      }
+    });
+    return out.length ? out : FALLBACK_PROVIDER_PRESETS.slice();
+  }
+
+  function providerDefaultModel(providerId) {
+    var items = providerOptions();
+    for (var i = 0; i < items.length; i += 1) {
+      if (items[i] && items[i].id === providerId) {
+        return items[i].model || "";
+      }
+    }
+    return "";
+  }
+
+  function populateProviderSelect(select, selectedId) {
+    if (!select) {
+      return "";
+    }
+    var items = providerOptions();
+    select.textContent = "";
+    var found = false;
+    items.forEach(function (item) {
+      var opt = makeEl("option", "", item.name || item.id);
+      opt.value = item.id;
+      opt.dataset.model = item.model || "";
+      if (selectedId && item.id === selectedId) {
+        opt.selected = true;
+        found = true;
+      }
+      select.appendChild(opt);
+    });
+    if (selectedId && !found) {
+      var extra = makeEl("option", "", selectedId);
+      extra.value = selectedId;
+      extra.dataset.model = "";
+      select.appendChild(extra);
+      found = true;
+    }
+    if (selectedId) {
+      select.value = selectedId;
+    } else if (select.options.length) {
+      select.selectedIndex = 0;
+    }
+    return select.value;
+  }
+
+  function loadProviderPresets() {
+    return api("/api/agent/settings").then(function (data) {
+      if (data) {
+        if (data.cli) {
+          state.agent.cli = data.cli;
+        }
+        if (data.providers) {
+          state.agent.providers = data.providers;
+        }
+      }
+      return data;
+    }, function () {
+      return null;
+    });
+  }
+
+  function agentRunningTitle(item) {
+    var tid = item && item.running_task_id ? item.running_task_id : "";
+    if (!tid) {
+      return "";
+    }
+    var tasks = state.overviewTasks || [];
+    for (var i = 0; i < tasks.length; i += 1) {
+      if (tasks[i] && tasks[i].id === tid) {
+        return String(tasks[i].title || tasks[i].prompt || "");
+      }
+    }
+    return "";
+  }
+
+  function agentStatusDisplay(item) {
+    var st = item && item.status ? item.status : "";
+    var base = (item && item.status_text) || ({
+      idle: "空闲",
+      running: "正在干活",
+      no_cli: "没装 CLI",
+      no_key: "没配 Key"
+    }[st] || st || "空闲");
+    if (st === "running") {
+      var title = agentRunningTitle(item).trim();
+      if (title) {
+        if (title.length > 20) {
+          title = title.slice(0, 20) + "…";
+        }
+        return base + "：" + title;
+      }
+    }
+    return base;
+  }
+
+  function buildAgentRow(id) {
+    var li = makeEl("li", "agent-side-item");
+    li.dataset.id = id;
+    var main = makeEl("button", "agent-side-main");
+    main.type = "button";
+    var top = makeEl("div", "agent-side-top");
+    var name = makeEl("span", "agent-side-name");
+    top.appendChild(name);
+    var badge = makeEl("span", "agent-side-badge", "默认");
+    badge.hidden = true;
+    top.appendChild(badge);
+    main.appendChild(top);
+    var sub = makeEl("div", "agent-side-sub");
+    main.appendChild(sub);
+    var status = makeEl("div", "agent-side-status");
+    var dot = makeEl("span", "agent-side-dot");
+    dot.setAttribute("aria-hidden", "true");
+    status.appendChild(dot);
+    var statusText = makeEl("span", "agent-side-status-text");
+    status.appendChild(statusText);
+    main.appendChild(status);
+    main.addEventListener("click", function () {
+      chooseAgent(id);
+    });
+    li.appendChild(main);
+    var edit = makeEl("button", "agent-side-edit", "编辑");
+    edit.type = "button";
+    edit.addEventListener("click", function (event) {
+      event.stopPropagation();
+      openEditDialog(id);
+    });
+    li.appendChild(edit);
+    li._name = name;
+    li._badge = badge;
+    li._sub = sub;
+    li._status = status;
+    li._dot = dot;
+    li._statusText = statusText;
+    li._main = main;
+    li._edit = edit;
+    return li;
+  }
+
+  function updateAgentRow(row, item, currentAgentId) {
+    var st = item.status || "";
+    var statusClass = st === "running" ? "is-running" : (st === "idle" ? "is-idle" : "is-missing");
+    var text = agentStatusDisplay(item);
+    row._name.textContent = item.name || "未命名智能体";
+    row._badge.hidden = !(item.id && item.id === state.agents.defaultId);
+    var subParts = [];
+    if (item.provider_name || item.provider_id) {
+      subParts.push(item.provider_name || item.provider_id);
+    }
+    subParts.push(item.model || "未指定模型");
+    row._sub.textContent = subParts.join(" · ");
+    row._statusText.textContent = text;
+    row._status.className = "agent-side-status " + statusClass;
+    row._dot.className = "agent-side-dot " + statusClass;
+    row.classList.toggle("is-selected", !!currentAgentId && currentAgentId === item.id);
+    row._main.setAttribute("aria-label", "使用智能体 " + (item.name || "") + "（" + text + "）");
+    row._main.title = text;
+    row._edit.dataset.id = item.id || "";
+    row._edit.title = "编辑智能体 " + (item.name || "");
+  }
+
+  function renderAgents() {
+    if (!agentSideList) {
+      return;
+    }
+    var items = Array.isArray(state.agents.items) ? state.agents.items : [];
+    if (agentCount) {
+      agentCount.textContent = String(items.length);
+    }
+    var emptyEl = agentSideList.querySelector(".agent-side-empty");
+    if (!items.length) {
+      Object.keys(agentRowEls).forEach(function (id) {
+        var row = agentRowEls[id];
+        if (row && row.parentNode) {
+          row.parentNode.removeChild(row);
+        }
+        delete agentRowEls[id];
+      });
+      if (!emptyEl) {
+        agentSideList.textContent = "";
+        emptyEl = makeEl("li", "agent-side-empty", "");
+        agentSideList.appendChild(emptyEl);
+      }
+      emptyEl.textContent = state.agents.loaded
+        ? "还没有智能体，点右上角「＋ 添加」"
+        : "正在读取智能体…";
+      renderChatAgentChip();
+      return;
+    }
+    if (emptyEl && emptyEl.parentNode) {
+      emptyEl.parentNode.removeChild(emptyEl);
+    }
+    var currentAgentId = "";
+    if (state.activeId && activeSession()) {
+      currentAgentId = agentForSession(state.activeId);
+    }
+    var seen = {};
+    items.forEach(function (item, idx) {
+      var id = item && item.id ? String(item.id) : "";
+      if (!id) {
+        return;
+      }
+      seen[id] = true;
+      var row = agentRowEls[id];
+      if (!row) {
+        row = buildAgentRow(id);
+        agentRowEls[id] = row;
+      }
+      updateAgentRow(row, item, currentAgentId);
+      var expected = agentSideList.children[idx] || null;
+      if (expected !== row) {
+        agentSideList.insertBefore(row, expected);
+      }
+    });
+    Object.keys(agentRowEls).forEach(function (id) {
+      if (!seen[id]) {
+        var row = agentRowEls[id];
+        if (row && row.parentNode) {
+          row.parentNode.removeChild(row);
+        }
+        delete agentRowEls[id];
+      }
+    });
+    renderChatAgentChip();
+  }
+
+  function loadAgents() {
+    if (state.agents.busy) {
+      return Promise.resolve();
+    }
+    state.agents.busy = true;
+    state.agents.lastAt = Date.now();
+    return api("/api/agents").then(function (data) {
+      state.agents.busy = false;
+      state.agents.loaded = true;
+      state.agents.items = Array.isArray(data.items) ? data.items : [];
+      state.agents.defaultId = data.default_id ||
+        (state.agents.items.length ? (state.agents.items[0].id || "") : "");
+      renderAgents();
+      return data;
+    }, function (err) {
+      state.agents.busy = false;
+      state.agents.lastAt = Date.now();
+      if (!state.agents.loaded && agentSideList) {
+        state.agents.loaded = true;
+        var msg = "读取智能体列表失败：" + (err && err.message ? err.message : "网络错误");
+        var emptyEl = agentSideList.querySelector(".agent-side-empty");
+        if (emptyEl) {
+          emptyEl.textContent = msg;
+        } else {
+          agentSideList.textContent = "";
+          agentSideList.appendChild(makeEl("li", "agent-side-empty", msg));
+        }
+      }
+      return null;
+    });
+  }
+
+  function chooseAgent(agentId) {
+    var agent = findAgent(agentId);
+    if (!agent) {
+      return;
+    }
+    var session = activeSession();
+    if (!session) {
+      createSessionRemote(agentId).then(function () {
+        toast("已新建会话，使用智能体：" + (agent.name || ""));
+        if (state.view !== "chat") {
+          setView("chat");
+        }
+        messageInput.focus();
+      }).catch(function (err) {
+        toast("新建会话失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+      return;
+    }
+    state.sessionAgents[session.id] = agentId;
+    saveSessionAgents();
+    renderAgents();
+    renderChat();
+    toast("当前会话改用智能体：" + (agent.name || ""));
+    if (state.view !== "chat") {
+      setView("chat");
+    }
+  }
+
+  function copyInstallHint(text) {
+    var done = function () {
+      toast("已复制安装命令");
+    };
+    if (window.navigator && window.navigator.clipboard && window.navigator.clipboard.writeText) {
+      window.navigator.clipboard.writeText(text).then(done, function () {
+        fallbackCopyText(text, done);
+      });
+    } else {
+      fallbackCopyText(text, done);
+    }
+  }
+
+  function makeAgentField(labelText, control, wide) {
+    var label = makeEl("label", "agent-field" + (wide ? " agent-field-wide" : ""));
+    label.appendChild(makeEl("span", "", labelText));
+    label.appendChild(control);
+    return label;
+  }
+
+  function renderCandidates() {
+    if (!agentCandidateList) {
+      return;
+    }
+    agentCandidateList.textContent = "";
+    var items = state.agents.candidates || [];
+    if (!items.length) {
+      agentCandidateList.appendChild(makeEl(
+        "div",
+        "agent-empty",
+        "没有可选的命令行 AI，可以点下面的「＋ 自己填一个（手动添加）」。"
+      ));
+      return;
+    }
+    items.forEach(function (item) {
+      renderCandidateRow(item);
+    });
+  }
+
+  function renderCandidateRow(item) {
+    var cli = item.cli || "";
+    var row = makeEl(
+      "div",
+      "agent-cand-row" + (item.added ? " is-added" : "") + (item.found ? "" : " is-missing")
+    );
+    row.dataset.cli = cli;
+    var main = makeEl("div", "agent-cand-main");
+    var head = makeEl("div", "agent-cand-head");
+    head.appendChild(makeEl("span", "agent-cand-name", item.name || cli || ""));
+    var stateText = item.found
+      ? ("已装" + (item.version ? " " + item.version : ""))
+      : "没装";
+    head.appendChild(makeEl("span", "agent-cand-state" + (item.found ? " is-ok" : ""), stateText));
+    if (item.added) {
+      head.appendChild(makeEl("span", "agent-side-badge", "已添加"));
+    }
+    main.appendChild(head);
+    if (item.description) {
+      main.appendChild(makeEl("div", "agent-cand-desc", item.description));
+    }
+    if (!item.found) {
+      var hint = item.install_hint || "";
+      if (hint) {
+        var cmdRow = makeEl("div", "agent-cand-cmd-row");
+        cmdRow.appendChild(makeEl("code", "agent-cand-cmd", hint));
+        var copyBtn = makeEl("button", "task-btn agent-copy-btn", "复制");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", function () {
+          copyInstallHint(hint);
+        });
+        cmdRow.appendChild(copyBtn);
+        main.appendChild(cmdRow);
+        main.appendChild(makeEl(
+          "div",
+          "agent-cand-hint",
+          "建议安装提示：" + hint + "。装好后重启 agent router，再点「重新检测」或刷新本窗口。"
+        ));
+      } else {
+        main.appendChild(makeEl(
+          "div",
+          "agent-cand-hint",
+          "建议安装提示：没检测到这个命令行 AI，可按官网说明安装后重新检测。"
+        ));
+      }
+    }
+    row.appendChild(main);
+    var acts = makeEl("div", "agent-cand-acts");
+    var addBtn = makeEl("button", "task-btn primary", item.added ? "已添加" : "添加");
+    addBtn.type = "button";
+    addBtn.disabled = !!item.added;
+    addBtn.addEventListener("click", function () {
+      openCandidateForm(row, item, addBtn);
+    });
+    acts.appendChild(addBtn);
+    row.appendChild(acts);
+    agentCandidateList.appendChild(row);
+  }
+
+  function openCandidateForm(row, item, addBtn) {
+    var existing = row.querySelector(".agent-cand-form");
+    if (existing) {
+      existing.parentNode.removeChild(existing);
+      addBtn.textContent = "添加";
+      return;
+    }
+    var form = makeEl("div", "agent-cand-form");
+    var grid = makeEl("div", "agent-form-grid");
+
+    var nameInput = makeEl("input");
+    nameInput.type = "text";
+    nameInput.value = item.name || item.cli || "";
+    nameInput.autocomplete = "off";
+    nameInput.setAttribute("aria-label", "智能体名字");
+
+    var providerSelect = makeEl("select");
+    providerSelect.setAttribute("aria-label", "供应商");
+    populateProviderSelect(providerSelect, state.agent.providers.current || "");
+
+    var modelInput = makeEl("input");
+    modelInput.type = "text";
+    modelInput.value = providerDefaultModel(providerSelect.value);
+    modelInput.placeholder = "留空就用供应商默认模型";
+    modelInput.autocomplete = "off";
+    modelInput.setAttribute("aria-label", "模型");
+    providerSelect.addEventListener("change", function () {
+      modelInput.value = providerDefaultModel(providerSelect.value);
+    });
+
+    var keyInput = makeEl("input");
+    keyInput.type = "password";
+    keyInput.autocomplete = "new-password";
+    keyInput.placeholder = "可不填：不填就用该供应商已存的 Key；填了就单独存给这个智能体";
+    keyInput.setAttribute("aria-label", "API Key");
+
+    grid.appendChild(makeAgentField("名字", nameInput, false));
+    grid.appendChild(makeAgentField("供应商", providerSelect, false));
+    grid.appendChild(makeAgentField("模型", modelInput, false));
+    grid.appendChild(makeAgentField("API Key（可不填）", keyInput, true));
+    form.appendChild(grid);
+    form.appendChild(makeEl(
+      "div",
+      "agent-form-hint",
+      "Key 只保存在本机，界面只显示打码；不填就沿用该供应商已存的 Key。"
+    ));
+    var errorEl = makeEl("div", "agent-form-error");
+    form.appendChild(errorEl);
+
+    var actions = makeEl("div", "agent-form-actions");
+    var cancelBtn = makeEl("button", "task-btn", "取消");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", function () {
+      if (form.parentNode) {
+        form.parentNode.removeChild(form);
+      }
+      addBtn.textContent = "添加";
+    });
+    var saveBtn = makeEl("button", "task-btn primary", "保存");
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", function () {
+      errorEl.textContent = "";
+      var payload = {
+        name: nameInput.value.trim(),
+        cli: item.cli,
+        provider_id: providerSelect.value,
+        model: modelInput.value.trim()
+      };
+      var keyVal = keyInput.value.trim();
+      if (keyVal) {
+        payload.api_key = keyVal;
+      }
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      saveBtn.textContent = "正在保存…";
+      apiJson("/api/agents", "POST", payload).then(function (data) {
+        toast("已添加智能体：" + ((data && data.agent && data.agent.name) || payload.name));
+        if (form.parentNode) {
+          form.parentNode.removeChild(form);
+        }
+        addBtn.textContent = "添加";
+        loadAgents();
+        loadCandidates().catch(function () {});
+      }, function (err) {
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+        saveBtn.textContent = "保存";
+        errorEl.textContent = err && err.message ? err.message : "保存失败";
+      });
+    });
+    actions.appendChild(cancelBtn);
+    actions.appendChild(saveBtn);
+    form.appendChild(actions);
+    row.appendChild(form);
+    addBtn.textContent = "收起";
+  }
+
+  function loadCandidates() {
+    return api("/api/agents/candidates").then(function (data) {
+      state.agents.candidates = Array.isArray(data.items) ? data.items : [];
+      if (agentAddOverlay && !agentAddOverlay.hidden) {
+        renderCandidates();
+      }
+      return state.agents.candidates;
+    });
+  }
+
+  function initManualProviderSelect() {
+    if (!agentManualProvider) {
+      return;
+    }
+    var current = agentManualProvider.value || "";
+    populateProviderSelect(agentManualProvider, current || undefined);
+    if (agentManualModel && !agentManualModel.value) {
+      agentManualModel.value = providerDefaultModel(agentManualProvider.value);
+    }
+  }
+
+  function openAddDialog() {
+    if (!agentAddOverlay) {
+      return;
+    }
+    agentAddOverlay.hidden = false;
+    if (agentManualForm) {
+      agentManualForm.hidden = true;
+    }
+    if (agentManualError) {
+      agentManualError.textContent = "";
+    }
+    if (agentManualKey) {
+      agentManualKey.value = "";
+    }
+    if (agentManualName) {
+      agentManualName.value = "";
+    }
+    if (agentManualCommand) {
+      agentManualCommand.value = "";
+    }
+    if (agentManualModel) {
+      agentManualModel.value = "";
+    }
+    if (agentCandidateList) {
+      agentCandidateList.textContent = "";
+      agentCandidateList.appendChild(makeEl("div", "agent-empty", "正在检测本机命令行 AI…"));
+    }
+    var settingsPromise = loadProviderPresets();
+    Promise.all([api("/api/agents/candidates"), settingsPromise]).then(function (results) {
+      var data = results[0] || {};
+      state.agents.candidates = Array.isArray(data.items) ? data.items : [];
+      renderCandidates();
+      if (agentManualForm && !agentManualForm.hidden) {
+        initManualProviderSelect();
+      }
+    }, function (err) {
+      if (agentCandidateList) {
+        agentCandidateList.textContent = "";
+        agentCandidateList.appendChild(makeEl(
+          "div",
+          "agent-empty",
+          "读取候选 CLI 列表失败：" + (err && err.message ? err.message : "网络错误")
+        ));
+      }
+    });
+  }
+
+  function closeAddDialog() {
+    if (!agentAddOverlay) {
+      return;
+    }
+    agentAddOverlay.hidden = true;
+    if (agentCandidateList) {
+      agentCandidateList.textContent = "";
+    }
+    if (agentManualForm) {
+      agentManualForm.hidden = true;
+    }
+    if (agentManualKey) {
+      agentManualKey.value = "";
+    }
+    if (agentManualError) {
+      agentManualError.textContent = "";
+    }
+    if (agentManualSaveBtn) {
+      agentManualSaveBtn.disabled = false;
+      agentManualSaveBtn.textContent = "保存";
+    }
+  }
+
+  function saveManualAgent() {
+    if (!agentManualSaveBtn) {
+      return;
+    }
+    agentManualError.textContent = "";
+    var payload = {
+      name: agentManualName.value.trim(),
+      cli: "custom",
+      command: agentManualCommand.value.trim(),
+      provider_id: agentManualProvider.value,
+      model: agentManualModel.value.trim()
+    };
+    var keyVal = agentManualKey.value.trim();
+    if (keyVal) {
+      payload.api_key = keyVal;
+    }
+    agentManualSaveBtn.disabled = true;
+    var oldText = agentManualSaveBtn.textContent;
+    agentManualSaveBtn.textContent = "正在保存…";
+    apiJson("/api/agents", "POST", payload).then(function (data) {
+      agentManualSaveBtn.disabled = false;
+      agentManualSaveBtn.textContent = oldText;
+      toast("已添加智能体：" + ((data && data.agent && data.agent.name) || payload.name));
+      closeAddDialog();
+      loadAgents();
+    }, function (err) {
+      agentManualSaveBtn.disabled = false;
+      agentManualSaveBtn.textContent = oldText;
+      agentManualError.textContent = err && err.message ? err.message : "保存失败";
+    });
+  }
+
+  function openEditDialog(agentId) {
+    var item = findAgent(agentId);
+    if (!item || !agentEditOverlay) {
+      return;
+    }
+    state.agents.editingId = agentId;
+    agentEditOverlay.hidden = false;
+    agentEditSub.textContent = item.cli_name ? ("类型：" + item.cli_name) : "";
+    agentEditName.value = item.name || "";
+    agentEditModel.value = item.model || "";
+    agentEditKey.value = "";
+    agentEditKeyMasked.textContent = "当前 Key：" + (
+      item.has_key ? (item.key_masked || "已设置（打码显示）") : "未设置"
+    );
+    agentEditTestResult.textContent = "";
+    agentEditTestResult.className = "agent-result";
+    agentEditError.textContent = "";
+    agentEditDeleteBtn.disabled = false;
+    agentEditSaveBtn.disabled = false;
+    agentEditTestBtn.disabled = false;
+    populateProviderSelect(agentEditProvider, item.provider_id || (state.agent.providers.current || ""));
+    loadProviderPresets().then(function () {
+      if (state.agents.editingId !== agentId || agentEditOverlay.hidden) {
+        return;
+      }
+      var current = agentEditProvider.value || item.provider_id || "";
+      populateProviderSelect(agentEditProvider, current);
+    });
+  }
+
+  function closeEditDialog() {
+    if (!agentEditOverlay) {
+      return;
+    }
+    agentEditOverlay.hidden = true;
+    state.agents.editingId = "";
+    if (agentEditKey) {
+      agentEditKey.value = "";
+    }
+    if (agentEditKeyMasked) {
+      agentEditKeyMasked.textContent = "";
+    }
+    if (agentEditTestResult) {
+      agentEditTestResult.textContent = "";
+      agentEditTestResult.className = "agent-result";
+    }
+    if (agentEditError) {
+      agentEditError.textContent = "";
+    }
+    if (agentEditSaveBtn) {
+      agentEditSaveBtn.disabled = false;
+      agentEditSaveBtn.textContent = "保存";
+    }
+    if (agentEditDeleteBtn) {
+      agentEditDeleteBtn.disabled = false;
+    }
+    if (agentEditTestBtn) {
+      agentEditTestBtn.disabled = false;
+    }
+  }
+
+  function saveEditAgent() {
+    var id = state.agents.editingId;
+    if (!id || !agentEditSaveBtn) {
+      return;
+    }
+    agentEditError.textContent = "";
+    var payload = {
+      name: agentEditName.value.trim(),
+      provider_id: agentEditProvider.value,
+      model: agentEditModel.value.trim()
+    };
+    var keyVal = agentEditKey.value.trim();
+    if (keyVal) {
+      payload.api_key = keyVal;
+    }
+    agentEditSaveBtn.disabled = true;
+    agentEditSaveBtn.textContent = "正在保存…";
+    apiJson("/api/agents/" + encodeURIComponent(id), "PATCH", payload).then(function (data) {
+      toast("已保存智能体：" + ((data && data.agent && data.agent.name) || payload.name));
+      closeEditDialog();
+      loadAgents();
+    }, function (err) {
+      agentEditSaveBtn.disabled = false;
+      agentEditSaveBtn.textContent = "保存";
+      agentEditError.textContent = err && err.message ? err.message : "保存失败";
+    });
+  }
+
+  function testEditAgent() {
+    var id = state.agents.editingId;
+    if (!id || !agentEditTestBtn) {
+      return;
+    }
+    agentEditError.textContent = "";
+    agentEditTestBtn.disabled = true;
+    agentEditTestResult.textContent = "正在测试连通…";
+    agentEditTestResult.className = "agent-result";
+    apiJson("/api/agents/" + encodeURIComponent(id) + "/test", "POST", {}).then(function (data) {
+      agentEditTestBtn.disabled = false;
+      var ok = !!(data && data.ok);
+      agentEditTestResult.textContent = (data && data.message) ? data.message : (ok ? "连接成功" : "连接失败");
+      agentEditTestResult.className = "agent-result " + (ok ? "is-ok" : "is-fail");
+    }, function (err) {
+      agentEditTestBtn.disabled = false;
+      agentEditTestResult.textContent = "测试失败：" + (err && err.message ? err.message : "网络错误");
+      agentEditTestResult.className = "agent-result is-fail";
+    });
+  }
+
+  function deleteEditAgent() {
+    var id = state.agents.editingId;
+    if (!id || !agentEditDeleteBtn) {
+      return;
+    }
+    var item = findAgent(id);
+    var name = item && item.name ? item.name : "";
+    if (!window.confirm("确定删除智能体「" + name + "」吗？它的单独 Key 也会一起删除。")) {
+      return;
+    }
+    agentEditError.textContent = "";
+    agentEditDeleteBtn.disabled = true;
+    api("/api/agents/" + encodeURIComponent(id), { method: "DELETE" }).then(function () {
+      Object.keys(state.sessionAgents || {}).forEach(function (sid) {
+        if (state.sessionAgents[sid] === id) {
+          delete state.sessionAgents[sid];
+        }
+      });
+      saveSessionAgents();
+      toast("已删除智能体");
+      closeEditDialog();
+      loadAgents();
+      renderChat();
+    }, function (err) {
+      agentEditDeleteBtn.disabled = false;
+      agentEditError.textContent = err && err.message ? err.message : "删除失败";
+    });
+  }
+
+  if (agentSidebarToggle && agentSidebarBody) {
+    agentSidebarToggle.addEventListener("click", function () {
+      var nowHidden = !agentSidebarBody.hidden;
+      agentSidebarBody.hidden = nowHidden;
+      agentSidebarToggle.setAttribute("aria-expanded", nowHidden ? "false" : "true");
+      var caret = agentSidebarToggle.querySelector(".agent-side-caret");
+      if (caret) {
+        caret.textContent = nowHidden ? "▸" : "▾";
+      }
+    });
+  }
+  if (agentAddBtn) {
+    agentAddBtn.addEventListener("click", openAddDialog);
+  }
+  if (agentAddCloseBtn) {
+    agentAddCloseBtn.addEventListener("click", closeAddDialog);
+  }
+  if (agentAddOverlay) {
+    agentAddOverlay.addEventListener("click", function (event) {
+      if (event.target === agentAddOverlay) {
+        closeAddDialog();
+      }
+    });
+  }
+  if (agentManualToggle) {
+    agentManualToggle.addEventListener("click", function () {
+      if (!agentManualForm) {
+        return;
+      }
+      var willShow = agentManualForm.hidden;
+      agentManualForm.hidden = !willShow;
+      if (agentManualError) {
+        agentManualError.textContent = "";
+      }
+      if (willShow) {
+        initManualProviderSelect();
+        loadProviderPresets().then(function () {
+          if (agentManualForm && !agentManualForm.hidden) {
+            initManualProviderSelect();
+          }
+        });
+        if (agentManualName) {
+          agentManualName.focus();
+        }
+      }
+    });
+  }
+  if (agentManualProvider) {
+    agentManualProvider.addEventListener("change", function () {
+      if (agentManualModel) {
+        agentManualModel.value = providerDefaultModel(agentManualProvider.value);
+      }
+    });
+  }
+  if (agentManualCancelBtn) {
+    agentManualCancelBtn.addEventListener("click", function () {
+      if (agentManualForm) {
+        agentManualForm.hidden = true;
+      }
+      if (agentManualKey) {
+        agentManualKey.value = "";
+      }
+      if (agentManualError) {
+        agentManualError.textContent = "";
+      }
+    });
+  }
+  if (agentManualSaveBtn) {
+    agentManualSaveBtn.addEventListener("click", saveManualAgent);
+  }
+  if (agentEditCloseBtn) {
+    agentEditCloseBtn.addEventListener("click", closeEditDialog);
+  }
+  if (agentEditCancelBtn) {
+    agentEditCancelBtn.addEventListener("click", closeEditDialog);
+  }
+  if (agentEditOverlay) {
+    agentEditOverlay.addEventListener("click", function (event) {
+      if (event.target === agentEditOverlay) {
+        closeEditDialog();
+      }
+    });
+  }
+  if (agentEditProvider) {
+    agentEditProvider.addEventListener("change", function () {
+      if (agentEditModel) {
+        agentEditModel.value = providerDefaultModel(agentEditProvider.value);
+      }
+    });
+  }
+  if (agentEditSaveBtn) {
+    agentEditSaveBtn.addEventListener("click", saveEditAgent);
+  }
+  if (agentEditTestBtn) {
+    agentEditTestBtn.addEventListener("click", testEditAgent);
+  }
+  if (agentEditDeleteBtn) {
+    agentEditDeleteBtn.addEventListener("click", deleteEditAgent);
+  }
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") {
+      return;
+    }
+    if (agentEditOverlay && !agentEditOverlay.hidden) {
+      closeEditDialog();
+    } else if (agentAddOverlay && !agentAddOverlay.hidden) {
+      closeAddDialog();
+    }
+  });
+
   // ---------- T16 说话档位 ----------
 
   function renderVoiceSetting() {
@@ -2311,6 +3315,10 @@
       state.lastMessagesPollAt = Date.now();
       loadMessages(state.activeId).catch(function () {});
     }
+    // T31：智能体状态每约 3 秒刷新一次（只更新文字/类名，不重建正在编辑的输入）
+    if (!state.agents.busy && Date.now() - state.agents.lastAt >= 3000) {
+      loadAgents();
+    }
     if (state.view === "settings") {
       updateMobileCountdown();
       if (Date.now() - state.lastMobilePollAt >= 3000) {
@@ -2397,13 +3405,21 @@
     loadSessionTasks(id);
   }
 
-  function createSessionRemote() {
-    return apiJson("/api/sessions", "POST", {}).then(function (data) {
+  function createSessionRemote(agentId) {
+    var payload = {};
+    if (agentId) {
+      payload.agent_id = agentId;
+    }
+    return apiJson("/api/sessions", "POST", payload).then(function (data) {
       var session = data.session;
       state.sessions.unshift(session);
       state.activeId = session.id;
       state.taskPinnedId = null;
       saveActiveId(session.id);
+      if (agentId && session && session.id) {
+        state.sessionAgents[session.id] = agentId;
+        saveSessionAgents();
+      }
       state.messages = [];
       state.task = null;
       state.steps = [];
@@ -2411,6 +3427,7 @@
       renderSessions();
       renderChat();
       renderTask();
+      renderAgents();
       return session;
     });
   }
@@ -2452,10 +3469,15 @@
 
     ensureActiveSession().then(function (session) {
       targetId = session.id;
+      var payload = { content: text, attachments: attachments };
+      var agentId = agentForSession(session.id);
+      if (agentId) {
+        payload.agent_id = agentId;
+      }
       return apiJson(
         "/api/sessions/" + encodeURIComponent(session.id) + "/messages",
         "POST",
-        { content: text, attachments: attachments }
+        payload
       );
     }).then(function (data) {
       messageInput.value = "";
@@ -10159,6 +11181,7 @@
 
   function boot() {
     loadDesktopPrefs();
+    loadSessionAgents();
     renderAll();
     mapBindEvents();
     filesBindEvents();
@@ -10181,6 +11204,7 @@
     checkHealth();
     loadVoiceSetting();
     loadTaskOverview();
+    loadAgents();
     loadSessions()
       .then(function (id) {
         if (id) {
