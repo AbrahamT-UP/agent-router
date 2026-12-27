@@ -403,6 +403,23 @@
   var convertProgressPct = document.getElementById("convertProgressPct");
   var convertProgressBar = document.getElementById("convertProgressBar");
   var convertResults = document.getElementById("convertResults");
+  // T23「看懂它」
+  var understandOpenBtn = document.getElementById("understandOpenBtn");
+  var panelUnderstand = document.getElementById("panel-understand");
+  var understandBackBtn = document.getElementById("understandBackBtn");
+  var understandTarget = document.getElementById("understandTarget");
+  var understandAuth = document.getElementById("understandAuth");
+  var understandRunBtn = document.getElementById("understandRunBtn");
+  var understandStatus = document.getElementById("understandStatus");
+  var understandError = document.getElementById("understandError");
+  var understandResults = document.getElementById("understandResults");
+  var understandStats = document.getElementById("understandStats");
+  var understandSummary = document.getElementById("understandSummary");
+  var understandConclusions = document.getElementById("understandConclusions");
+  var understandDetails = document.getElementById("understandDetails");
+  var understandTabOverview = document.getElementById("understandTabOverview");
+  var understandTabEvidence = document.getElementById("understandTabEvidence");
+  var understandTabUnknown = document.getElementById("understandTabUnknown");
   var convertStartBtn = document.getElementById("convertStartBtn");
   var convertCancelBtn = document.getElementById("convertCancelBtn");
   var convertFileInput = document.getElementById("convertFileInput");
@@ -633,6 +650,11 @@
       pollJobId: "",
       ctxPath: "",
       ctxName: ""
+    },
+    understand: {
+      report: null,
+      activeTab: "overview",
+      busy: false
     },
     browser: {
       hasPage: false,
@@ -8186,6 +8208,7 @@
     { view: "chat", label: "聊天" },
     { view: "files", label: "工作区" },
     { view: "convert", label: "转换" },
+    { view: "understand", label: "看懂它" },
     { view: "browser", label: "浏览器" },
     { view: "map", label: "地图" },
     { view: "automation", label: "自动化" },
@@ -8297,6 +8320,7 @@
     if (view === "chat") { return panelChat ? [panelChat] : []; }
     if (view === "files") { return panelFiles ? [panelFiles] : []; }
     if (view === "convert") { return panelConvert ? [panelConvert] : []; }
+    if (view === "understand") { return panelUnderstand ? [panelUnderstand] : []; }
     if (view === "browser") { return panelBrowser ? [panelBrowser] : []; }
     if (view === "map") { return panelMap ? [panelMap] : []; }
     if (view === "automation") { return panelAutomation ? [panelAutomation] : []; }
@@ -8310,7 +8334,7 @@
 
   function normalPanelElements() {
     var ids = ["panel-sessions", "panel-chat", "panel-task", "panel-git", "panel-settings", "panel-mobile",
-      "panel-map", "panel-automation", "panel-files", "panel-convert", "panel-browser",
+      "panel-map", "panel-automation", "panel-files", "panel-convert", "panel-understand", "panel-browser",
       "panel-phone", "panel-computer"];
     var out = [];
     for (var i = 0; i < ids.length; i += 1) {
@@ -11439,8 +11463,267 @@
     }
   }
 
+  // ---------- T23「看懂它」：目标输入 → 授权门禁 → 纯静态报告 ----------
+
+  function understandKindLabel(kind) {
+    if (kind === "evidence") { return "【证据】"; }
+    if (kind === "inferred") { return "【推断】"; }
+    return "【未知】";
+  }
+
+  function understandKindClass(kind) {
+    if (kind === "evidence") { return "is-evidence"; }
+    if (kind === "inferred") { return "is-inferred"; }
+    return "is-unknown";
+  }
+
+  function understandSourceLabel(source) {
+    if (!source) {
+      return "出处：无（没找到直接出处）";
+    }
+    if (source.url) {
+      return "出处：" + source.url + ":" + (source.line || "?");
+    }
+    return "出处：" + (source.file || "?") + ":" + (source.line || "?");
+  }
+
+  function makeUnderstandSource(source) {
+    var wrap = makeEl("div", "understand-source-wrap");
+    if (!source) {
+      wrap.appendChild(makeEl("div", "understand-source-empty", understandSourceLabel(source)));
+      return wrap;
+    }
+    var btn = makeEl("button", "understand-source", understandSourceLabel(source) + "（点击展开原文）");
+    btn.type = "button";
+    btn.setAttribute("aria-expanded", "false");
+    var pre = makeEl("pre", "understand-snippet", source.snippet || "（没有保存这一行原文）");
+    pre.hidden = true;
+    btn.addEventListener("click", function () {
+      pre.hidden = !pre.hidden;
+      btn.setAttribute("aria-expanded", pre.hidden ? "false" : "true");
+      btn.textContent = understandSourceLabel(source) + (pre.hidden ? "（点击展开原文）" : "（点击收起原文）");
+    });
+    wrap.appendChild(btn);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  function makeUnderstandItem(item) {
+    var kind = item && item.kind ? item.kind : "unknown";
+    var card = makeEl("div", "understand-item " + understandKindClass(kind));
+    var head = makeEl("div", "understand-item-head");
+    head.appendChild(makeEl("span", "understand-tag " + understandKindClass(kind), understandKindLabel(kind)));
+    head.appendChild(makeEl("span", "understand-item-title", item && item.title ? item.title : "（没有标题）"));
+    card.appendChild(head);
+    if (item && item.detail) {
+      card.appendChild(makeEl("div", "understand-item-detail", item.detail));
+    }
+    card.appendChild(makeUnderstandSource(item ? item.source : null));
+    if (item && Array.isArray(item.chain) && item.chain.length) {
+      var chainBox = makeEl("div", "understand-chain");
+      chainBox.appendChild(makeEl("span", "understand-chain-label", "调用链："));
+      for (var i = 0; i < item.chain.length; i += 1) {
+        if (i > 0) {
+          chainBox.appendChild(makeEl("span", "understand-chain-arrow", " → "));
+        }
+        chainBox.appendChild(makeEl("span", "understand-chain-step", (i + 1) + ". " + item.chain[i]));
+      }
+      card.appendChild(chainBox);
+    }
+    return card;
+  }
+
+  function understandSetTab(tab) {
+    var valid = ["overview", "evidence", "unknown"];
+    if (valid.indexOf(tab) === -1) { tab = "overview"; }
+    state.understand.activeTab = tab;
+    if (understandResults) {
+      var btns = understandResults.querySelectorAll(".understand-tab");
+      for (var i = 0; i < btns.length; i += 1) {
+        var active = btns[i].dataset.understandTab === tab;
+        btns[i].classList.toggle("is-active", active);
+        btns[i].setAttribute("aria-selected", active ? "true" : "false");
+      }
+    }
+    if (understandTabOverview) { understandTabOverview.hidden = tab !== "overview"; }
+    if (understandTabEvidence) { understandTabEvidence.hidden = tab !== "evidence"; }
+    if (understandTabUnknown) { understandTabUnknown.hidden = tab !== "unknown"; }
+  }
+
+  function renderUnderstandDetails(report) {
+    if (!understandDetails) { return; }
+    understandDetails.textContent = "";
+    function addRow(label, value) {
+      var row = makeEl("div", "understand-detail-row");
+      row.appendChild(makeEl("span", "understand-detail-label", label));
+      row.appendChild(makeEl("span", "understand-detail-value", value || "没找到"));
+      understandDetails.appendChild(row);
+    }
+    addRow("目标", report.target || "");
+    addRow("框架 / 类型", report.framework || "未知");
+    addRow("扫描文件数", String(report.files_scanned || 0));
+    var pages = Array.isArray(report.pages) ? report.pages : [];
+    addRow("页面", pages.map(function (p) {
+      return (p.file || "") + (p.title ? "（" + p.title + "）" : "");
+    }).join("、"));
+    var channels = Array.isArray(report.ipc_channels) ? report.ipc_channels : [];
+    addRow("IPC 通道", channels.map(function (c) {
+      var parts = [c.channel || ""];
+      if (c.sender) { parts.push("发:" + c.sender.file + ":" + c.sender.line); }
+      if (c.receiver) { parts.push("收:" + c.receiver.file + ":" + c.receiver.line); }
+      return parts.join(" ");
+    }).join("；"));
+    var paths = Array.isArray(report.local_paths) ? report.local_paths : [];
+    addRow("读写本地路径", paths.map(function (p) {
+      var op = p.op === "read" ? "读" : (p.op === "append" ? "追加写" : "写");
+      return op + " " + p.path + "（" + p.file + ":" + p.line + "）";
+    }).join("；"));
+    var urls = Array.isArray(report.network_urls) ? report.network_urls : [];
+    addRow("联网地址", urls.map(function (u) { return u.url; }).join("、"));
+    var deps = Array.isArray(report.dependencies) ? report.dependencies : [];
+    addRow("依赖", deps.join("、"));
+  }
+
+  function renderUnderstandReport(report) {
+    if (!report) { return; }
+    var items = Array.isArray(report.items) ? report.items : [];
+    var stats = report.stats || {};
+    var evidenceCount = typeof stats.evidence === "number" ? stats.evidence : 0;
+    var inferredCount = typeof stats.inferred === "number" ? stats.inferred : 0;
+    var unknownCount = typeof stats.unknown === "number" ? stats.unknown : 0;
+    if (understandStats) {
+      understandStats.textContent = "证据 " + evidenceCount + " / 推断 " + inferredCount + " / 未知 " + unknownCount;
+    }
+    if (understandSummary) {
+      understandSummary.textContent = report.summary || "分析完成。";
+    }
+    if (understandConclusions) {
+      understandConclusions.textContent = "";
+      var shown = 0;
+      for (var i = 0; i < items.length && shown < 12; i += 1) {
+        var it = items[i];
+        if (!it || it.kind === "unknown") { continue; }
+        var li = makeEl("li", "understand-conclusion");
+        li.appendChild(makeEl("span", "understand-tag " + understandKindClass(it.kind), understandKindLabel(it.kind)));
+        li.appendChild(document.createTextNode(" " + (it.title || "")));
+        understandConclusions.appendChild(li);
+        shown += 1;
+      }
+      if (!shown) {
+        understandConclusions.appendChild(makeEl("li", "understand-empty", "没有找到可直接下结论的条目"));
+      }
+    }
+    renderUnderstandDetails(report);
+    if (understandTabEvidence) {
+      understandTabEvidence.textContent = "";
+      if (!items.length) {
+        understandTabEvidence.appendChild(makeEl("div", "understand-empty", "报告里没有条目"));
+      }
+      items.forEach(function (item) {
+        understandTabEvidence.appendChild(makeUnderstandItem(item));
+      });
+    }
+    if (understandTabUnknown) {
+      understandTabUnknown.textContent = "";
+      var unknownItems = items.filter(function (item) { return item && item.kind === "unknown"; });
+      if (!unknownItems.length) {
+        understandTabUnknown.appendChild(makeEl("div", "understand-empty", "没有未知项"));
+      }
+      unknownItems.forEach(function (item) {
+        understandTabUnknown.appendChild(makeUnderstandItem(item));
+      });
+    }
+    understandSetTab(state.understand.activeTab || "overview");
+  }
+
+  function showUnderstandError(message) {
+    if (!understandError) { return; }
+    understandError.textContent = message || "分析失败";
+    understandError.hidden = false;
+  }
+
+  function hideUnderstandError() {
+    if (!understandError) { return; }
+    understandError.textContent = "";
+    understandError.hidden = true;
+  }
+
+  function runUnderstand() {
+    if (state.understand.busy) { return; }
+    hideUnderstandError();
+    var target = understandTarget ? understandTarget.value.trim() : "";
+    if (!target) {
+      showUnderstandError("请填写要分析的文件路径或网址");
+      return;
+    }
+    if (!understandAuth || !understandAuth.checked) {
+      showUnderstandError("需要先勾选授权确认");
+      return;
+    }
+    state.understand.busy = true;
+    if (understandRunBtn) { understandRunBtn.disabled = true; }
+    if (understandStatus) {
+      understandStatus.hidden = false;
+      understandStatus.textContent = "正在看…";
+    }
+    if (understandResults) { understandResults.hidden = true; }
+    apiJson("/api/understand/run", "POST", { target: target, authorized: true })
+      .then(function (data) {
+        if (!data || !data.report) {
+          throw new Error("分析结果格式不对");
+        }
+        state.understand.report = data.report;
+        renderUnderstandReport(data.report);
+        if (understandResults) { understandResults.hidden = false; }
+        if (understandStatus) {
+          understandStatus.hidden = true;
+          understandStatus.textContent = "";
+        }
+      })
+      .catch(function (err) {
+        if (understandStatus) {
+          understandStatus.hidden = true;
+          understandStatus.textContent = "";
+        }
+        showUnderstandError(err && err.message ? err.message : "分析失败");
+      })
+      .then(function () {
+        state.understand.busy = false;
+        if (understandRunBtn) { understandRunBtn.disabled = false; }
+      });
+  }
+
+  function understandBindEvents() {
+    if (understandOpenBtn) {
+      understandOpenBtn.addEventListener("click", function () {
+        setView(state.view === "understand" ? "chat" : "understand");
+      });
+    }
+    if (understandBackBtn) {
+      understandBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (understandRunBtn) {
+      understandRunBtn.addEventListener("click", runUnderstand);
+    }
+    if (understandTarget) {
+      understandTarget.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          runUnderstand();
+        }
+      });
+    }
+    if (understandResults) {
+      understandResults.addEventListener("click", function (event) {
+        var btn = event.target && event.target.closest ? event.target.closest(".understand-tab") : null;
+        if (!btn) { return; }
+        understandSetTab(btn.dataset.understandTab || "overview");
+      });
+    }
+  }
+
   function setView(view) {
-    if (["sessions", "chat", "task", "files", "convert", "browser", "git", "map", "automation", "phone", "computer", "settings", "mobile"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "files", "convert", "understand", "browser", "git", "map", "automation", "phone", "computer", "settings", "mobile"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -11462,6 +11745,7 @@
     var onAutomation = view === "automation";
     var onFiles = view === "files";
     var onConvert = view === "convert";
+    var onUnderstand = view === "understand";
     var onBrowser = view === "browser";
     var onPhone = view === "phone";
     var onComputer = view === "computer";
@@ -11472,6 +11756,10 @@
     if (convertOpenBtn) {
       convertOpenBtn.classList.toggle("is-active", onConvert);
       convertOpenBtn.setAttribute("aria-pressed", onConvert ? "true" : "false");
+    }
+    if (understandOpenBtn) {
+      understandOpenBtn.classList.toggle("is-active", onUnderstand);
+      understandOpenBtn.setAttribute("aria-pressed", onUnderstand ? "true" : "false");
     }
     if (browserOpenBtn) {
       browserOpenBtn.classList.toggle("is-active", onBrowser);
@@ -12308,6 +12596,7 @@
     mapBindEvents();
     filesBindEvents();
     convertBindEvents();
+    understandBindEvents();
     browserBindEvents();
     automationBindEvents();
     desktop2BindEvents();

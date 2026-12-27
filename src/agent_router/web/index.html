@@ -25,6 +25,7 @@
     <div class="top-right">
       <button type="button" class="top-git-btn" id="filesOpenBtn" aria-pressed="false">工作区</button>
       <button type="button" class="top-git-btn" id="convertOpenBtn" aria-pressed="false">转换</button>
+      <button type="button" class="top-git-btn" id="understandOpenBtn" aria-pressed="false">看懂它</button>
       <button type="button" class="top-git-btn" id="browserOpenBtn" aria-pressed="false">浏览器</button>
       <button type="button" class="top-git-btn" id="automationOpenBtn" aria-pressed="false">自动化</button>
       <button type="button" class="top-git-btn" id="phoneOpenBtn" aria-pressed="false">手机</button>
@@ -999,6 +1000,67 @@
       </div>
     </section>
 
+    <!-- T23「看懂它」：丢进 Electron 应用目录或网址，纯静态分析出带出处的中文报告 -->
+    <section class="panel understand-panel" id="panel-understand" aria-label="看懂它">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">看懂它</div>
+          <div class="lane-sub">丢进 Electron 应用目录、网页目录或网址，纯静态分析出带出处的中文报告</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="understandBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="understand-scroll">
+        <!-- ① 目标输入 + ② 开工前授权门禁 -->
+        <section class="understand-card">
+          <div class="understand-card-head">
+            <span class="task-section-title">分析目标</span>
+            <span class="understand-readonly-chip">只读</span>
+          </div>
+          <label class="understand-field">
+            <span>本地文件夹 / 文件路径，或 http(s) 网址</span>
+            <input id="understandTarget" type="text" placeholder="例如：/path/to/electron-app 或 https://example.com" autocomplete="off" aria-label="分析目标">
+          </label>
+          <div class="understand-auth-row">
+            <label class="understand-auth-check">
+              <input type="checkbox" id="understandAuth">
+              <span>我确认这个文件/网站是我有权分析的</span>
+            </label>
+          </div>
+          <div class="understand-readonly-note">只读：只读文件，不改你的文件、不运行目标程序</div>
+          <div class="understand-run-row">
+            <button type="button" class="task-btn primary" id="understandRunBtn">开始分析</button>
+            <span class="understand-status" id="understandStatus" hidden></span>
+          </div>
+          <div class="understand-error" id="understandError" hidden></div>
+        </section>
+        <!-- ③ 结果区：概览 / 证据 / 未知项 三个页签 -->
+        <section class="understand-results" id="understandResults" hidden>
+          <div class="understand-tabs" role="tablist" aria-label="报告页签">
+            <button type="button" class="understand-tab is-active" data-understand-tab="overview" role="tab" aria-selected="true">概览</button>
+            <button type="button" class="understand-tab" data-understand-tab="evidence" role="tab" aria-selected="false">证据</button>
+            <button type="button" class="understand-tab" data-understand-tab="unknown" role="tab" aria-selected="false">未知项</button>
+          </div>
+          <div class="understand-tab-body" id="understandTabOverview">
+            <section class="understand-card">
+              <div class="understand-card-head">
+                <span class="task-section-title">这是什么</span>
+                <span class="understand-stats" id="understandStats"></span>
+              </div>
+              <div class="understand-summary" id="understandSummary"></div>
+              <div class="understand-subtitle">关键结论</div>
+              <ul class="understand-conclusions" id="understandConclusions"></ul>
+              <div class="understand-subtitle">项目细节</div>
+              <div class="understand-details" id="understandDetails"></div>
+            </section>
+          </div>
+          <div class="understand-tab-body" id="understandTabEvidence" hidden></div>
+          <div class="understand-tab-body" id="understandTabUnknown" hidden></div>
+        </section>
+      </div>
+    </section>
+
     <!-- T19a 浏览器页签：地址栏 + 同源 iframe + 设计模式右侧抓取面板 -->
     <section class="panel browser-panel" id="panel-browser" aria-label="浏览器">
       <div class="lane-head">
@@ -1128,6 +1190,7 @@
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
     <button type="button" class="tab-btn" data-view="files" aria-pressed="false">工作区</button>
     <button type="button" class="tab-btn" data-view="convert" aria-pressed="false">转换</button>
+    <button type="button" class="tab-btn" data-view="understand" aria-pressed="false">看懂它</button>
     <button type="button" class="tab-btn" data-view="browser" aria-pressed="false">浏览器</button>
     <button type="button" class="tab-btn" data-view="map" aria-pressed="false">地图</button>
     <button type="button" class="tab-btn" data-view="automation" aria-pressed="false">自动化</button>

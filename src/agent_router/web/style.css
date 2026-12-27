@@ -2310,3 +2310,127 @@ button:focus-visible{outline-offset:1px}
   .group-member-choice{padding:10px}
   .conv-kind{font-size:9.5px}
 }
+
+/* ==========================================================================
+   T23「看懂它」：目标输入、授权门禁、带出处的三页签报告
+   ========================================================================== */
+.panel.understand-panel{display:none}
+.workspace[data-view="understand"]{grid-template-columns:minmax(0,1fr)}
+.workspace[data-view="understand"] .panel:not(.understand-panel){display:none}
+.workspace[data-view="understand"] .understand-panel{display:flex}
+.understand-panel{flex:1;min-height:0;flex-direction:column;overflow:hidden}
+.understand-scroll{
+  flex:1;min-height:0;overflow:auto;padding:10px 12px 18px;
+  display:flex;flex-direction:column;gap:10px;
+  scrollbar-width:thin;scrollbar-color:#28322d transparent;
+}
+.understand-card{
+  border:1px solid #222b27;border-radius:10px;background:#0f1412;
+  padding:11px 12px;display:flex;flex-direction:column;gap:9px;min-width:0;
+}
+.understand-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.understand-card-head .task-section-title{margin:0}
+.understand-readonly-chip{
+  font-size:10px;padding:1px 8px;border-radius:99px;
+  border:1px solid rgba(127,240,171,.35);color:var(--green);background:rgba(127,240,171,.07);
+  white-space:nowrap;
+}
+.understand-field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:#8a9d93;min-width:0}
+.understand-field input{
+  width:100%;height:36px;padding:0 10px;border:1px solid #2a3530;border-radius:8px;
+  background:#0a0e0d;color:#e6efe9;font-size:12px;font-family:var(--mono);outline:none;
+}
+.understand-field input:focus{border-color:rgba(127,240,171,.55)}
+.understand-auth-row{display:flex;align-items:center;gap:8px;min-width:0}
+.understand-auth-check{
+  display:flex;align-items:center;gap:8px;font-size:12px;color:#d7e0da;
+  cursor:pointer;min-width:0;
+}
+.understand-auth-check input{accent-color:#7ff0ab;margin:0;flex:0 0 auto;cursor:pointer}
+.understand-readonly-note{
+  font-size:11px;color:#9fe3bb;border:1px solid rgba(127,240,171,.22);border-radius:7px;
+  background:rgba(127,240,171,.05);padding:6px 9px;line-height:1.55;
+}
+.understand-run-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0}
+.understand-run-row .task-btn{height:31px;padding:0 13px;font-size:11.5px}
+.understand-status{font-size:11.5px;color:#f0d98a}
+.understand-error{
+  font-size:11.5px;color:#ffb3b3;border:1px solid rgba(255,138,138,.32);
+  border-radius:7px;background:rgba(255,138,138,.07);padding:6px 9px;line-height:1.55;
+  overflow-wrap:anywhere;
+}
+.understand-results{display:flex;flex-direction:column;gap:8px;min-width:0}
+.understand-tabs{display:flex;gap:6px;flex-wrap:wrap;min-width:0}
+.understand-tab{
+  height:29px;padding:0 12px;border:1px solid #2a3530;border-radius:8px;
+  background:#0f1412;color:#9fb2a8;font-size:11.5px;cursor:pointer;white-space:nowrap;
+}
+.understand-tab:hover{border-color:rgba(127,240,171,.35);color:#edf9f1}
+.understand-tab.is-active{
+  border-color:rgba(127,240,171,.45);color:var(--green);background:rgba(127,240,171,.1);
+}
+.understand-tab-body{display:flex;flex-direction:column;gap:8px;min-width:0}
+.understand-stats{font-size:10.5px;color:#b9c8c0;font-family:var(--mono)}
+.understand-summary{font-size:12.5px;color:#e6efe9;line-height:1.65;overflow-wrap:anywhere}
+.understand-subtitle{font-size:10.5px;color:#7d9187;letter-spacing:.04em;margin-top:2px}
+.understand-conclusions{
+  list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px;min-width:0;
+}
+.understand-conclusion{
+  font-size:11.5px;color:#c8d5cd;line-height:1.6;overflow-wrap:anywhere;
+  padding:5px 8px;border:1px solid #1c2421;border-radius:7px;background:#0c110f;
+}
+.understand-details{display:flex;flex-direction:column;gap:4px;min-width:0}
+.understand-detail-row{
+  display:flex;align-items:flex-start;gap:8px;font-size:11px;line-height:1.6;min-width:0;
+  padding-top:3px;border-top:1px dashed #1c2421;
+}
+.understand-detail-label{flex:0 0 88px;color:#7d9187}
+.understand-detail-value{flex:1 1 auto;color:#b9c8c0;overflow-wrap:anywhere;min-width:0}
+.understand-item{
+  border:1px solid #222b27;border-radius:9px;background:#0c110f;
+  padding:9px 10px;display:flex;flex-direction:column;gap:6px;min-width:0;
+  border-left:3px solid #2a3530;
+}
+.understand-item.is-evidence{border-left-color:rgba(127,240,171,.65)}
+.understand-item.is-inferred{border-left-color:rgba(255,210,63,.65)}
+.understand-item.is-unknown{border-left-color:rgba(255,138,138,.6)}
+.understand-item-head{display:flex;align-items:flex-start;gap:6px;min-width:0}
+.understand-tag{
+  font-size:10.5px;font-weight:600;white-space:nowrap;flex:0 0 auto;line-height:1.65;
+}
+.understand-tag.is-evidence{color:var(--green)}
+.understand-tag.is-inferred{color:var(--yellow)}
+.understand-tag.is-unknown{color:var(--red)}
+.understand-item-title{
+  font-size:12px;font-weight:600;color:#e6efe9;line-height:1.55;
+  overflow-wrap:anywhere;min-width:0;
+}
+.understand-item-detail{font-size:11px;color:#a9bbb1;line-height:1.65;overflow-wrap:anywhere}
+.understand-source-wrap{display:flex;flex-direction:column;gap:5px;min-width:0}
+.understand-source{
+  align-self:flex-start;max-width:100%;padding:2px 7px;border:1px solid #26302b;
+  border-radius:6px;background:#101614;color:#8fb3a0;font-family:var(--mono);
+  font-size:10px;line-height:1.6;text-align:left;cursor:pointer;overflow-wrap:anywhere;
+}
+.understand-source:hover{border-color:rgba(127,240,171,.38);color:#d6e4dc}
+.understand-source-empty{font-size:10px;color:#66776e;font-family:var(--mono)}
+.understand-snippet{
+  margin:0;padding:7px 8px;border:1px solid #1d2622;border-radius:7px;
+  background:#080b0a;color:#c8d5cd;font-family:var(--mono);font-size:10.5px;
+  line-height:1.55;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.understand-chain{
+  font-size:10.5px;color:#b9c8c0;line-height:1.75;overflow-wrap:anywhere;
+  padding:6px 8px;border:1px dashed #202a25;border-radius:7px;background:#0a0e0d;
+}
+.understand-chain-label{color:#7d9187;font-weight:600}
+.understand-chain-step{color:#d6e4dc}
+.understand-chain-arrow{color:#7ff0ab}
+.understand-empty{font-size:11px;color:#6f8279;padding:6px 2px}
+@media (max-width:759px){
+  .understand-field input{height:40px;font-size:13px}
+  .understand-run-row .task-btn{height:38px;font-size:13px}
+  .understand-tab{height:34px;padding:0 12px;font-size:12.5px}
+  .understand-detail-label{flex-basis:74px}
+}

@@ -169,7 +169,7 @@ from . import codemap
 from . import compress
 from . import config as cfgmod
 from . import convert as convert_mod
-from . import coordinator, db, engines, executor, files as files_mod, git_hosts, groupchat, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, updates, voice, wizard
+from . import coordinator, db, engines, executor, files as files_mod, git_hosts, groupchat, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, understand, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -201,6 +201,7 @@ _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
 _CONVERT_JOB_PATH_RE = re.compile(r"^/api/convert/jobs/([A-Za-z0-9_-]{1,64})$")
 _AGENT_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})$")
 _AGENT_TEST_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})/test$")
+_UNDERSTAND_ID_PATH_RE = re.compile(r"^/api/understand/([A-Za-z0-9_-]{1,64})$")
 
 # T28 转换任务限制
 MAX_CONVERT_FILES = 50
@@ -1278,6 +1279,15 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._update_config_get()
             return
 
+        # ---------- T23「看懂它」纯静态分析报告 ----------
+        if path == "/api/understand":
+            self._understand_list()
+            return
+        m = _UNDERSTAND_ID_PATH_RE.match(path)
+        if m:
+            self._understand_get(m.group(1))
+            return
+
         # ---------- T29 设置页「智能体与模型」 ----------
         if path == "/api/agent/settings":
             self._agent_settings_get()
@@ -1305,6 +1315,11 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
         if method == "POST" and path == "/api/sessions":
             self._create_session()
+            return
+
+        # ---------- T23「看懂它」：同步静态分析 ----------
+        if method == "POST" and path == "/api/understand/run":
+            self._understand_run()
             return
 
         # ---------- T30 多智能体 ----------
@@ -6450,6 +6465,48 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 "message": f"连接失败：发生了未知错误（{type(exc).__name__}）",
             }
         self._send_json(result)
+
+    # ---------- T23「看懂它」：纯静态分析接口 ----------
+
+    def _understand_run(self) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        if data.get("authorized") is not True:
+            self._api_error(400, "需要先勾选授权确认")
+            return
+        target = data.get("target")
+        if not isinstance(target, str) or not target.strip():
+            self._api_error(400, "请填写要分析的文件路径或网址")
+            return
+        try:
+            report = understand.analyze(target)
+        except understand.UnderstandError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:  # 兜底：接口不把英文堆栈抛给前端
+            self._api_error(500, f"分析失败：{type(exc).__name__}")
+            return
+        self._send_json({"ok": True, "id": report.get("id", ""), "report": report})
+
+    def _understand_get(self, report_id: str) -> None:
+        try:
+            report = understand.load_report(report_id)
+        except Exception as exc:
+            self._api_error(500, f"读取分析报告失败：{type(exc).__name__}")
+            return
+        if report is None:
+            self._api_error(404, "分析报告不存在")
+            return
+        self._send_json({"ok": True, "report": report})
+
+    def _understand_list(self) -> None:
+        try:
+            items = understand.list_reports()
+        except Exception as exc:
+            self._api_error(500, f"读取分析列表失败：{type(exc).__name__}")
+            return
+        self._send_json({"ok": True, "items": items, "count": len(items)})
 
     # ---------- 响应 ----------
 
