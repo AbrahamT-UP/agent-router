@@ -395,11 +395,17 @@ class ExecutorWebTest(FakeCliMixin, unittest.TestCase):
         self.assertEqual(task["final_answer"], "任务完成啦：测试通过")
         self.assertEqual([s["action"] for s in steps][:3], ["思考", "读文件", "跑命令"])
 
-        status, data = self.api("GET", f"/api/sessions/{sid}/messages")
-        self.assertEqual(status, 200)
-        roles = [m["role"] for m in data["messages"]]
-        self.assertEqual(roles, ["user", "assistant"])
-        assistant = data["messages"][1]
+        # 任务状态先落库、答复随后回填，读消息时给几秒余量等它填好
+        deadline = time.monotonic() + 6
+        while True:
+            status, data = self.api("GET", f"/api/sessions/{sid}/messages")
+            self.assertEqual(status, 200)
+            roles = [m["role"] for m in data["messages"]]
+            self.assertEqual(roles, ["user", "assistant"])
+            assistant = data["messages"][1]
+            if assistant["content"] == "任务完成啦：测试通过" or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
         self.assertEqual(assistant["content"], "任务完成啦：测试通过")
         self.assertEqual(assistant["tokens_in"], 1234)
         self.assertEqual(assistant["tokens_out"], 567)

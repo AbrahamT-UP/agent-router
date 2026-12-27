@@ -1269,16 +1269,18 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         # 别让「停止/重试」在这一刻看到任务还在跑而回 409。
         _unregister_handle(handle)
 
+        # 先把最终答复回填到占位消息（最快，别让界面停在「任务进行中」），
+        # 再做通知和自动化——那两步可能发网络请求、慢。
+        if on_finish is not None and final_task is not None:
+            try:
+                on_finish(final_task)
+            except Exception:
+                pass
+
         # T14a：任务结束事件（完成/失败等）通知；没配机器人时内部直接跳过
         if final_task is not None:
             try:
                 notifications.notify_task_finished(db_path, final_task)
-            except Exception:
-                pass
-
-        if on_finish is not None and final_task is not None:
-            try:
-                on_finish(final_task)
             except Exception:
                 pass
 
