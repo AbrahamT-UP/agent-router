@@ -108,6 +108,10 @@ DEFAULTS: dict = {
     "update": {
         "url": "",
     },
+    # T27 格式转换：md→docx 可选的 Pandoc 参考模板（.docx），留空用 Pandoc 默认
+    "convert": {
+        "pandoc_reference_doc": "",
+    },
 }
 
 

@@ -443,9 +443,9 @@ class ConvertFileTest(ConvertTestBase):
         src = self.make_file("a.heic", b"x")
         res = conv.convert_file(src, "jpg")  # 不注入 runner，走默认引擎检查
         self.assertFalse(res["ok"])
-        self.assertEqual(
-            res["error"], "没找到 FFmpeg，装好后再试（T27 会给一键安装指引）"
-        )
+        self.assertIn("没找到 FFmpeg", res["error"])
+        self.assertIn("装完请重启 agent router", res["error"])
+        self.assertTrue(has_chinese(res["error"]))
         self.assertNotIn("FileNotFoundError", res["error"])
         self.assertNotIn("Errno", res["error"])
         self.assertNotIn("Traceback", res["error"])

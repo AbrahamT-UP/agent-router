@@ -69,6 +69,8 @@
   var checkUpdateBtn = document.getElementById("checkUpdateBtn");
   var updateResult = document.getElementById("updateResult");
   var updateDownloadLink = document.getElementById("updateDownloadLink");
+  var enginesState = document.getElementById("enginesState");
+  var engineStatusList = document.getElementById("engineStatusList");
   var taskDot = document.getElementById("taskDot");
   var taskStatus = document.getElementById("taskStatus");
   var taskDesc = document.getElementById("taskDesc");
@@ -8175,6 +8177,97 @@
     }
   }
 
+  // ---------- T27 转换引擎状态 ----------
+
+  function copyEngineCommand(text) {
+    var done = function () {
+      toast("已复制安装命令");
+    };
+    if (window.navigator && window.navigator.clipboard && window.navigator.clipboard.writeText) {
+      window.navigator.clipboard.writeText(text).then(done, function () {
+        fallbackCopyText(text, done);
+      });
+    } else {
+      fallbackCopyText(text, done);
+    }
+  }
+
+  function renderEngines(data) {
+    if (!engineStatusList) {
+      return;
+    }
+    engineStatusList.textContent = "";
+    var items = (data && data.items) || [];
+    if (!items.length) {
+      engineStatusList.appendChild(makeEl("div", "engine-empty", "未获取到引擎状态"));
+      if (enginesState) {
+        enginesState.textContent = "未知";
+      }
+      return;
+    }
+    items.forEach(function (item) {
+      var found = !!item.found;
+      var row = makeEl("div", "engine-row" + (found ? "" : " is-missing"));
+      row.appendChild(makeEl("span", "engine-mark", found ? "✓" : "✗"));
+      var body = makeEl("div", "engine-body");
+      var head = makeEl("div", "engine-head");
+      head.appendChild(makeEl("span", "engine-name", item.name || item.display_name || item.id || "引擎"));
+      head.appendChild(makeEl("span", "engine-version",
+        found ? ("版本 " + (item.version || "未知")) : "未找到"));
+      body.appendChild(head);
+      if (found) {
+        body.appendChild(makeEl("div", "engine-path", item.path || ""));
+      } else {
+        body.appendChild(makeEl("div", "engine-message",
+          item.message || "没找到这个引擎，按下面命令安装后重启 agent router"));
+        if (item.install_command) {
+          var installRow = makeEl("div", "engine-install-row");
+          var code = makeEl("code", "engine-install-code", item.install_command);
+          var copyBtn = makeEl("button", "task-btn engine-copy-btn", "复制命令");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", function () {
+            copyEngineCommand(item.install_command);
+          });
+          installRow.appendChild(code);
+          installRow.appendChild(copyBtn);
+          body.appendChild(installRow);
+        }
+      }
+      row.appendChild(body);
+      engineStatusList.appendChild(row);
+    });
+    if (enginesState) {
+      var foundCount = (data && typeof data.found_count === "number") ? data.found_count : 0;
+      var missingCount = (data && typeof data.missing_count === "number") ? data.missing_count : 0;
+      if (missingCount > 0) {
+        enginesState.textContent = "已找到 " + foundCount + " 个，缺 " + missingCount + " 个";
+      } else {
+        enginesState.textContent = "全部已找到";
+        enginesState.classList.add("is-on");
+      }
+    }
+  }
+
+  function loadEngines(force) {
+    if (enginesState) {
+      enginesState.textContent = "检测中…";
+      enginesState.classList.remove("is-on");
+    }
+    return api("/api/engines" + (force ? "?force=1" : "")).then(function (data) {
+      renderEngines(data);
+      return data;
+    }, function (err) {
+      if (engineStatusList) {
+        engineStatusList.textContent = "";
+        engineStatusList.appendChild(makeEl("div", "engine-empty",
+          "检测转换引擎失败：" + (err && err.message ? err.message : "网络错误")));
+      }
+      if (enginesState) {
+        enginesState.textContent = "检测失败";
+      }
+    });
+  }
+
   function setView(view) {
     if (["sessions", "chat", "task", "files", "browser", "git", "map", "automation", "phone", "computer", "settings"].indexOf(view) === -1) {
       return;
@@ -8255,6 +8348,7 @@
       loadCompressSetting();
       loadCompressStats();
       loadAbout();
+      loadEngines(false);
     }
     if (view === "map") {
       window.setTimeout(mapResize, 0);

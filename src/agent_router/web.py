@@ -119,6 +119,7 @@ T20 首次向导与升级检查接口：
   POST   /api/wizard/detect-clis             检测本机 claude/codex/opencode/node/python/git
   POST   /api/wizard/finish                  点「开始用」写 wizard_done=true
   POST   /api/wizard/browse                  浏览目录（向导第 1 步的「浏览」按钮）
+  GET    /api/engines                        转换引擎检测（ffmpeg/libreoffice/pandoc/pdf，中文状态+安装命令）
   GET    /api/update/check                   检查更新（不抛错，失败返回中文说明）
   GET    /api/update/config                  读更新地址
   POST   /api/update/config                  保存更新地址 {"url"}
@@ -146,7 +147,7 @@ from . import automation
 from . import codemap
 from . import compress
 from . import config as cfgmod
-from . import coordinator, db, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, safety, shortcuts, updates, voice, wizard
+from . import coordinator, db, engines, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, safety, shortcuts, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -1051,6 +1052,21 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/wizard/detect-clis":
             self._wizard_detect_clis()
+            return
+
+        if path == "/api/engines":
+            query = parse_qs(urlsplit(self.path).query)
+            force = ((query.get("force") or [""])[0] or "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            try:
+                payload = engines.engines_api_payload(force=force)
+            except Exception as exc:
+                self._api_error(500, f"检测转换引擎失败：{exc}")
+                return
+            self._send_json(payload)
             return
 
         if path == "/api/update/check":

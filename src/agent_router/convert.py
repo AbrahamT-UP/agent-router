@@ -19,6 +19,7 @@ import heapq
 import inspect
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple
 
 from . import config as cfgmod
+from . import engines as engmod
 
 MAX_HOPS = 3
 DEFAULT_TIMEOUT = 600  # 秒
@@ -98,7 +100,7 @@ IMAGE_EXTS = ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif", "heic", "heif"
 AUDIO_EXTS = ["mp3", "wav", "flac", "aac", "m4a", "ogg"]
 VIDEO_EXTS = ["mp4", "mov", "mkv", "avi", "webm", "gif"]
 # 动画 gif 既算图片也算视频，两个大类里都登记
-DOC_EXTS = ["md", "docx", "odt", "rtf", "txt", "html", "tex"]
+DOC_EXTS = ["md", "docx", "odt", "rtf", "txt", "html", "tex", "epub"]
 OFFICE_DOC_EXTS = ["docx", "odt", "rtf", "txt", "html"]
 SHEET_EXTS = ["xlsx", "ods", "csv"]
 SLIDE_EXTS = ["pptx", "odp"]
@@ -239,7 +241,16 @@ def _build_edges() -> list[Edge]:
             add(src, dst, "libreoffice", {})
         add(src, "pdf", "libreoffice", {"page_size": "A4"})
 
-    # PDF → PNG：Ghostscript
+    # T27 视频抽帧：视频 → 图片（默认抽第一帧）
+    for src in VIDEO_EXTS:
+        for dst in ("png", "jpg", "jpeg", "webp"):
+            add(src, dst, "ffmpeg", {"quality": 85, "frames": 1})
+
+    # T27 图片 → PDF：走 PDF 引擎（优先 PyMuPDF）
+    for src in ("png", "jpg", "jpeg", "webp", "bmp", "tiff"):
+        add(src, "pdf", "ghostscript", {"page_size": "A4"})
+
+    # PDF → PNG：Ghostscript / PyMuPDF
     # 注意：这里故意不直接给 pdf→jpg，这样 md→jpg 必然是 4 步（用于上限提示），
     # 而 pdf→jpg 会走 pdf→png→jpg 两步。
     add("pdf", "png", "ghostscript", {"dpi": 150, "device": "png16m"})
@@ -451,7 +462,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "document": {
         "label": "文档",
-        "targets": ["pdf", "docx", "odt", "md", "html", "rtf", "txt", "tex"],
+        "targets": ["pdf", "docx", "odt", "md", "html", "rtf", "txt", "tex", "epub"],
         "args": {},
         "notes": "文档默认保留原排版；转 PDF 时默认 A4 纸张。",
     },
@@ -608,35 +619,73 @@ def find_engine(engine: str) -> str | None:
     return None
 
 
+def detect_engines(force: bool = False, **kwargs) -> dict[str, dict[str, Any]]:
+    """T27 引擎检测入口，直接转发到 engines.detect_engines。"""
+    return engmod.detect_engines(force=force, **kwargs)
+
+
 def engine_available(engine: str) -> bool:
-    """本机能不能找到这个引擎。"""
-    return find_engine(engine) is not None
+    """本机能不能找到这个引擎（T27 用统一检测口径，PDF 认 pymupdf 或 gs）。"""
+    info = engmod.engine_info(engine)
+    return bool(info.get("found"))
 
 
 def missing_engine_message(engine: str) -> str:
-    display = ENGINE_DISPLAY.get(normalize_ext(engine), str(engine))
-    return f"没找到 {display}，装好后再试（T27 会给一键安装指引）"
+    """缺引擎时的中文提示，带当前平台一条可复制的安装命令和重启提醒。"""
+    return engmod.missing_message(engine)
+
+
+def _runner_executable(engine: str) -> str:
+    """按 T27 的检测口径解析引擎可执行文件路径。"""
+    eng = normalize_ext(engine)
+    if eng == "libreoffice":
+        return engmod.libreoffice_executable()
+    if eng == "ghostscript":
+        backend = engmod.resolve_pdf_backend()
+        if backend.get("backend") == "gs":
+            return str(backend.get("path") or "")
+        # pymupdf 不是可执行文件；如果用户显式要跑 gs，再单独找一次
+        info = engmod.detect_engines().get("pdf") or {}
+        if info.get("found") and info.get("source") != "package":
+            return str(info.get("path") or "")
+        return ""
+    info = engmod.detect_engines().get(eng) or {}
+    if info.get("found") and info.get("path"):
+        return str(info["path"])
+    return ""
 
 
 def default_runner(engine: str, args: list[str], timeout: int = DEFAULT_TIMEOUT):
     """默认引擎调用：用 subprocess 直接启动可执行文件（不经过 shell）。"""
     eng = str(engine).strip().lower()
     display = ENGINE_DISPLAY.get(eng, eng)
-    exe = find_engine(eng)
+    exe = _runner_executable(eng)
     if not exe:
         raise ConvertError(missing_engine_message(eng))
+    if eng == "libreoffice" and os.name == "nt":
+        # 双保险：Windows 上绝不用会弹窗卡死的 soffice.exe
+        if Path(exe).name.lower() == "soffice.exe":
+            com = Path(exe).with_name("soffice.com")
+            if com.is_file():
+                exe = str(com)
+            else:
+                raise ConvertError(missing_engine_message(eng))
     cmd = [exe] + [str(a) for a in args]
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            shell=False,
         )
     except subprocess.TimeoutExpired:
-        raise ConvertError(f"{display} 转换超时（超过 {timeout} 秒），已停止") from None
+        raise ConvertError(
+            f"转换失败：{display} 转换超时（超过 {timeout} 秒），已停止"
+        ) from None
     except FileNotFoundError:
         raise ConvertError(missing_engine_message(eng)) from None
     except OSError as exc:
@@ -644,10 +693,13 @@ def default_runner(engine: str, args: list[str], timeout: int = DEFAULT_TIMEOUT)
             f"启动 {display} 失败：{exc.strerror or '请检查安装是否完整'}"
         ) from None
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        detail = proc.stderr or proc.stdout or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        detail = str(detail).strip()
         if detail:
-            detail = detail[-500:]
-        msg = f"{display} 执行失败（退出码 {proc.returncode}）"
+            detail = detail[-300:]
+        msg = f"转换失败：{display} 执行失败（退出码 {proc.returncode}）"
         if detail:
             msg += f"：{detail}"
         raise ConvertError(msg)
@@ -699,11 +751,11 @@ def _check_runner_result(res: Any, engine: str) -> None:
         rc = res.get("returncode", 0)
         if ok is False or (isinstance(rc, int) and rc != 0):
             detail = res.get("error") or res.get("stderr") or res.get("stdout") or ""
-            msg = f"{display} 执行失败"
+            msg = f"转换失败：{display} 执行失败"
             if isinstance(rc, int) and rc:
                 msg += f"（退出码 {rc}）"
             if detail:
-                msg += f"：{str(detail).strip()[-500:]}"
+                msg += f"：{str(detail).strip()[-300:]}"
             raise ConvertError(msg)
         return
     rc = getattr(res, "returncode", 0)
@@ -711,8 +763,8 @@ def _check_runner_result(res: Any, engine: str) -> None:
         detail = getattr(res, "stderr", "") or getattr(res, "stdout", "") or ""
         if isinstance(detail, bytes):
             detail = detail.decode("utf-8", errors="replace")
-        detail = str(detail).strip()[-500:]
-        msg = f"{display} 执行失败（退出码 {rc}）"
+        detail = str(detail).strip()[-300:]
+        msg = f"转换失败：{display} 执行失败（退出码 {rc}）"
         if detail:
             msg += f"：{detail}"
         raise ConvertError(msg)
@@ -725,13 +777,15 @@ def _invoke_runner(runner, engine: str, args: list[str], timeout: int = DEFAULT_
     except ConvertError:
         raise
     except subprocess.TimeoutExpired:
-        raise ConvertError(f"{display} 转换超时（超过 {timeout} 秒），已停止") from None
+        raise ConvertError(
+            f"转换失败：{display} 转换超时（超过 {timeout} 秒），已停止"
+        ) from None
     except FileNotFoundError:
         raise ConvertError(missing_engine_message(engine)) from None
     except OSError as exc:
         raise ConvertError(f"启动 {display} 失败：{exc.strerror or '请检查安装是否完整'}") from None
     except Exception as exc:
-        raise ConvertError(f"{display} 执行失败：{_error_text(exc)}") from None
+        raise ConvertError(f"转换失败：{display} 执行失败：{_error_text(exc)}") from None
     _check_runner_result(res, engine)
 
 
@@ -751,10 +805,27 @@ _FFMPEG_FLAG_KEYS = (
 )
 
 
-def _build_ffmpeg_args(src: Path, dst: Path, to_ext: str, args: dict) -> list[str]:
-    cmd: list[str] = ["-y", "-i", str(src)]
+def _build_ffmpeg_args(
+    src: Path,
+    dst: Path,
+    to_ext: str,
+    args: dict,
+    from_ext: str = "",
+) -> list[str]:
+    target = normalize_ext(to_ext)
+    source = normalize_ext(from_ext) or normalize_ext(src.suffix)
+    # T27：不加 -y，输出名由上层保证不覆盖；-hide_banner -loglevel error -nostdin 统一带上
+    cmd: list[str] = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+        str(src),
+    ]
+
     quality = args.get("quality")
-    if quality is not None and to_ext in IMAGE_EXTS:
+    if quality is not None and (target in IMAGE_EXTS or target == "gif"):
         try:
             q = max(1, min(100, int(quality)))
         except (TypeError, ValueError):
@@ -762,29 +833,133 @@ def _build_ffmpeg_args(src: Path, dst: Path, to_ext: str, args: dict) -> list[st
         # ffmpeg 的 -q:v 是 2~31，数字越小质量越高
         qscale = max(2, min(31, round(31 - (q * 29 / 100))))
         cmd += ["-q:v", str(qscale)]
-    for key, flag in _FFMPEG_FLAG_KEYS:
-        if key not in args or args[key] in (None, ""):
-            continue
-        if to_ext == "gif" and key in ("acodec", "bitrate"):
-            continue
-        if to_ext in IMAGE_EXTS and key in ("acodec", "bitrate", "vcodec", "preset", "movflags"):
-            # 图片输出只需要质量参数，避免带上视频编码选项
-            continue
-        cmd += [flag, str(args[key])]
+
+    if target in AUDIO_EXTS:
+        # 视频抽音频 / 音频互转：只要音频流
+        if source in VIDEO_EXTS:
+            cmd.append("-vn")
+        for key, flag in _FFMPEG_FLAG_KEYS:
+            if key in ("acodec", "bitrate") and args.get(key) not in (None, ""):
+                cmd += [flag, str(args[key])]
+        if args.get("fps") not in (None, ""):
+            # 音频不需要 fps，忽略
+            pass
+    elif target in IMAGE_EXTS or target == "gif":
+        # 图片互转 / 视频抽帧 / gif
+        if target == "gif" and source in VIDEO_EXTS:
+            cmd += ["-loop", "0"]
+        elif target != "gif" and source in VIDEO_EXTS:
+            # 视频抽一帧
+            cmd += ["-frames:v", str(args.get("frames") or 1)]
+        if target == "gif" and source in IMAGE_EXTS and args.get("fps") not in (None, ""):
+            cmd += ["-r", str(args["fps"])]
+    else:
+        # 视频输出
+        if target == "webm":
+            vcodec = str(args.get("vcodec") or "libvpx-vp9")
+            if vcodec == "libx264":
+                vcodec = "libvpx-vp9"
+            acodec = str(args.get("acodec") or "libopus")
+            if acodec == "aac":
+                acodec = "libopus"
+            cmd += ["-c:v", vcodec, "-c:a", acodec]
+            pix = args.get("pix_fmt")
+            if pix:
+                cmd += ["-pix_fmt", str(pix)]
+            if args.get("bitrate") not in (None, ""):
+                cmd += ["-b:a", str(args["bitrate"])]
+            if args.get("crf") not in (None, ""):
+                cmd += ["-crf", str(args["crf"])]
+        else:
+            for key, flag in _FFMPEG_FLAG_KEYS:
+                if key not in args or args[key] in (None, ""):
+                    continue
+                if key == "movflags" and target not in ("mp4", "mov"):
+                    continue
+                cmd += [flag, str(args[key])]
+            if args.get("frames") not in (None, ""):
+                cmd += ["-frames:v", str(args["frames"])]
+
+    if args.get("vf"):
+        cmd += ["-vf", str(args["vf"])]
     cmd.append(str(dst))
     return cmd
 
 
-def _build_pandoc_args(src: Path, dst: Path, to_ext: str, args: dict) -> list[str]:
+def _pandoc_reference_doc(args: dict | None = None) -> str:
+    """md→docx 的参考模板：配置或环境变量里有就用。"""
+    candidates: list[str] = []
+    if isinstance(args, dict):
+        raw = args.get("reference_doc") or args.get("reference-doc")
+        if raw:
+            candidates.append(str(raw))
+    for env_name in ("AGENT_ROUTER_PANDOC_REFERENCE_DOC",):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            candidates.append(raw)
+    lib = os.environ.get("AGENT_ROUTER_PANDOC_LIB", "").strip()
+    if lib and Path(lib).suffix.lower() in (".docx", ".doc", ".odt"):
+        candidates.append(lib)
+    try:
+        cfg_path = cfgmod.config_path()
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                conv_cfg = data.get("convert")
+                if isinstance(conv_cfg, dict):
+                    raw = conv_cfg.get("pandoc_reference_doc") or conv_cfg.get(
+                        "reference_doc"
+                    )
+                    if raw:
+                        candidates.append(str(raw))
+                pandoc_cfg = data.get("pandoc")
+                if isinstance(pandoc_cfg, dict):
+                    raw = pandoc_cfg.get("reference_doc")
+                    if raw:
+                        candidates.append(str(raw))
+    except (OSError, ValueError):
+        pass
+    for raw in candidates:
+        p = Path(raw).expanduser()
+        try:
+            if p.is_file():
+                return str(p)
+        except OSError:
+            continue
+    return ""
+
+
+def _build_pandoc_args(
+    src: Path,
+    dst: Path,
+    to_ext: str,
+    args: dict,
+    from_ext: str = "",
+) -> list[str]:
     cmd: list[str] = [str(src), "-o", str(dst)]
     if args.get("standalone"):
         cmd.append("--standalone")
     if args.get("wrap"):
         cmd.append(f"--wrap={args['wrap']}")
+    if args.get("from"):
+        cmd.append(f"--from={args['from']}")
+    if args.get("to"):
+        cmd.append(f"--to={args['to']}")
+    if normalize_ext(to_ext) == "docx":
+        ref = _pandoc_reference_doc(args)
+        if ref:
+            cmd += ["--reference-doc", ref]
     return cmd
 
 
-def _build_libreoffice_args(src: Path, outdir: Path, to_ext: str, args: dict) -> list[str]:
+def _build_libreoffice_args(
+    src: Path,
+    outdir: Path,
+    to_ext: str,
+    args: dict,
+    profile_dir: Path | None = None,
+    platform: str | None = None,
+) -> list[str]:
     convert_to = to_ext
     if to_ext == "pdf":
         convert_to = "pdf:writer_pdf_Export"
@@ -793,7 +968,10 @@ def _build_libreoffice_args(src: Path, outdir: Path, to_ext: str, args: dict) ->
             convert_to += f':{{"PageLayout":{{"PaperFormat":"{page}"}}}}'
     elif to_ext == "csv":
         convert_to = "csv:Text - txt - csv (StarCalc)"
+    profile = profile_dir if profile_dir is not None else (outdir / "lo_profile")
+    user_install = engmod.libreoffice_user_installation(profile, platform)
     return [
+        user_install,
         "--headless",
         "--norestore",
         "--convert-to",
@@ -814,19 +992,249 @@ _GS_DEVICES = {
 
 def _build_ghostscript_args(src: Path, dst: Path, to_ext: str, args: dict) -> list[str]:
     device = str(args.get("device") or _GS_DEVICES.get(to_ext, "png16m"))
+    if normalize_ext(to_ext) == "pdf":
+        device = "pdfwrite"
     try:
         dpi = int(args.get("dpi", 150))
     except (TypeError, ValueError):
         dpi = 150
-    return [
+    cmd = [
         "-dSAFER",
         "-dBATCH",
         "-dNOPAUSE",
         f"-sDEVICE={device}",
         f"-r{dpi}",
-        f"-sOutputFile={dst}",
-        str(src),
     ]
+    pages = _parse_pages_spec(args.get("pages"))
+    if pages:
+        cmd += [f"-dFirstPage={pages[0] + 1}", f"-dLastPage={pages[-1] + 1}"]
+    if normalize_ext(to_ext) == "pdf":
+        cmd.append(f"-sOutputFile={dst}")
+    else:
+        cmd.append(f"-sOutputFile={dst}")
+    cmd.append(str(src))
+    return cmd
+
+
+# ---------------------------------------------------------------------------
+# PDF 后端：PyMuPDF 优先，没有时退回 Ghostscript
+# ---------------------------------------------------------------------------
+
+
+def _parse_pages_spec(spec: Any) -> list[int]:
+    """解析页范围，统一成 0 起始的页序号列表。
+
+    支持 None（第一页）、整数（1 起始）、"1-3"、"1,3-5"、列表。
+    这里只做尽力解析，越界由调用方按总页数再校验。
+    """
+    if spec is None or spec == "":
+        return []
+    if isinstance(spec, bool):
+        return []
+    if isinstance(spec, int):
+        return [spec - 1] if spec >= 1 else []
+    if isinstance(spec, (list, tuple)):
+        out: list[int] = []
+        for item in spec:
+            out.extend(_parse_pages_spec(item))
+        return out
+    text = str(spec).strip()
+    if not text:
+        return []
+    out = []
+    for part in re.split(r"[,，\s]+", text):
+        if not part:
+            continue
+        if "-" in part:
+            bits = part.split("-", 1)
+            try:
+                start = int(bits[0])
+                end = int(bits[1])
+            except ValueError:
+                continue
+            if start < 1:
+                start = 1
+            if end < start:
+                start, end = end, start
+            for n in range(start, end + 1):
+                out.append(n - 1)
+        else:
+            try:
+                n = int(part)
+            except ValueError:
+                continue
+            if n >= 1:
+                out.append(n - 1)
+    return out
+
+
+def _require_pymupdf():
+    mod = engmod.load_pymupdf()
+    if mod is None:
+        raise ConvertError(engmod.missing_message("pdf"))
+    return mod
+
+
+def pdf_to_png(
+    src: str | os.PathLike,
+    dst: str | os.PathLike,
+    dpi: int = 150,
+    pages: Any = None,
+) -> Path:
+    """用 PyMuPDF 把 PDF 指定页转成 PNG。默认转第一页。"""
+    mod = _require_pymupdf()
+    src_path = Path(str(src)).expanduser()
+    dst_path = Path(str(dst)).expanduser()
+    try:
+        zoom = max(1.0, float(dpi)) / 72.0
+    except (TypeError, ValueError):
+        zoom = 150.0 / 72.0
+    try:
+        doc = mod.open(str(src_path))
+    except Exception as exc:
+        raise ConvertError(f"转换失败：打不开 PDF：{src_path.name}（{exc}）") from None
+    try:
+        total = int(getattr(doc, "page_count", 0) or 0)
+        if total <= 0:
+            raise ConvertError(f"转换失败：PDF 没有页面：{src_path.name}")
+        indices = _parse_pages_spec(pages)
+        if not indices:
+            indices = [0]
+        cleaned: list[int] = []
+        for idx in indices:
+            if 0 <= idx < total and idx not in cleaned:
+                cleaned.append(idx)
+        if not cleaned:
+            raise ConvertError(
+                f"转换失败：页范围超出 PDF 总页数（共 {total} 页）：{pages}"
+            )
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        outputs: list[Path] = []
+        for seq, idx in enumerate(cleaned):
+            page = doc.load_page(idx)
+            matrix = mod.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=matrix, alpha=False)
+            if seq == 0:
+                target = dst_path
+            else:
+                target = dst_path.with_name(
+                    f"{dst_path.stem}_{idx + 1}{dst_path.suffix}"
+                )
+            pix.save(str(target))
+            outputs.append(target)
+        return outputs[0]
+    except ConvertError:
+        raise
+    except Exception as exc:
+        raise ConvertError(f"转换失败：PDF 转图片失败：{exc}") from None
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+
+def images_to_pdf(images: Iterable[str | os.PathLike], dst: str | os.PathLike) -> Path:
+    """用 PyMuPDF 把一张或多张图片合成 PDF。"""
+    mod = _require_pymupdf()
+    dst_path = Path(str(dst)).expanduser()
+    try:
+        doc = mod.open()
+    except Exception as exc:
+        raise ConvertError(f"转换失败：PDF 引擎初始化失败：{exc}") from None
+    try:
+        for item in images:
+            img_path = Path(str(item)).expanduser()
+            try:
+                pix = mod.Pixmap(str(img_path))
+            except Exception as exc:
+                raise ConvertError(
+                    f"转换失败：图片转 PDF 失败：{img_path.name}（{exc}）"
+                ) from None
+            width = max(1.0, float(pix.width) * 72.0 / 96.0)
+            height = max(1.0, float(pix.height) * 72.0 / 96.0)
+            page = doc.new_page(width=width, height=height)
+            try:
+                page.insert_image(page.rect, filename=str(img_path))
+            except Exception as exc:
+                raise ConvertError(
+                    f"转换失败：图片写入 PDF 失败：{img_path.name}（{exc}）"
+                ) from None
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(dst_path), garbage=4, deflate=True)
+        return dst_path
+    except ConvertError:
+        raise
+    except Exception as exc:
+        raise ConvertError(f"转换失败：图片转 PDF 失败：{exc}") from None
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+
+def compress_pdf(
+    src: str | os.PathLike,
+    dst: str | os.PathLike | None = None,
+    out_dir: str | os.PathLike | None = None,
+) -> Path:
+    """用 PyMuPDF 压缩 PDF：save(garbage=4, deflate=True)，不覆盖已有文件。"""
+    mod = _require_pymupdf()
+    src_path = Path(str(src)).expanduser()
+    if not src_path.is_file():
+        raise ConvertError(f"源文件不存在：{src_path}")
+    if dst is not None:
+        dst_path = Path(str(dst)).expanduser()
+    else:
+        base = Path(str(out_dir)).expanduser() if out_dir is not None else src_path.parent
+        candidate = base / f"{src_path.stem}.pdf"
+        n = 1
+        while candidate.exists() or _same_path(candidate, src_path):
+            candidate = base / f"{src_path.stem}_{n}.pdf"
+            n += 1
+        dst_path = candidate
+    tmp_path = dst_path.with_name(dst_path.name + ".tmp")
+    try:
+        doc = mod.open(str(src_path))
+        try:
+            tmp_path.parent.mkdir(parents=True, exist_ok=True)
+            doc.save(str(tmp_path), garbage=4, deflate=True)
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        shutil.move(str(tmp_path), str(dst_path))
+        return dst_path
+    except ConvertError:
+        raise
+    except Exception as exc:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise ConvertError(f"转换失败：PDF 压缩失败：{exc}") from None
+
+
+def pdf_with_backend(
+    from_ext: str,
+    to_ext: str,
+    src: Path,
+    dst: Path,
+    args: dict,
+) -> bool:
+    """用 PyMuPDF 完成 pdf→png 或 图片→pdf；返回 True 表示已处理。"""
+    if engmod.load_pymupdf() is None:
+        return False
+    if from_ext == "pdf" and to_ext == "png":
+        pdf_to_png(src, dst, dpi=args.get("dpi", 150), pages=args.get("pages"))
+        return True
+    if from_ext != "pdf" and to_ext == "pdf":
+        images_to_pdf([src], dst)
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +1273,54 @@ def _new_output_path(src: Path, dst_ext: str, out_dir: Path | None) -> Path:
     return candidate
 
 
+def _ensure_nonempty_output(path: Path, engine: str) -> None:
+    """每一步转换都必须真的生成非空文件，否则算失败。"""
+    display = ENGINE_DISPLAY.get(engine, engine)
+    if not path.exists():
+        raise ConvertError(f"{display} 没有生成输出文件：{path.name}")
+    if not path.is_file():
+        raise ConvertError(f"{display} 生成的不是文件：{path.name}")
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ConvertError(f"读输出文件失败：{path.name}（{_error_text(exc)}）") from None
+    if size <= 0:
+        raise ConvertError(f"{display} 生成的输出文件是空的（0 字节）：{path.name}")
+
+
+def _find_libreoffice_output(outdir: Path, to_ext: str) -> Path | None:
+    """在 LibreOffice 输出目录里找它实际生成的文件（取最早出现的匹配文件）。"""
+    target = normalize_ext(to_ext)
+    files: list[Path] = []
+    try:
+        for p in outdir.iterdir():
+            try:
+                if p.is_file() and not p.name.startswith("."):
+                    files.append(p)
+            except OSError:
+                continue
+    except OSError:
+        return None
+    if not files:
+        return None
+    matching = [p for p in files if normalize_ext(p.suffix) == target]
+    if matching:
+        chosen = matching
+    elif len(files) == 1:
+        chosen = files
+    else:
+        return None
+
+    def sort_key(p: Path):
+        try:
+            return (p.stat().st_mtime_ns, p.name)
+        except OSError:
+            return (0, p.name)
+
+    chosen.sort(key=sort_key)
+    return chosen[0]
+
+
 # ---------------------------------------------------------------------------
 # 单文件转换
 # ---------------------------------------------------------------------------
@@ -877,12 +1333,14 @@ def convert_file(
     runner: Callable | None = None,
     dry: bool = False,
     quality: int | None = None,
+    options: dict | None = None,
 ) -> dict[str, Any]:
     """把一个文件转成 dst_ext 格式。
 
     返回：{ok, out_path, route, steps, error, 用时}
     - dry=True 只规划路线，不创建任何目录或文件，也不要求本机装好引擎
     - runner 注入时不再检查本机引擎是否存在（方便测试和自定义引擎）
+    - options 可额外覆盖本步参数（比如 PDF 的 dpi / pages）
     """
     t0 = time.monotonic()
 
@@ -965,37 +1423,67 @@ def convert_file(
             to_ext = edge["to"]
             engine = edge["engine"]
 
-            # 边的默认参数 → 预设参数（预设覆盖边的通用预算），再叠加显式 quality
+            # 边的默认参数 → 预设参数（预设覆盖边的通用预算），再叠加显式 quality/options
             args_map: dict[str, Any] = dict(edge.get("args") or {})
             args_map.update(preset_for(from_ext, to_ext)["args"])
             if quality is not None:
                 args_map["quality"] = int(quality)
+            if isinstance(options, dict):
+                args_map.update(options)
 
             step_out = workdir / f"step_{idx}.{to_ext}"
             if engine == "libreoffice":
                 lo_dir = workdir / f"lo_step_{idx}"
                 lo_dir.mkdir(parents=True, exist_ok=True)
-                cmd_args = _build_libreoffice_args(current, lo_dir, to_ext, args_map)
-                expected = lo_dir / f"{current.stem}.{to_ext}"
+                profile_dir = workdir / f"lo_profile_{idx}"
+                cmd_args = _build_libreoffice_args(
+                    current, lo_dir, to_ext, args_map, profile_dir=profile_dir
+                )
+                expected = None  # 以 LibreOffice 实际产物为准，转完再找
             elif engine == "ffmpeg":
-                cmd_args = _build_ffmpeg_args(current, step_out, to_ext, args_map)
+                cmd_args = _build_ffmpeg_args(
+                    current, step_out, to_ext, args_map, from_ext=from_ext
+                )
                 expected = step_out
             elif engine == "pandoc":
-                cmd_args = _build_pandoc_args(current, step_out, to_ext, args_map)
+                cmd_args = _build_pandoc_args(
+                    current, step_out, to_ext, args_map, from_ext=from_ext
+                )
                 expected = step_out
             elif engine == "ghostscript":
-                cmd_args = _build_ghostscript_args(current, step_out, to_ext, args_map)
-                expected = step_out
+                # 真实转换且装了 PyMuPDF 时优先走 PyMuPDF；注入 runner 时仍按 gs 参数走
+                used_pdf_backend = False
+                if runner is None:
+                    used_pdf_backend = pdf_with_backend(
+                        from_ext, to_ext, current, step_out, args_map
+                    )
+                if not used_pdf_backend:
+                    cmd_args = _build_ghostscript_args(
+                        current, step_out, to_ext, args_map
+                    )
+                    expected = step_out
+                else:
+                    cmd_args = []
+                    expected = step_out
             else:
                 raise ConvertError(f"不认识的引擎：{engine}")
 
-            _invoke_runner(engine_runner, engine, cmd_args)
+            if not (engine == "ghostscript" and runner is None and cmd_args == []):
+                _invoke_runner(engine_runner, engine, cmd_args)
 
-            if not expected.exists():
-                display = ENGINE_DISPLAY.get(engine, engine)
-                raise ConvertError(f"{display} 没有生成输出文件：{expected.name}")
-            if engine == "libreoffice" and not _same_path(expected, step_out):
-                shutil.move(str(expected), str(step_out))
+            if engine == "libreoffice":
+                lo_dir = workdir / f"lo_step_{idx}"
+                found = _find_libreoffice_output(lo_dir, to_ext)
+                if found is None:
+                    display = ENGINE_DISPLAY.get(engine, engine)
+                    raise ConvertError(f"{display} 没有生成输出文件：{step_out.name}")
+                _ensure_nonempty_output(found, engine)
+                if not _same_path(found, step_out):
+                    shutil.move(str(found), str(step_out))
+                expected = step_out
+            else:
+                assert expected is not None
+                _ensure_nonempty_output(expected, engine)
             current = step_out
 
         if out_base is not None:
