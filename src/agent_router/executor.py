@@ -598,7 +598,21 @@ def _task_env(task_id: str = "", db_path=None) -> dict | None:
         cfg = cfgmod.load_config()
         provider_id = cfg.get("provider", {}).get("default", "")
         info = cfg.get("provider", {}).get("providers", {}).get(provider_id)
-        if isinstance(info, dict) and (info.get("api_key") or "").strip():
+        api_key = ""
+        if isinstance(info, dict):
+            api_key = (info.get("api_key") or "").strip()
+            if not api_key:
+                # 向导把 Key 存在单独的密钥文件里，配置里的 api_key 是空的；这里要兜住，
+                # 不然任务起来时没有 ANTHROPIC_AUTH_TOKEN，claude 只会回「Not logged in」
+                try:
+                    from . import providers as provmod
+
+                    api_key = (provmod.get_api_key(provider_id) or "").strip()
+                except Exception:
+                    api_key = ""
+        if isinstance(info, dict) and api_key:
+            info = dict(info)
+            info["api_key"] = api_key
             env = runner.build_env(info)
     except Exception:
         env = None
