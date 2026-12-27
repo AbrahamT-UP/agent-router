@@ -22,7 +22,7 @@ from agent_router import autostart  # noqa: E402
 
 class AutostartTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
         os.environ["AGENT_ROUTER_HOME"] = str(self.root / "data")

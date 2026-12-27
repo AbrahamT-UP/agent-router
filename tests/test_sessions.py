@@ -28,7 +28,7 @@ class SessionsApiTest(unittest.TestCase):
     def setUp(self):
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
         self._old_path = os.environ.get("PATH", "")
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         os.environ["AGENT_ROUTER_HOME"] = str(self.home)
         self._install_fake_claude()
@@ -374,7 +374,7 @@ class DbMigrationTest(unittest.TestCase):
     """旧版（user_version=1）数据库升级到 v2 不丢数据。"""
 
     def test_migrate_v1_database_preserves_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             path = Path(tmp) / "old.db"
             raw = sqlite3.connect(str(path))
             raw.executescript(db.MIGRATIONS[0][1])

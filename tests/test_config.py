@@ -17,7 +17,7 @@ from agent_router import config as cfgmod  # noqa: E402
 
 class ConfigTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         os.environ["AGENT_ROUTER_HOME"] = self.tmp.name
 
     def tearDown(self):

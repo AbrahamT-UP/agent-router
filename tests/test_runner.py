@@ -36,7 +36,7 @@ FAKE = textwrap.dedent(
 
 class RunnerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.fake = Path(self.tmp.name) / "fake_cli.py"
         self.fake.write_text(FAKE, encoding="utf-8")
 

@@ -78,7 +78,7 @@ class FakeCliMixin:
     def setUp(self):
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
         self._old_log = os.environ.get("FAKE_CLI_LOG")
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         os.environ["AGENT_ROUTER_HOME"] = str(self.home)
         self.db_path = self.home / "test.db"
@@ -962,7 +962,7 @@ class AutomationApiTest(FakeCliMixin, unittest.TestCase):
 class MigrationTest(unittest.TestCase):
     def setUp(self):
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         os.environ["AGENT_ROUTER_HOME"] = str(self.home)
         self.db_path = self.home / "old.db"

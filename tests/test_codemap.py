@@ -95,7 +95,7 @@ class CodemapEnvMixin:
     """每个用例用独立的临时数据目录，互不污染。"""
 
     def _setup_home(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp_root = Path(self._tmp.name)
         self.home = self.tmp_root / "home"
         self.home.mkdir()

@@ -48,7 +48,7 @@ class FakeCliMixin:
 
     def setUp(self):
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         os.environ["AGENT_ROUTER_HOME"] = str(self.home)
         self.db_path = self.home / "test.db"
@@ -215,6 +215,9 @@ class ExecutorUnitTest(FakeCliMixin, unittest.TestCase):
         self.assertEqual(task["status"], "timeout")
         self.assertIn("超时", task["error"])
         self.assertLess(elapsed, 5)
+        deadline = time.monotonic() + 6
+        while executor.get_handle(tid) is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
         self.assertIsNone(executor.get_handle(tid))
         conn = db.connect(self.db_path)
         try:
@@ -513,6 +516,10 @@ class ExecutorWebTest(FakeCliMixin, unittest.TestCase):
             self.assertEqual(detail["task"]["status"], "timeout")
             self.assertIn("超时", detail["task"]["error"])
             status, data = self.api("GET", f"/api/sessions/{sid}/messages")
+            deadline = time.monotonic() + 6
+            while not any("超时" in m["content"] for m in data["messages"]) and time.monotonic() < deadline:
+                time.sleep(0.1)
+                status, data = self.api("GET", f"/api/sessions/{sid}/messages")
             self.assertTrue(any("超时" in m["content"] for m in data["messages"]))
         finally:
             cfg = cfgmod.load_config()

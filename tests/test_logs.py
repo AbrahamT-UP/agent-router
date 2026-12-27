@@ -17,7 +17,7 @@ from agent_router import logs  # noqa: E402
 
 class LogsTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
         logs.shutdown_logging()

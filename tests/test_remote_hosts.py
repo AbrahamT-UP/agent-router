@@ -176,7 +176,7 @@ class _TempHomeMixin:
             "AGENT_ROUTER_HOME": os.environ.get("AGENT_ROUTER_HOME"),
             "HOME": os.environ.get("HOME"),
         }
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         os.environ["AGENT_ROUTER_HOME"] = str(self.home)
         os.environ["HOME"] = str(self.home)

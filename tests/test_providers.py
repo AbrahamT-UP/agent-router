@@ -140,7 +140,7 @@ class FakeProviderServer:
 
 class ProviderTestBase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         self.home = self.root / "home"
         self.home.mkdir()

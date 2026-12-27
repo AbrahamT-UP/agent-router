@@ -16,7 +16,7 @@ from agent_router import db  # noqa: E402
 
 class DbTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         os.environ["AGENT_ROUTER_HOME"] = self.tmp.name
         self.db_path = Path(self.tmp.name) / "test.db"
         self.conn = db.connect(self.db_path)

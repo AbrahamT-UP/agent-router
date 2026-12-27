@@ -48,7 +48,7 @@ class CoordinatorTest(unittest.TestCase):
             "AGENT_ROUTER_MAX_WORKERS": os.environ.get("AGENT_ROUTER_MAX_WORKERS"),
             "DEEPSEEK_API_KEY": os.environ.get("DEEPSEEK_API_KEY"),
         }
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self.tmp.name)
         os.environ["AGENT_ROUTER_HOME"] = str(self.home)
         os.environ["HOME"] = str(self.home)

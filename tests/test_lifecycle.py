@@ -34,7 +34,7 @@ def _wait_until(predicate, timeout: float = 5.0, interval: float = 0.05) -> bool
 
 class LifecycleTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name)
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
         os.environ["AGENT_ROUTER_HOME"] = str(self.root / "home")
