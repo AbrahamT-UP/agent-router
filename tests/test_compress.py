@@ -18,6 +18,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+# Windows 子进程默认按 GBK 输出中文，测试里统一让子进程说 UTF-8（产品代码两种编码都能解）
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+os.environ.setdefault("PYTHONUTF8", "1")
 
 from agent_router import compress, db, executor, web  # noqa: E402
 
@@ -482,7 +485,7 @@ class ShimTest(unittest.TestCase):
         self.db_path = self.home / "shim.db"
         conn = db.connect(self.db_path)
         conn.close()
-        self.shell = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+        self.shell = compress.ensure_shims()["bash"] or shutil.which("bash") or shutil.which("sh") or "/bin/sh"
 
     def tearDown(self):
         if self._old_home is None:
@@ -497,7 +500,23 @@ class ShimTest(unittest.TestCase):
         )
 
     def _run(self, env, pycode, shell_name=None):
-        cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(pycode)}"
+        # 把要跑的一段 python 写进文件，命令行里只留两个带双引号的路径：
+        # Windows 上 cmd.exe / .cmd 垫片 / Git bash 三层对单引号转义处理不一样，写在行内会被吃坏
+        case = self.home / "shim_case.py"
+        case.write_text(pycode, encoding="utf-8")
+        if os.name == "nt":
+            # 落到 cmd.exe 用本机反斜杠路径，而且别加引号（.cmd 再套一层 cmd 会把引号当命令名）；
+            # 落到 Git bash 得用正斜杠并加引号（反斜杠在 bash 里是转义符）
+            real = compress._resolve_real_shell("bash").lower()
+            if real.endswith("cmd.exe"):
+                py_p, case_p = sys.executable, str(case)
+                cmd = f"{py_p} {case_p}"
+            else:
+                py_p, case_p = Path(sys.executable).as_posix(), Path(case).as_posix()
+                cmd = f'"{py_p}" "{case_p}"'
+        else:
+            py_p, case_p = sys.executable, str(case)
+            cmd = f'"{py_p}" "{case_p}"'
         shell = shell_name or env.get("SHELL") or self.shell
         return subprocess.run(
             [shell, "-c", cmd],

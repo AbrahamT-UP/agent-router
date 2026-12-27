@@ -448,6 +448,14 @@ class MobileWebTest(unittest.TestCase):
         self.assertEqual(found[0]["meta"]["from"], "mobile")
         self.assertEqual(found[0]["meta"]["who"], "主人")
         assistant = [m for m in messages if m["role"] == "assistant"]
+        # 任务状态先变完成，助手回复落库可能晚一点点：最多等 6 秒，别偶发失败
+        for _ in range(60):
+            if any("测试完成" in (m.get("content") or "") for m in assistant):
+                break
+            time.sleep(0.1)
+            status, _h, raw = self.api("GET", f"/api/sessions/{sid}/messages")
+            messages = parse_json(raw)["messages"]
+            assistant = [m for m in messages if m["role"] == "assistant"]
         self.assertTrue(any("测试完成" in (m.get("content") or "") for m in assistant))
 
         # 手机页状态也能看到这条消息

@@ -56,10 +56,7 @@ def main() -> int:
     # 压缩开着时 shell 垫片会把输出压短，关着时拿到原文；用量 token 按收到的字符数算。
     if "压缩测试" in prompt:
         shell = os.environ.get("SHELL") or ""
-        if os.name == "nt":
-            if not shell or not os.path.exists(shell.replace(".cmd", "").replace(".bat", "")):
-                shell = os.environ.get("COMSPEC") or "cmd.exe"
-        elif not shell or not os.path.exists(shell):
+        if os.name != "nt" and (not shell or not os.path.exists(shell)):
             shell = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
         with tempfile.NamedTemporaryFile(
             "w", suffix=".py", delete=False, encoding="utf-8"
@@ -76,10 +73,17 @@ def main() -> int:
         try:
             if os.name == "nt":
                 inner = f'"{sys.executable}" "{script_path}"'
+                # Windows：直接叫垫片的 python 入口（.cmd 再套 cmd 会把引号当命令名）
+                entry = os.path.join(os.path.dirname(shell), "ar_shim.py") if shell else ""
+                if entry and os.path.exists(entry):
+                    argv = [sys.executable, entry, "-c", inner]
+                else:
+                    argv = [os.environ.get("COMSPEC") or "cmd.exe", "/s", "/c", inner]
             else:
                 inner = shlex.quote(sys.executable) + " " + shlex.quote(script_path)
+                argv = [shell, "-c", inner]
             proc = subprocess.run(
-                [shell, "-c", inner],
+                argv,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

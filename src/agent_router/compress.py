@@ -858,7 +858,15 @@ def compress_for_model(
 # 垫片：生成脚本 + 子进程环境
 # ---------------------------------------------------------------------------
 
-SHIM_VERSION = "t15-1"
+SHIM_VERSION = "t15-4"
+
+
+def _is_wsl_stub(path: str) -> bool:
+    """Windows 上 WindowsApps\\bash.exe / System32\\bash.exe 是 WSL 的启动器，不是能跑本机命令的 shell。"""
+    if os.name != "nt":
+        return False
+    low = os.path.normcase(str(path))
+    return ("\\windowsapps\\bash" in low) or ("\\system32\\bash" in low)
 
 
 def shim_dir() -> Path:
@@ -923,10 +931,10 @@ def _find_real_shell(name: str, shim: Path) -> str:
                 continue
         except OSError:
             continue
-        if cand.is_file():
+        if cand.is_file() and not _is_wsl_stub(cand):
             return str(cand)
     found = shutil.which(name)
-    if found:
+    if found and not _is_wsl_stub(found):
         try:
             if os.path.normcase(str(Path(found).parent.resolve())) != skip:
                 return found
@@ -1160,11 +1168,12 @@ def shim_entry(argv: list[str] | None = None) -> int:
     real = _resolve_real_shell(shell_name)
     run_argv = [real] + shell_args
     if os.name == "nt" and real.lower().endswith(("cmd.exe", "\\cmd.exe", "/cmd.exe")):
-        # 没有真 bash 时退回 cmd /c
-        if shell_args and shell_args[0] == "-c" and len(shell_args) >= 2:
-            run_argv = [real, "/c", shell_args[1]]
+        # 没有真 bash 时退回 cmd /c：带引号的路径要配 /s 再在外层加一对引号，cmd 才认
+        if shell_args and shell_args[0] in ("-c", "/c") and len(shell_args) >= 2:
+            inner = shell_args[1]
         else:
-            run_argv = [real, "/c"] + shell_args
+            inner = subprocess.list2cmdline(shell_args)
+        run_argv = f'"{real}" /s /c "{inner}"'
 
     child_env = _strip_shim_from_env(os.environ)
     child_env["SHELL"] = real
@@ -1174,7 +1183,8 @@ def shim_entry(argv: list[str] | None = None) -> int:
     cfg = _parse_cfg(os.environ.get("AR_COMPRESS_CFG"))
     db_path = os.environ.get("AR_COMPRESS_DB") or None
 
-    if not is_enabled(task_id, db_path):
+    # 没有任务号（不是从任务里起来的）就原样透传：压了也存不进原文库，没法回查
+    if not task_id or not is_enabled(task_id, db_path):
         proc = subprocess.run(run_argv, env=child_env)
         return proc.returncode
 
