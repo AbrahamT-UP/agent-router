@@ -2,7 +2,7 @@
 
 面向国内所有人（懂不懂代码都能用）的免费开源多 AI 干活工作台：Windows 优先、全中文、默认接国内模型。
 
-> 状态：开发中（已做到 T4 起停与守护）。功能按 `~/.hermes/plans/agent_router_任务与计划.md` 22 项推进。
+> 状态：开发中（已做到 T12 CLI 管理）。功能按 `~/.hermes/plans/agent_router_任务与计划.md` 22 项推进。
 
 ## 它是什么
 
@@ -27,6 +27,7 @@ agent-router/
 │   ├── lifecycle.py     单实例锁、自动换端口、运行时状态、信号清理
 │   ├── logs.py          中文日志（数据目录 logs/，按大小滚动）
 │   ├── autostart.py     开机自启（macOS LaunchAgent / Windows 启动文件夹）
+│   ├── clis.py          CLI 注册表、检测 Node/CLI、显式安装（T12）
 │   └── tray.py          托盘接口预留（T20 pywebview 壳实现）
 ├── tests/               unittest 测试
 ├── pyproject.toml       项目元数据（纯标准库，无第三方依赖）
@@ -54,7 +55,14 @@ python3 -m agent_router status               # 看是否在运行和实际端口
 python3 -m agent_router stop                 # 优雅停止（SIGTERM 清理子进程）
 python3 -m agent_router install              # 安装开机自启（加 --dry-run 只看位置）
 python3 -m agent_router uninstall            # 卸载开机自启
+
+python3 -m agent_router cli list             # 内置 CLI 清单（有没有/版本/装法）
+python3 -m agent_router cli check            # 检测 Node 和四个 CLI，给中文提示
+python3 -m agent_router cli install node     # 显式安装 Node（Windows winget / macOS brew）
+python3 -m agent_router cli install claude   # 显式安装某个 CLI（npm install -g）
 ```
+
+`cli list/check` 只做检测，不会自动安装；装 Node/CLI 只在你手动执行 `cli install`（或以后界面上的按钮）时才会跑，输出写进中文日志。CLI 注册表字段可以在数据目录的 `clis.json` 里覆盖。
 
 运行时的锁和状态在数据目录的 `runtime/` 下，中文日志在数据目录的 `logs/agent-router.log`（默认 5MB 滚动、保留 3 份）。
 

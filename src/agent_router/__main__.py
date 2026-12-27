@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import unicodedata
 
 from . import __version__
-from . import autostart, lifecycle
+from . import autostart, clis, lifecycle
 from .config import ConfigError, config_path, get_value, load_config, save_config, set_value
 from .lifecycle import AlreadyRunningError, DaemonRuntime, LifecycleError
 
@@ -101,6 +102,116 @@ def _cmd_uninstall(args) -> int:
     return 0
 
 
+def _display_width(text: str) -> int:
+    """终端里中文占两格，算宽度方便表格对齐。"""
+    width = 0
+    for ch in text:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _pad_cell(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _print_table(headers: list[str], rows: list[list[str]]) -> None:
+    widths = [
+        max([_display_width(headers[i])] + [_display_width(r[i]) for r in rows])
+        for i in range(len(headers))
+    ]
+    print("  ".join(_pad_cell(h, widths[i]) for i, h in enumerate(headers)).rstrip())
+    print("  ".join("-" * widths[i] for i in range(len(headers))))
+    for row in rows:
+        print("  ".join(_pad_cell(cell, widths[i]) for i, cell in enumerate(row)).rstrip())
+
+
+def _cmd_cli(args) -> int:
+    action = args.action or "list"
+    try:
+        registry = clis.load_registry()
+    except clis.CliError as exc:
+        print(f"出错：{exc}", file=sys.stderr)
+        return 1
+
+    if action == "list":
+        rows = []
+        for spec in clis.list_clis(registry):
+            status = clis.detect_cli(spec.id, registry)
+            installed = "有" if status.found else "没有"
+            if status.found:
+                version = status.version or "未知"
+            else:
+                version = "-"
+            rows.append(
+                [
+                    f"{spec.name}（{spec.id}）",
+                    installed,
+                    version,
+                    clis.install_method_text(spec),
+                ]
+            )
+        _print_table(["名字", "有没有", "版本", "装法"], rows)
+        node = clis.detect_node()
+        if node.found:
+            print(f"\nNode.js：有，版本 {node.version or '未知'}")
+        else:
+            print(f"\nNode.js：没有。{node.message}")
+        return 0
+
+    if action == "check":
+        report = clis.detect_all(registry)
+        if report.node.found:
+            ver = report.node.version or "未知"
+            print(f"Node.js：有，版本 {ver}（{report.node.path}）")
+        else:
+            print("Node.js：没有")
+        for status in report.clis:
+            if status.found:
+                ver = status.version or "未知"
+                line = f"{status.name}（{status.id}）：有，版本 {ver}（{status.path}）"
+                if not status.supported:
+                    line += f"；提示：{status.error}"
+                elif status.error:
+                    line += f"；版本查询异常：{status.error}"
+            else:
+                line = f"{status.name}（{status.id}）：没有"
+                if not status.supported:
+                    line += f"（{status.error}）"
+            print(line)
+        if report.hints:
+            print("\n提示：")
+            for hint in report.hints:
+                print(f"- {hint}")
+        print("\n以上只做检测，不会自动安装；要安装请运行 `agent-router cli install <id|node>`。")
+        return 0
+
+    if action == "install":
+        target = (args.target or "").strip()
+        if not target:
+            print(
+                "用法：agent-router cli install <id|node>"
+                f"（可用：node、{'、'.join(s.id for s in clis.list_clis(registry))}）",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            result = clis.install_target(target, registry)
+        except clis.CliError as exc:
+            print(f"出错：{exc}", file=sys.stderr)
+            return 2
+        if result.command:
+            print(f"执行：{clis.format_command(result.command)}")
+        if result.output:
+            print(result.output)
+        print(result.message)
+        if result.log_path:
+            print(f"日志：{result.log_path}")
+        return 0 if result.ok else 1
+
+    print("用法：agent-router cli list | check | install <id|node>", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-router", description="agent router 工作台")
     parser.add_argument("--version", action="version", version=f"agent router {__version__}")
@@ -120,6 +231,16 @@ def main(argv: list[str] | None = None) -> int:
     uninst_p = sub.add_parser("uninstall", help="卸载开机自启")
     uninst_p.add_argument("--dry-run", action="store_true", help="只显示将删除的位置，不实际删除")
 
+    cli_p = sub.add_parser("cli", help="检测/安装 Node 和各个 CLI（只在你手动执行时安装）")
+    cli_p.add_argument(
+        "action",
+        choices=["list", "check", "install"],
+        nargs="?",
+        default="list",
+        help="list 列表 / check 检测 / install 安装",
+    )
+    cli_p.add_argument("target", nargs="?", help="install 的目标：node 或 CLI id（claude/qwen/opencode/codex）")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "config":
@@ -134,7 +255,9 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_install(args)
         if args.command == "uninstall":
             return _cmd_uninstall(args)
-    except (ConfigError, LifecycleError, autostart.AutostartError) as exc:
+        if args.command == "cli":
+            return _cmd_cli(args)
+    except (ConfigError, LifecycleError, autostart.AutostartError, clis.CliError) as exc:
         print(f"出错：{exc}", file=sys.stderr)
         return 1
     parser.print_help()
