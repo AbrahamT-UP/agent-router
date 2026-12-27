@@ -128,7 +128,13 @@ class AutostartTest(unittest.TestCase):
 
     def test_default_launch_argv_and_env(self):
         argv = autostart.default_launch_argv()
-        self.assertEqual(argv[0], sys.executable)
+        if os.name == "nt":
+            # Windows 上为了开机不弹黑框，会优先用同目录的 pythonw.exe
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            expected = str(pythonw) if pythonw.exists() else sys.executable
+        else:
+            expected = sys.executable
+        self.assertEqual(argv[0], expected)
         self.assertEqual(argv[1:], ["-m", "agent_router", "start"])
         env = autostart.default_launch_env()
         # 从源码目录跑时把 src 放进 PYTHONPATH

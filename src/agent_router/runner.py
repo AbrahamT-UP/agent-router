@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import locale
 import os
 import shutil
 import signal
@@ -186,6 +187,25 @@ def terminate(proc: subprocess.Popen, timeout: float = 5.0) -> None:
         pass
 
 
+def _decode_output_line(raw: bytes) -> str:
+    """把子进程输出的一行字节解码成字符串。
+
+    大多数 CLI 输出 UTF-8；但 Windows 上系统自带的工具或默认编码的 Python
+    可能输出 GBK（cp936），所以 UTF-8 解不开时回退到系统首选编码和 GBK。
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):  # 去掉 UTF-8 BOM
+        raw = raw[3:]
+    candidates = ["utf-8", locale.getpreferredencoding(False) or "utf-8"]
+    if os.name == "nt":
+        candidates.append("gbk")
+    for enc in dict.fromkeys(candidates):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def run_process(
     argv: list[str],
     *,
@@ -203,10 +223,6 @@ def run_process(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
     )
 
     lines: list[str] = []
@@ -216,7 +232,8 @@ def run_process(
         assert proc.stdout is not None
         try:
             for raw in proc.stdout:
-                line = raw.rstrip("\r\n")
+                # 输出按字节读，逐行决定编码，兼容 Windows 的 GBK 输出
+                line = _decode_output_line(raw).rstrip("\r\n")
                 lines.append(line)
                 if on_line:
                     try:

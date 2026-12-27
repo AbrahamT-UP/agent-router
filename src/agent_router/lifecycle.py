@@ -49,6 +49,12 @@ class PortError(LifecycleError):
 # 单实例锁
 # ---------------------------------------------------------------------------
 
+# Windows 的 msvcrt.locking 会锁住文件里的具体字节，别的进程读被锁字节会失败。
+# 锁文件开头要留给持有者信息（PID 等）给其他进程读，所以把锁放到文件末尾之外的
+# 一个高位偏移上（允许锁定超出文件末尾的区域），避免挡住读取。
+_WIN_LOCK_OFFSET = 1 << 20
+
+
 class SingleInstanceLock:
     """基于操作系统文件锁的单实例锁（跨平台，纯标准库）。
 
@@ -117,12 +123,8 @@ class SingleInstanceLock:
         return True
 
     def _lock_windows(self, fp) -> bool:  # pragma: no cover - Windows 分支
-        # msvcrt.locking 要求文件里至少有 1 个字节
-        fp.seek(0, os.SEEK_END)
-        if fp.tell() == 0:
-            fp.write(b" ")
-            fp.flush()
-        fp.seek(0)
+        # 锁在高位偏移，别锁住文件开头，否则其他进程读不到持有者信息
+        fp.seek(_WIN_LOCK_OFFSET)
         try:
             msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
@@ -138,7 +140,7 @@ class SingleInstanceLock:
         try:
             if os.name == "nt":  # pragma: no cover - Windows 分支
                 try:
-                    fp.seek(0)
+                    fp.seek(_WIN_LOCK_OFFSET)
                     msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
