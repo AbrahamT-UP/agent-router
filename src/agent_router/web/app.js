@@ -298,6 +298,42 @@
   var fileOpenBrowserBtn = document.getElementById("fileOpenBrowserBtn");
   var filePreview = document.getElementById("filePreview");
 
+  // T28 转换与 PDF 编辑
+  var convertOpenBtn = document.getElementById("convertOpenBtn");
+  var panelConvert = document.getElementById("panel-convert");
+  var convertBackBtn = document.getElementById("convertBackBtn");
+  var convertPickFilesBtn = document.getElementById("convertPickFilesBtn");
+  var convertRefreshEnginesBtn = document.getElementById("convertRefreshEnginesBtn");
+  var convertEngineState = document.getElementById("convertEngineState");
+  var convertEngineList = document.getElementById("convertEngineList");
+  var convertJobsRefreshBtn = document.getElementById("convertJobsRefreshBtn");
+  var convertJobsList = document.getElementById("convertJobsList");
+  var convertModal = document.getElementById("convertModal");
+  var convertModalCloseBtn = document.getElementById("convertModalCloseBtn");
+  var convertFiles = document.getElementById("convertFiles");
+  var convertOp = document.getElementById("convertOp");
+  var convertTarget = document.getElementById("convertTarget");
+  var convertQuality = document.getElementById("convertQuality");
+  var convertDpi = document.getElementById("convertDpi");
+  var convertPages = document.getElementById("convertPages");
+  var convertAngle = document.getElementById("convertAngle");
+  var convertOutDir = document.getElementById("convertOutDir");
+  var convertWatermarkField = document.getElementById("convertWatermarkField");
+  var convertWatermarkText = document.getElementById("convertWatermarkText");
+  var convertPasswordField = document.getElementById("convertPasswordField");
+  var convertPassword = document.getElementById("convertPassword");
+  var convertHint = document.getElementById("convertHint");
+  var convertProgress = document.getElementById("convertProgress");
+  var convertProgressText = document.getElementById("convertProgressText");
+  var convertProgressPct = document.getElementById("convertProgressPct");
+  var convertProgressBar = document.getElementById("convertProgressBar");
+  var convertResults = document.getElementById("convertResults");
+  var convertStartBtn = document.getElementById("convertStartBtn");
+  var convertCancelBtn = document.getElementById("convertCancelBtn");
+  var convertFileInput = document.getElementById("convertFileInput");
+  var fileCtxMenu = document.getElementById("fileCtxMenu");
+  var fileCtxConvertBtn = document.getElementById("fileCtxConvertBtn");
+
   // T19a 内置浏览器与设计模式
   var browserOpenBtn = document.getElementById("browserOpenBtn");
   var panelBrowser = document.getElementById("panel-browser");
@@ -485,6 +521,16 @@
       tabs: [],
       activePath: "",
       requestSeq: 0
+    },
+    convert: {
+      formats: null,
+      formatsPromise: null,
+      jobs: [],
+      modalFiles: [],
+      pollTimer: null,
+      pollJobId: "",
+      ctxPath: "",
+      ctxName: ""
     },
     browser: {
       hasPage: false,
@@ -5115,6 +5161,9 @@
     entries.forEach(function (entry) {
       var isDir = entry.type === "dir";
       var row = makeEl("div", "file-node");
+      row.dataset.path = entry.path || "";
+      row.dataset.name = entry.name || "";
+      row.dataset.type = entry.type || "file";
       row.style.paddingLeft = (depth * 14 + 4) + "px";
       var expanded = !!state.files.expanded[entry.path];
       var main = makeEl("button", "file-node-main");
@@ -5884,6 +5933,7 @@
   var SPLIT_VIEWS = [
     { view: "chat", label: "聊天" },
     { view: "files", label: "工作区" },
+    { view: "convert", label: "转换" },
     { view: "browser", label: "浏览器" },
     { view: "map", label: "地图" },
     { view: "automation", label: "自动化" },
@@ -5994,6 +6044,7 @@
   function panelForSplitView(view) {
     if (view === "chat") { return panelChat ? [panelChat] : []; }
     if (view === "files") { return panelFiles ? [panelFiles] : []; }
+    if (view === "convert") { return panelConvert ? [panelConvert] : []; }
     if (view === "browser") { return panelBrowser ? [panelBrowser] : []; }
     if (view === "map") { return panelMap ? [panelMap] : []; }
     if (view === "automation") { return panelAutomation ? [panelAutomation] : []; }
@@ -6006,7 +6057,8 @@
 
   function normalPanelElements() {
     var ids = ["panel-sessions", "panel-chat", "panel-task", "panel-git", "panel-settings",
-      "panel-map", "panel-automation", "panel-files", "panel-browser", "panel-phone", "panel-computer"];
+      "panel-map", "panel-automation", "panel-files", "panel-convert", "panel-browser",
+      "panel-phone", "panel-computer"];
     var out = [];
     for (var i = 0; i < ids.length; i += 1) {
       var el = document.getElementById(ids[i]);
@@ -6085,6 +6137,10 @@
       phoneOnShow();
     } else if (view === "computer") {
       computerOnShow();
+    } else if (view === "convert") {
+      loadEngines(false);
+      loadConvertJobs();
+      loadConvertFormats(false).catch(function () {});
     }
   }
 
@@ -8192,17 +8248,13 @@
     }
   }
 
-  function renderEngines(data) {
-    if (!engineStatusList) {
+  function renderEngineRows(container, items) {
+    if (!container) {
       return;
     }
-    engineStatusList.textContent = "";
-    var items = (data && data.items) || [];
+    container.textContent = "";
     if (!items.length) {
-      engineStatusList.appendChild(makeEl("div", "engine-empty", "未获取到引擎状态"));
-      if (enginesState) {
-        enginesState.textContent = "未知";
-      }
+      container.appendChild(makeEl("div", "engine-empty", "未获取到引擎状态"));
       return;
     }
     items.forEach(function (item) {
@@ -8234,16 +8286,44 @@
         }
       }
       row.appendChild(body);
-      engineStatusList.appendChild(row);
+      container.appendChild(row);
     });
+  }
+
+  function renderEngines(data) {
+    var items = (data && data.items) || [];
+    if (engineStatusList) {
+      renderEngineRows(engineStatusList, items);
+    }
+    if (convertEngineList) {
+      renderEngineRows(convertEngineList, items);
+    }
+    if (!items.length) {
+      if (enginesState) {
+        enginesState.textContent = "未知";
+      }
+      if (convertEngineState) {
+        convertEngineState.textContent = "未知";
+      }
+      return;
+    }
+    var foundCount = (data && typeof data.found_count === "number") ? data.found_count : 0;
+    var missingCount = (data && typeof data.missing_count === "number") ? data.missing_count : 0;
     if (enginesState) {
-      var foundCount = (data && typeof data.found_count === "number") ? data.found_count : 0;
-      var missingCount = (data && typeof data.missing_count === "number") ? data.missing_count : 0;
       if (missingCount > 0) {
         enginesState.textContent = "已找到 " + foundCount + " 个，缺 " + missingCount + " 个";
       } else {
         enginesState.textContent = "全部已找到";
         enginesState.classList.add("is-on");
+      }
+    }
+    if (convertEngineState) {
+      if (missingCount > 0) {
+        convertEngineState.textContent = "已找到 " + foundCount + " 个，缺 " + missingCount + " 个";
+        convertEngineState.classList.remove("is-on");
+      } else {
+        convertEngineState.textContent = "全部已找到";
+        convertEngineState.classList.add("is-on");
       }
     }
   }
@@ -8253,23 +8333,861 @@
       enginesState.textContent = "检测中…";
       enginesState.classList.remove("is-on");
     }
+    if (convertEngineState) {
+      convertEngineState.textContent = "检测中…";
+      convertEngineState.classList.remove("is-on");
+    }
     return api("/api/engines" + (force ? "?force=1" : "")).then(function (data) {
       renderEngines(data);
       return data;
     }, function (err) {
+      var msg = "检测转换引擎失败：" + (err && err.message ? err.message : "网络错误");
       if (engineStatusList) {
         engineStatusList.textContent = "";
-        engineStatusList.appendChild(makeEl("div", "engine-empty",
-          "检测转换引擎失败：" + (err && err.message ? err.message : "网络错误")));
+        engineStatusList.appendChild(makeEl("div", "engine-empty", msg));
+      }
+      if (convertEngineList) {
+        convertEngineList.textContent = "";
+        convertEngineList.appendChild(makeEl("div", "engine-empty", msg));
       }
       if (enginesState) {
         enginesState.textContent = "检测失败";
       }
+      if (convertEngineState) {
+        convertEngineState.textContent = "检测失败";
+      }
     });
   }
 
+  // ---------- T28 转换与 PDF 编辑 ----------
+
+  function splitFileName(path) {
+    var text = String(path || "");
+    var idx = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+    if (idx < 0) {
+      return { dir: "", name: text };
+    }
+    var dir = text.slice(0, idx);
+    if (!dir && text.charAt(0) === "/") {
+      dir = "/";
+    }
+    if (/^[A-Za-z]:$/.test(dir)) {
+      dir = dir + "\\";
+    }
+    return { dir: dir, name: text.slice(idx + 1) };
+  }
+
+  function basenameOf(path) {
+    return splitFileName(path).name || "";
+  }
+
+  function dirnameOf(path) {
+    return splitFileName(path).dir || "";
+  }
+
+  function extOfName(name) {
+    var text = String(name || "");
+    var idx = text.lastIndexOf(".");
+    if (idx < 0) {
+      return "";
+    }
+    return text.slice(idx + 1).toLowerCase();
+  }
+
+  function loadConvertFormats(force) {
+    if (state.convert.formats && !force) {
+      return Promise.resolve(state.convert.formats);
+    }
+    if (state.convert.formatsPromise) {
+      return state.convert.formatsPromise;
+    }
+    state.convert.formatsPromise = api("/api/convert/formats").then(function (data) {
+      state.convert.formats = data || {};
+      state.convert.formatsPromise = null;
+      return state.convert.formats;
+    }, function (err) {
+      state.convert.formatsPromise = null;
+      throw err;
+    });
+    return state.convert.formatsPromise;
+  }
+
+  function convertCategoryLabelForExt(ext) {
+    var data = state.convert.formats || {};
+    var list = data.formats || data.categories || [];
+    for (var i = 0; i < list.length; i += 1) {
+      var exts = list[i].exts || [];
+      if (exts.indexOf(ext) >= 0) {
+        return list[i].label || "";
+      }
+    }
+    return "";
+  }
+
+  function convertTargetsForFiles(files) {
+    var data = state.convert.formats || {};
+    var map = data.targets || data.targets_by_ext || {};
+    var exts = [];
+    (files || []).forEach(function (p) {
+      var ext = extOfName(basenameOf(p));
+      if (ext && exts.indexOf(ext) < 0) {
+        exts.push(ext);
+      }
+    });
+    if (!exts.length) {
+      return [];
+    }
+    var result = [];
+    var lists = exts.map(function (ext) {
+      return Array.isArray(map[ext]) ? map[ext].slice() : [];
+    });
+    if (lists.length === 1) {
+      result = lists[0];
+    } else {
+      lists[0].forEach(function (t) {
+        var ok = true;
+        for (var i = 1; i < lists.length; i += 1) {
+          if (lists[i].indexOf(t) < 0) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && result.indexOf(t) < 0) {
+          result.push(t);
+        }
+      });
+      if (!result.length) {
+        lists.forEach(function (lst) {
+          lst.forEach(function (t) {
+            if (result.indexOf(t) < 0) {
+              result.push(t);
+            }
+          });
+        });
+      }
+    }
+    return result;
+  }
+
+  function defaultTargetFor(targets, files) {
+    var exts = [];
+    (files || []).forEach(function (p) {
+      var ext = extOfName(basenameOf(p));
+      if (ext && exts.indexOf(ext) < 0) {
+        exts.push(ext);
+      }
+    });
+    var allPdf = exts.length > 0 && exts.every(function (e) { return e === "pdf"; });
+    if (allPdf) {
+      if (targets.indexOf("png") >= 0) { return "png"; }
+      if (targets.indexOf("docx") >= 0) { return "docx"; }
+    } else if (targets.indexOf("pdf") >= 0) {
+      return "pdf";
+    }
+    return targets[0] || "pdf";
+  }
+
+  function refreshConvertForm() {
+    if (!convertOp || !convertTarget) {
+      return;
+    }
+    var op = convertOp.value;
+    if (op === "convert") {
+      convertTarget.disabled = false;
+      var targets = convertTargetsForFiles(state.convert.modalFiles);
+      if (!targets.length) {
+        targets = ["png", "jpg", "pdf", "docx"];
+      }
+      var previous = convertTarget.value;
+      convertTarget.textContent = "";
+      targets.forEach(function (ext) {
+        var opt = document.createElement("option");
+        opt.value = ext;
+        var cat = convertCategoryLabelForExt(ext);
+        opt.textContent = ext.toUpperCase() + (cat ? ("（" + cat + "）") : "");
+        convertTarget.appendChild(opt);
+      });
+      if (previous && targets.indexOf(previous) >= 0) {
+        convertTarget.value = previous;
+      } else {
+        convertTarget.value = defaultTargetFor(targets, state.convert.modalFiles);
+      }
+    } else {
+      convertTarget.disabled = true;
+      var fixed = op === "pdf_to_docx" ? "docx" : "pdf";
+      convertTarget.textContent = "";
+      var one = document.createElement("option");
+      one.value = fixed;
+      one.textContent = fixed.toUpperCase() + (fixed === "pdf" ? "（保持 PDF）" : "");
+      convertTarget.appendChild(one);
+      convertTarget.value = fixed;
+    }
+    if (convertWatermarkField) {
+      convertWatermarkField.hidden = op !== "watermark";
+    }
+    if (convertPasswordField) {
+      convertPasswordField.hidden = !(op === "encrypt" || op === "decrypt");
+    }
+    var hints = {
+      convert: "选好后点「开始转换」，转换在后台进行，可以继续做别的事。",
+      compress: "压缩 PDF 会重新压缩图片并清理冗余数据，完成后会显示压缩前后大小。",
+      split: "拆分页码范围写多段，用分号隔开，例如 1-2;3。",
+      delete_pages: "填写要删除的页码，例如 2 或 1,3。",
+      rotate: "页码范围留空表示旋转全部页面；选择旋转角度。",
+      pdf_to_docx: "PDF 转 Word：装了 pdf2docx 会生成真 docx，没装会先给文本版并提示。",
+      merge: "把多个 PDF 按顺序合并成一个。",
+      images_to_pdf: "把多张图片按顺序合成一个 PDF，每张图一页。",
+      watermark: "给 PDF 每页加斜向水印文字；中文会自动找系统字体。",
+      encrypt: "给 PDF 设置打开密码。",
+      decrypt: "去掉 PDF 的密码保护，需要填写正确密码。"
+    };
+    if (convertHint && !convertHint.classList.contains("is-error")) {
+      convertHint.textContent = hints[op] || hints.convert;
+    }
+  }
+
+  function renderConvertModalFiles() {
+    if (!convertFiles) {
+      return;
+    }
+    convertFiles.textContent = "";
+    var files = state.convert.modalFiles || [];
+    if (!files.length) {
+      convertFiles.appendChild(makeEl("div", "convert-file-item", "还没有选择文件"));
+      return;
+    }
+    files.forEach(function (p) {
+      var item = makeEl("div", "convert-file-item", basenameOf(p) + " · " + p);
+      item.title = p;
+      convertFiles.appendChild(item);
+    });
+  }
+
+  function defaultOpForFiles(paths) {
+    var exts = [];
+    (paths || []).forEach(function (p) {
+      var ext = extOfName(basenameOf(p));
+      if (ext && exts.indexOf(ext) < 0) {
+        exts.push(ext);
+      }
+    });
+    var imageExts = ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif", "heic", "heif"];
+    var allPdf = exts.length > 0 && exts.every(function (e) { return e === "pdf"; });
+    var allImage = exts.length > 0 && exts.every(function (e) { return imageExts.indexOf(e) >= 0; });
+    if (allPdf && (paths || []).length > 1) {
+      return "merge";
+    }
+    if (allImage) {
+      return "images_to_pdf";
+    }
+    return "convert";
+  }
+
+  function openConvertModal(paths, options) {
+    var list = (paths || []).filter(function (p) { return typeof p === "string" && p.trim(); });
+    if (!list.length) {
+      toast("请先选择要转换的文件");
+      return;
+    }
+    loadConvertFormats(false).then(function () {
+      stopConvertPolling();
+      state.convert.modalFiles = list;
+      renderConvertModalFiles();
+      convertOutDir.value = (options && options.defaultOutDir) ? options.defaultOutDir : dirnameOf(list[0]);
+      convertPages.value = "";
+      convertAngle.value = "90";
+      convertQuality.value = "中";
+      convertDpi.value = "150";
+      convertWatermarkText.value = "";
+      convertPassword.value = "";
+      convertOp.value = (options && options.defaultOp) ? options.defaultOp : defaultOpForFiles(list);
+      convertResults.textContent = "";
+      convertProgress.hidden = true;
+      if (convertStartBtn) {
+        convertStartBtn.disabled = false;
+      }
+      if (convertHint) {
+        convertHint.classList.remove("is-error");
+      }
+      refreshConvertForm();
+      updateConvertProgress("排队", 0);
+      convertModal.hidden = false;
+    }).catch(function (err) {
+      toast("加载转换格式失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function closeConvertModal() {
+    if (convertModal) {
+      convertModal.hidden = true;
+    }
+    stopConvertPolling();
+  }
+
+  function setConvertHint(text, isError) {
+    if (!convertHint) {
+      return;
+    }
+    convertHint.textContent = text || "";
+    convertHint.classList.toggle("is-error", !!isError);
+  }
+
+  function convertStatusLabel(value) {
+    var text = String(value || "").trim().toLowerCase();
+    if (text === "queued") { return "排队"; }
+    if (text === "running") { return "处理中"; }
+    if (text === "done") { return "完成"; }
+    if (text === "failed") { return "失败"; }
+    return String(value || "排队");
+  }
+
+  function updateConvertProgress(label, progress) {
+    var p = Math.max(0, Math.min(100, Number(progress) || 0));
+    if (convertProgressText) {
+      convertProgressText.textContent = label || "排队";
+    }
+    if (convertProgressPct) {
+      convertProgressPct.textContent = Math.round(p) + "%";
+    }
+    if (convertProgressBar) {
+      convertProgressBar.style.width = p + "%";
+    }
+  }
+
+  function stopConvertPolling() {
+    if (state.convert.pollTimer) {
+      window.clearTimeout(state.convert.pollTimer);
+      state.convert.pollTimer = null;
+    }
+    state.convert.pollJobId = "";
+  }
+
+  function openLocalPath(path, mode) {
+    if (!path) {
+      return;
+    }
+    apiJson("/api/files/open", "POST", {
+      path: path,
+      mode: mode || "file",
+      session_id: state.activeId || ""
+    }).then(function (data) {
+      toast((data && data.message) || "已打开");
+    }, function (err) {
+      toast("打开失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function makeConvertResultRow(item) {
+    var ok = !!item.ok;
+    var row = makeEl("div", "convert-result-row" + (ok ? "" : " is-error"));
+    var text = "";
+    if (ok) {
+      var outPath = item.out_path || (item.out_paths && item.out_paths[0]) || "";
+      text = "✅ 已生成 " + (basenameOf(outPath) || "文件");
+      if (item.size_after) {
+        text += "（" + formatSize(item.size_after) + "）";
+      }
+      if (item.message) {
+        text += " · " + item.message;
+      }
+    } else {
+      var srcName = basenameOf(item.src || "");
+      text = "❌ " + (srcName ? (srcName + "：") : "") + (item.error || "转换失败");
+    }
+    row.appendChild(makeEl("span", "convert-result-text", text));
+    if (ok && item.out_path) {
+      var folderBtn = makeEl("button", "task-btn", "打开所在文件夹");
+      folderBtn.type = "button";
+      folderBtn.addEventListener("click", function () {
+        openLocalPath(dirnameOf(item.out_path), "folder");
+      });
+      row.appendChild(folderBtn);
+      var fileBtn = makeEl("button", "task-btn", "打开文件");
+      fileBtn.type = "button";
+      fileBtn.addEventListener("click", function () {
+        openLocalPath(item.out_path, "file");
+      });
+      row.appendChild(fileBtn);
+    }
+    return row;
+  }
+
+  function renderConvertResults(results, topError) {
+    if (!convertResults) {
+      return;
+    }
+    convertResults.textContent = "";
+    var list = Array.isArray(results) ? results : [];
+    if (!list.length && topError) {
+      var row = makeEl("div", "convert-result-row is-error");
+      row.appendChild(makeEl("span", "convert-result-text", "❌ " + topError));
+      convertResults.appendChild(row);
+      return;
+    }
+    list.forEach(function (item) {
+      convertResults.appendChild(makeConvertResultRow(item));
+    });
+  }
+
+  function pollConvertJob() {
+    var jid = state.convert.pollJobId;
+    if (!jid) {
+      return;
+    }
+    api("/api/convert/jobs/" + encodeURIComponent(jid)).then(function (data) {
+      if (state.convert.pollJobId !== jid) {
+        return;
+      }
+      var label = data["状态"] || data.status_label || convertStatusLabel(data.status);
+      var progress = (typeof data["进度"] === "number") ? data["进度"] : Number(data.progress || 0);
+      updateConvertProgress(label, progress);
+      if (label === "完成" || label === "失败") {
+        if (convertStartBtn) {
+          convertStartBtn.disabled = false;
+        }
+        var results = data["结果列表"] || data.results || [];
+        renderConvertResults(results, data.error);
+        if (label === "失败") {
+          setConvertHint("转换失败：" + (data.error || "请查看下面的原因"), true);
+        } else {
+          setConvertHint("转换完成，共 " + results.length + " 项。", false);
+        }
+        loadConvertJobs();
+        state.convert.pollTimer = null;
+        state.convert.pollJobId = "";
+        return;
+      }
+      state.convert.pollTimer = window.setTimeout(pollConvertJob, 400);
+    }).catch(function () {
+      if (state.convert.pollJobId !== jid) {
+        return;
+      }
+      state.convert.pollTimer = window.setTimeout(pollConvertJob, 1200);
+    });
+  }
+
+  function submitConvertFromModal() {
+    var files = (state.convert.modalFiles || []).slice();
+    if (!files.length) {
+      setConvertHint("请先选择要转换的文件", true);
+      return;
+    }
+    var op = convertOp.value;
+    var to = convertTarget.value;
+    var pages = convertPages.value.trim();
+    var outDir = convertOutDir.value.trim();
+    var payload = {
+      files: files,
+      op: op,
+      to: to,
+      preset: {
+        quality: convertQuality.value,
+        dpi: Number(convertDpi.value)
+      },
+      out_dir: outDir,
+      session_id: state.activeId || ""
+    };
+    if (pages) {
+      payload.pages = pages;
+      payload.preset.pages = pages;
+    }
+    if (op === "rotate") {
+      payload.angle = Number(convertAngle.value);
+    }
+    if (op === "watermark") {
+      payload.text = convertWatermarkText.value;
+    }
+    if (op === "encrypt" || op === "decrypt") {
+      payload.password = convertPassword.value;
+    }
+    stopConvertPolling();
+    if (convertStartBtn) {
+      convertStartBtn.disabled = true;
+    }
+    if (convertProgress) {
+      convertProgress.hidden = false;
+    }
+    if (convertResults) {
+      convertResults.textContent = "";
+    }
+    updateConvertProgress("排队", 0);
+    setConvertHint("任务已提交，正在排队…", false);
+    apiJson("/api/convert", "POST", payload).then(function (data) {
+      if (!data || !data.job_id) {
+        throw new Error("服务端没有返回任务编号");
+      }
+      state.convert.pollJobId = data.job_id;
+      updateConvertProgress("排队", 0);
+      if (convertHint) {
+        convertHint.textContent = "任务已排队，正在等待处理…";
+      }
+      pollConvertJob();
+    }).catch(function (err) {
+      if (convertStartBtn) {
+        convertStartBtn.disabled = false;
+      }
+      if (convertProgress) {
+        convertProgress.hidden = true;
+      }
+      setConvertHint("提交失败：" + (err && err.message ? err.message : "网络错误"), true);
+    });
+  }
+
+  function collectDropPaths(dataTransfer) {
+    var paths = [];
+    if (!dataTransfer) {
+      return paths;
+    }
+    var texts = [];
+    try {
+      var uri = dataTransfer.getData("text/uri-list");
+      if (uri) {
+        texts = texts.concat(String(uri).split(/\r?\n/));
+      }
+    } catch (err) {}
+    try {
+      var plain = dataTransfer.getData("text/plain");
+      if (plain) {
+        texts.push(String(plain));
+      }
+    } catch (err2) {}
+    texts.forEach(function (line) {
+      var text = String(line || "").trim();
+      if (!text || text.charAt(0) === "#") {
+        return;
+      }
+      if (/^file:\/\//i.test(text)) {
+        var p = text.replace(/^file:\/\//i, "");
+        try {
+          p = decodeURIComponent(p);
+        } catch (err3) {}
+        if (/^\/[A-Za-z]:/.test(p)) {
+          p = p.slice(1);
+        }
+        if (p && paths.indexOf(p) < 0) {
+          paths.push(p);
+        }
+      } else if (/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(text)) {
+        if (paths.indexOf(text) < 0) {
+          paths.push(text);
+        }
+      }
+    });
+    if (dataTransfer.files && dataTransfer.files.length) {
+      for (var i = 0; i < dataTransfer.files.length; i += 1) {
+        var f = dataTransfer.files[i];
+        if (f && f.path && paths.indexOf(f.path) < 0) {
+          paths.push(f.path);
+        }
+      }
+    }
+    return paths;
+  }
+
+  function uploadDroppedForConvert(fileList) {
+    var files = Array.prototype.slice.call(fileList || []);
+    if (!files.length) {
+      return;
+    }
+    if (files.length > 50) {
+      toast("一次最多转换 50 个文件");
+      return;
+    }
+    var paths = [];
+    var allHavePaths = true;
+    for (var i = 0; i < files.length; i += 1) {
+      if (!files[i] || !files[i].path) {
+        allHavePaths = false;
+        break;
+      }
+      paths.push(files[i].path);
+    }
+    if (allHavePaths) {
+      openConvertModal(paths);
+      return;
+    }
+    var fd = new FormData();
+    files.forEach(function (f) {
+      fd.append("files", f, f.name || "文件");
+    });
+    toast("正在把文件交给本地服务…");
+    api("/api/convert/upload", { method: "POST", body: fd }).then(function (data) {
+      openConvertModal(data.files || [], { defaultOutDir: data.default_out_dir || "" });
+    }).catch(function (err) {
+      toast("上传失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function openConvertForDrop(dataTransfer) {
+    var files = (dataTransfer && dataTransfer.files) ? Array.prototype.slice.call(dataTransfer.files) : [];
+    var paths = collectDropPaths(dataTransfer);
+    if (files.length) {
+      var allHavePaths = files.every(function (f) { return !!(f && f.path); });
+      if (allHavePaths) {
+        openConvertModal(files.map(function (f) { return f.path; }));
+        return;
+      }
+      if (paths.length >= files.length) {
+        openConvertModal(paths);
+        return;
+      }
+      uploadDroppedForConvert(files);
+      return;
+    }
+    if (paths.length) {
+      openConvertModal(paths);
+      return;
+    }
+    toast("没有识别到可转换的文件");
+  }
+
+  function hideFileCtxMenu() {
+    if (fileCtxMenu) {
+      fileCtxMenu.hidden = true;
+    }
+    state.convert.ctxPath = "";
+    state.convert.ctxName = "";
+  }
+
+  function convertJobStatusClass(job) {
+    var status = String(job.status || "").toLowerCase();
+    if (!status) {
+      var label = job["状态"] || job.status_label || "";
+      if (label === "排队") { status = "queued"; }
+      else if (label === "处理中") { status = "running"; }
+      else if (label === "完成") { status = "done"; }
+      else if (label === "失败") { status = "failed"; }
+    }
+    return "is-" + (status || "queued");
+  }
+
+  function loadConvertJobs() {
+    if (!convertJobsList) {
+      return Promise.resolve();
+    }
+    return api("/api/convert/jobs").then(function (data) {
+      state.convert.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      renderConvertJobs();
+      return data;
+    }, function (err) {
+      convertJobsList.textContent = "";
+      convertJobsList.appendChild(makeEl("div", "convert-empty",
+        "读取转换记录失败：" + (err && err.message ? err.message : "网络错误")));
+    });
+  }
+
+  function retryConvertJob(job) {
+    if (!job || !job.request) {
+      toast("这条记录缺少原始参数，没法重试");
+      return;
+    }
+    var payload = {};
+    Object.keys(job.request).forEach(function (key) {
+      if (key !== "job_id") {
+        payload[key] = job.request[key];
+      }
+    });
+    payload.session_id = state.activeId || payload.session_id || "";
+    apiJson("/api/convert", "POST", payload).then(function (data) {
+      toast("已重新提交转换任务");
+      loadConvertJobs();
+      return data;
+    }).catch(function (err) {
+      toast("重试失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function renderConvertJobs() {
+    if (!convertJobsList) {
+      return;
+    }
+    convertJobsList.textContent = "";
+    var jobs = state.convert.jobs || [];
+    if (!jobs.length) {
+      convertJobsList.appendChild(makeEl("div", "convert-empty", "还没有转换记录"));
+      return;
+    }
+    jobs.forEach(function (job) {
+      var card = makeEl("div", "convert-job");
+      var top = makeEl("div", "convert-job-top");
+      var label = job["状态"] || job.status_label || convertStatusLabel(job.status);
+      top.appendChild(makeEl("span", "convert-pill " + convertJobStatusClass(job), label));
+      var files = Array.isArray(job.files) ? job.files : [];
+      var names = files.map(function (p) { return basenameOf(p); }).join("、");
+      var title = (job.op_label || job.op || "转换") + (names ? (" · " + names) : "");
+      top.appendChild(makeEl("span", "convert-job-title", title));
+      card.appendChild(top);
+
+      var progress = (typeof job["进度"] === "number") ? job["进度"] : Number(job.progress || 0);
+      var elapsed = (typeof job["用时"] === "number") ? job["用时"] : Number(job.elapsed || 0);
+      var metaText = "进度 " + Math.round(progress) + "% · 用时 " + elapsed.toFixed(2) + " 秒";
+      if (job.to) {
+        metaText += " · 目标 " + String(job.to).toUpperCase();
+      }
+      card.appendChild(makeEl("div", "convert-job-meta", metaText));
+      if (job.error) {
+        card.appendChild(makeEl("div", "convert-job-meta", "失败原因：" + job.error));
+      }
+      var results = job["结果列表"] || job.results || [];
+      results.forEach(function (item) {
+        card.appendChild(makeConvertResultRow(item));
+      });
+      var actions = makeEl("div", "convert-job-actions");
+      var retryBtn = makeEl("button", "task-btn", "重试");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", function () {
+        retryConvertJob(job);
+      });
+      actions.appendChild(retryBtn);
+      card.appendChild(actions);
+      convertJobsList.appendChild(card);
+    });
+  }
+
+  function convertBindEvents() {
+    if (convertOpenBtn) {
+      convertOpenBtn.addEventListener("click", function () {
+        setView(state.view === "convert" ? "chat" : "convert");
+      });
+    }
+    if (convertBackBtn) {
+      convertBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (convertRefreshEnginesBtn) {
+      convertRefreshEnginesBtn.addEventListener("click", function () {
+        loadEngines(true);
+      });
+    }
+    if (convertJobsRefreshBtn) {
+      convertJobsRefreshBtn.addEventListener("click", function () {
+        loadConvertJobs();
+      });
+    }
+    if (convertPickFilesBtn && convertFileInput) {
+      convertPickFilesBtn.addEventListener("click", function () {
+        convertFileInput.click();
+      });
+      convertFileInput.addEventListener("change", function () {
+        var picked = Array.prototype.slice.call(convertFileInput.files || []);
+        convertFileInput.value = "";
+        uploadDroppedForConvert(picked);
+      });
+    }
+    if (convertModalCloseBtn) {
+      convertModalCloseBtn.addEventListener("click", closeConvertModal);
+    }
+    if (convertCancelBtn) {
+      convertCancelBtn.addEventListener("click", closeConvertModal);
+    }
+    if (convertModal) {
+      convertModal.addEventListener("click", function (event) {
+        if (event.target === convertModal) {
+          closeConvertModal();
+        }
+      });
+    }
+    if (convertStartBtn) {
+      convertStartBtn.addEventListener("click", submitConvertFromModal);
+    }
+    if (convertOp) {
+      convertOp.addEventListener("change", refreshConvertForm);
+    }
+    if (fileCtxConvertBtn) {
+      fileCtxConvertBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        var targetPath = state.convert.ctxPath;
+        hideFileCtxMenu();
+        if (targetPath) {
+          openConvertModal([targetPath], { defaultOutDir: dirnameOf(targetPath) });
+        }
+      });
+    }
+    if (fileTree) {
+      fileTree.addEventListener("contextmenu", function (event) {
+        var row = event.target && event.target.closest ? event.target.closest(".file-node") : null;
+        if (!row) {
+          hideFileCtxMenu();
+          return;
+        }
+        var entryPath = row.dataset.path || "";
+        var entryType = row.dataset.type || "file";
+        if (!entryPath || entryType !== "file") {
+          hideFileCtxMenu();
+          return;
+        }
+        event.preventDefault();
+        state.convert.ctxPath = entryPath;
+        state.convert.ctxName = row.dataset.name || basenameOf(entryPath);
+        if (fileCtxMenu) {
+          fileCtxMenu.hidden = false;
+          var x = Math.max(4, Math.min(event.clientX || 0, window.innerWidth - 210));
+          var y = Math.max(4, Math.min(event.clientY || 0, window.innerHeight - 64));
+          fileCtxMenu.style.left = x + "px";
+          fileCtxMenu.style.top = y + "px";
+        }
+      });
+    }
+    document.addEventListener("click", function () {
+      hideFileCtxMenu();
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        hideFileCtxMenu();
+        if (convertModal && !convertModal.hidden) {
+          closeConvertModal();
+        }
+      }
+    });
+    window.addEventListener("resize", hideFileCtxMenu);
+
+    // T28 整个工作台拖拽文件：拖到聊天区当附件，拖到其他地方弹转换面板
+    if (workspace) {
+      workspace.addEventListener("dragenter", function (event) {
+        if (!hasFiles(event)) {
+          return;
+        }
+        if (panelChat && panelChat.contains(event.target)) {
+          return;
+        }
+        event.preventDefault();
+        workspace.classList.add("is-dragover");
+      });
+      workspace.addEventListener("dragover", function (event) {
+        if (!hasFiles(event)) {
+          return;
+        }
+        if (panelChat && panelChat.contains(event.target)) {
+          return;
+        }
+        event.preventDefault();
+        if (event.dataTransfer) {
+          event.dataTransfer.dropEffect = "copy";
+        }
+        workspace.classList.add("is-dragover");
+      });
+      workspace.addEventListener("dragleave", function (event) {
+        if (!event.relatedTarget || !workspace.contains(event.relatedTarget)) {
+          workspace.classList.remove("is-dragover");
+        }
+      });
+      workspace.addEventListener("drop", function (event) {
+        if (!hasFiles(event)) {
+          return;
+        }
+        workspace.classList.remove("is-dragover");
+        if (panelChat && panelChat.contains(event.target)) {
+          // 聊天区拖拽走原来的附件上传
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        openConvertForDrop(event.dataTransfer);
+      });
+    }
+  }
+
   function setView(view) {
-    if (["sessions", "chat", "task", "files", "browser", "git", "map", "automation", "phone", "computer", "settings"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "files", "convert", "browser", "git", "map", "automation", "phone", "computer", "settings"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -8290,12 +9208,17 @@
     var onSettings = view === "settings";
     var onAutomation = view === "automation";
     var onFiles = view === "files";
+    var onConvert = view === "convert";
     var onBrowser = view === "browser";
     var onPhone = view === "phone";
     var onComputer = view === "computer";
     if (filesOpenBtn) {
       filesOpenBtn.classList.toggle("is-active", onFiles);
       filesOpenBtn.setAttribute("aria-pressed", onFiles ? "true" : "false");
+    }
+    if (convertOpenBtn) {
+      convertOpenBtn.classList.toggle("is-active", onConvert);
+      convertOpenBtn.setAttribute("aria-pressed", onConvert ? "true" : "false");
     }
     if (browserOpenBtn) {
       browserOpenBtn.classList.toggle("is-active", onBrowser);
@@ -8369,6 +9292,11 @@
     }
     if (onFiles) {
       filesOnShow();
+    }
+    if (onConvert) {
+      loadEngines(false);
+      loadConvertJobs();
+      loadConvertFormats(false).catch(function () {});
     }
     if (onBrowser) {
       syncBrowserControls();
@@ -8997,6 +9925,7 @@
     renderAll();
     mapBindEvents();
     filesBindEvents();
+    convertBindEvents();
     browserBindEvents();
     automationBindEvents();
     desktop2BindEvents();

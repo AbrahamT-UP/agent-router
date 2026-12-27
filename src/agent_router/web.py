@@ -129,13 +129,18 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import logging
 import mimetypes
+import os
 import re
 import secrets
+import subprocess
+import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -147,7 +152,8 @@ from . import automation
 from . import codemap
 from . import compress
 from . import config as cfgmod
-from . import coordinator, db, engines, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, safety, shortcuts, updates, voice, wizard
+from . import convert as convert_mod
+from . import coordinator, db, engines, executor, files as files_mod, git_hosts, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -176,6 +182,38 @@ _TASK_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})$")
 _TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retry|confirm|reject|approve|cancel)$")
 _HOOK_PATH_RE = re.compile(r"^/api/hooks/([A-Za-z0-9_-]{1,64})$")
 _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
+_CONVERT_JOB_PATH_RE = re.compile(r"^/api/convert/jobs/([A-Za-z0-9_-]{1,64})$")
+
+# T28 转换任务限制
+MAX_CONVERT_FILES = 50
+MAX_CONVERT_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 单文件 2GB
+CONVERT_JOB_KEEP = 100
+CONVERT_OPS = (
+    "convert",
+    "merge",
+    "split",
+    "delete_pages",
+    "rotate",
+    "compress",
+    "pdf_to_docx",
+    "images_to_pdf",
+    "watermark",
+    "encrypt",
+    "decrypt",
+)
+CONVERT_OP_LABELS = {
+    "convert": "转换格式",
+    "merge": "合并 PDF",
+    "split": "拆分 PDF",
+    "delete_pages": "删除页",
+    "rotate": "旋转页",
+    "compress": "压缩 PDF",
+    "pdf_to_docx": "PDF 转 Word",
+    "images_to_pdf": "图片合成 PDF",
+    "watermark": "加水印",
+    "encrypt": "PDF 加密",
+    "decrypt": "PDF 去密码",
+}
 
 _MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -1028,6 +1066,20 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._files_design_script()
             return
 
+        # ---------- T28 转换与 PDF 编辑 ----------
+        if path == "/api/convert/formats":
+            self._convert_formats()
+            return
+
+        if path == "/api/convert/jobs":
+            self._convert_jobs_list()
+            return
+
+        m = _CONVERT_JOB_PATH_RE.match(path)
+        if m:
+            self._convert_job_get(m.group(1))
+            return
+
         # ---------- T19b 桌面体验（下半） ----------
         if path == "/api/desktop/shortcuts":
             self._send_json(shortcuts.desktop_info())
@@ -1334,6 +1386,17 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/update/config" and method == "POST":
             self._update_config_post()
+            return
+
+        # ---------- T28 转换与 PDF 编辑 ----------
+        if path == "/api/convert" and method == "POST":
+            self._convert_submit()
+            return
+        if path == "/api/convert/upload" and method == "POST":
+            self._convert_upload()
+            return
+        if path == "/api/files/open" and method == "POST":
+            self._files_open()
             return
 
         self._api_error(404, "接口不存在")
@@ -4540,6 +4603,807 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             }
         )
 
+    # ---------- T28 格式转换、PDF 编辑与打开文件 ----------
+
+    def _convert_roots(self, session_id: str = "") -> list[Path]:
+        """转换接口沿用 T19a 的白名单目录规则。"""
+        project_dirs: list[str] = []
+        if session_id:
+            if not _SESSION_ID_RE.match(session_id):
+                raise files_mod.FileAccessError(400, "会话编号格式不对")
+            conn = self._connect()
+            try:
+                for task in db.list_tasks(conn, session_id=session_id):
+                    for key in ("base_dir", "workdir"):
+                        value = str(task.get(key) or "").strip()
+                        if value and value not in project_dirs:
+                            project_dirs.append(value)
+            finally:
+                conn.close()
+        try:
+            cfg = cfgmod.load_config()
+        except Exception:
+            cfg = {}
+        return files_mod.allowed_roots(config=cfg, project_dirs=project_dirs)
+
+    def _convert_upload_root(self) -> Path:
+        return (cfgmod.app_dir() / "tmp" / "convert_uploads").resolve()
+
+    def _is_convert_upload_path(self, path: Path) -> bool:
+        try:
+            path.resolve(strict=False).relative_to(self._convert_upload_root())
+            return True
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _convert_resolve_input(self, raw: Any, roots: list[Path]) -> Path:
+        if not isinstance(raw, str) or not raw.strip():
+            raise files_mod.FileAccessError(400, "缺少文件路径")
+        text = raw.strip()
+        # 拖拽上传到服务端临时目录的文件不是用户白名单目录，单独放行
+        if "\x00" not in text and ".." not in text.replace("\\", "/").split("/"):
+            try:
+                p = Path(text).expanduser().resolve(strict=False)
+                if p.is_file() and self._is_convert_upload_path(p):
+                    return p
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return files_mod.resolve_safe_path(text, roots)
+
+    def _convert_formats(self) -> None:
+        categories: list[dict[str, Any]] = []
+        for cid, spec in convert_mod.FORMATS.items():
+            categories.append(
+                {
+                    "id": cid,
+                    "label": spec.get("label", cid),
+                    "exts": list(spec.get("exts") or []),
+                    "engines": list(spec.get("engines") or []),
+                    "description": spec.get("description", ""),
+                }
+            )
+        targets_by_ext: dict[str, list[str]] = {}
+        all_exts = list(convert_mod.ALL_EXTS)
+        for src_ext in all_exts:
+            targets: list[str] = []
+            for dst_ext in all_exts:
+                if dst_ext == src_ext:
+                    continue
+                try:
+                    plan = convert_mod.plan_route(src_ext, dst_ext)
+                except Exception:
+                    plan = {}
+                if plan.get("ok"):
+                    targets.append(dst_ext)
+            if src_ext == "pdf" and "docx" not in targets:
+                targets.append("docx")
+            targets_by_ext[src_ext] = targets
+        ops = [
+            {
+                "id": op_id,
+                "label": CONVERT_OP_LABELS.get(op_id, op_id),
+            }
+            for op_id in CONVERT_OPS
+        ]
+        self._send_json(
+            {
+                "ok": True,
+                "formats": categories,
+                "categories": categories,
+                "formats_by_category": convert_mod.FORMATS,
+                "exts": all_exts,
+                "presets": convert_mod.PRESETS,
+                "ops": ops,
+                "targets": targets_by_ext,
+                "targets_by_ext": targets_by_ext,
+                "quality_levels": [
+                    {"value": "高", "label": "高（文件大、清晰）"},
+                    {"value": "中", "label": "中（推荐）"},
+                    {"value": "低", "label": "低（最小）"},
+                ],
+                "dpi_options": [72, 150, 300],
+                "limits": {
+                    "max_files": MAX_CONVERT_FILES,
+                    "max_file_bytes": MAX_CONVERT_FILE_BYTES,
+                    "max_file_mb": MAX_CONVERT_FILE_BYTES // (1024 * 1024),
+                },
+            }
+        )
+
+    @staticmethod
+    def _convert_quality_int(value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return max(1, min(100, int(value)))
+        text = str(value).strip().lower()
+        mapping = {
+            "高": 90,
+            "中": 80,
+            "低": 65,
+            "high": 90,
+            "medium": 80,
+            "low": 65,
+        }
+        if text in mapping:
+            return mapping[text]
+        try:
+            return max(1, min(100, int(text)))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _convert_int(value: Any, default: int | None = None) -> int | None:
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            return default
+
+    def _validate_convert_request(self, data: dict) -> dict[str, Any]:
+        files_raw = data.get("files")
+        if not isinstance(files_raw, list):
+            raise ValueError("files 必须是文件路径数组")
+        if not files_raw:
+            raise ValueError("至少选择一个文件")
+        if len(files_raw) > MAX_CONVERT_FILES:
+            raise ValueError(
+                f"一次最多转换 {MAX_CONVERT_FILES} 个文件，这次选了 {len(files_raw)} 个"
+            )
+        session_id = data.get("session_id") or data.get("sessionId") or ""
+        if not isinstance(session_id, str):
+            raise ValueError("会话编号不合法")
+        session_id = session_id.strip()
+        roots = self._convert_roots(session_id)
+
+        resolved_files: list[str] = []
+        for raw in files_raw:
+            if not isinstance(raw, str):
+                raise ValueError("文件路径不合法")
+            try:
+                p = self._convert_resolve_input(raw, roots)
+            except files_mod.FileAccessError:
+                raise
+            if not p.exists():
+                raise ValueError(f"文件不存在：{raw}")
+            if not p.is_file():
+                raise ValueError(f"不是文件：{raw}")
+            try:
+                size = p.stat().st_size
+            except OSError as exc:
+                raise ValueError(f"读文件信息失败：{p.name}（{exc}）") from None
+            if size > MAX_CONVERT_FILE_BYTES:
+                raise files_mod.FileAccessError(
+                    413,
+                    f"单个文件超过 2GB 上限：{p.name}（{size} 字节）",
+                )
+            resolved_files.append(str(p))
+
+        op = str(data.get("op") or "convert").strip().lower()
+        if op not in CONVERT_OPS:
+            raise ValueError(f"不支持的操作：{op}")
+
+        to_raw = data.get("to")
+        to = convert_mod.normalize_ext(to_raw if isinstance(to_raw, str) else "")
+        if op == "convert":
+            if not to:
+                raise ValueError("请选择目标格式")
+            if to not in convert_mod.EXT_CATEGORY:
+                raise ValueError(f"不支持的目标格式：{to}")
+        if not to:
+            to = {
+                "pdf_to_docx": "docx",
+                "images_to_pdf": "pdf",
+                "merge": "pdf",
+                "split": "pdf",
+                "delete_pages": "pdf",
+                "rotate": "pdf",
+                "compress": "pdf",
+                "watermark": "pdf",
+                "encrypt": "pdf",
+                "decrypt": "pdf",
+            }.get(op, "")
+
+        out_dir_raw = data.get("out_dir")
+        out_dir: str | None = None
+        if out_dir_raw is not None and str(out_dir_raw).strip():
+            if not isinstance(out_dir_raw, str):
+                raise ValueError("输出目录必须是字符串")
+            out_dir = str(
+                files_mod.resolve_safe_path(out_dir_raw.strip(), roots)
+            )
+
+        preset_raw = data.get("preset")
+        preset = preset_raw if isinstance(preset_raw, dict) else {}
+        preset_clean: dict[str, Any] = {}
+        quality = preset.get("quality")
+        if quality is None:
+            quality = data.get("quality")
+        if quality not in (None, ""):
+            preset_clean["quality"] = quality
+        dpi = preset.get("dpi")
+        if dpi is None:
+            dpi = data.get("dpi")
+        if dpi not in (None, ""):
+            preset_clean["dpi"] = dpi
+        pages = data.get("pages")
+        if pages is None:
+            pages = preset.get("pages")
+        if pages not in (None, ""):
+            preset_clean["pages"] = pages
+            if isinstance(pages, (int, float)):
+                pages = str(pages)
+            elif not isinstance(pages, (str, list)):
+                pages = str(pages)
+        else:
+            pages = None
+
+        angle = data.get("angle")
+        if angle is not None and not isinstance(angle, (int, float, str)):
+            angle = str(angle)
+        password = data.get("password")
+        if password is not None:
+            password = str(password)
+        text = data.get("text")
+        if text is None:
+            text = data.get("watermark")
+        if text is not None:
+            text = str(text)
+
+        return {
+            "files": resolved_files,
+            "to": to,
+            "preset": preset_clean,
+            "out_dir": out_dir,
+            "op": op,
+            "pages": pages,
+            "angle": angle,
+            "session_id": session_id,
+            "password": password,
+            "text": text,
+        }
+
+    def _convert_submit(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        try:
+            request = self._validate_convert_request(data)
+        except files_mod.FileAccessError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+
+        job_id = "cj_" + secrets.token_hex(6)
+        request["job_id"] = job_id
+        job: dict[str, Any] = {
+            "id": job_id,
+            "job_id": job_id,
+            "ok": True,
+            "status": "queued",
+            "status_label": "排队",
+            "状态": "排队",
+            "progress": 0,
+            "进度": 0,
+            "results": [],
+            "结果列表": [],
+            "error": None,
+            "error_message": None,
+            "elapsed": 0.0,
+            "用时": 0.0,
+            "created_at": time.time(),
+            "op": request["op"],
+            "op_label": CONVERT_OP_LABELS.get(request["op"], request["op"]),
+            "to": request["to"],
+            "files": list(request["files"]),
+            "request": request,
+            "_t0": time.monotonic(),
+        }
+        with self.server.convert_jobs_lock:
+            self.server.convert_jobs[job_id] = job
+            self.server.convert_job_order.append(job_id)
+            while len(self.server.convert_job_order) > CONVERT_JOB_KEEP:
+                old = self.server.convert_job_order.pop(0)
+                old_job = self.server.convert_jobs.get(old)
+                if old_job and old_job.get("status") in ("done", "failed"):
+                    self.server.convert_jobs.pop(old, None)
+        threading.Thread(
+            target=self._run_convert_job,
+            args=(job_id, copy.deepcopy(request)),
+            daemon=True,
+        ).start()
+        self._send_json(
+            {
+                "ok": True,
+                "job_id": job_id,
+                "status": "queued",
+                "status_label": "排队",
+                "状态": "排队",
+                "message": "转换任务已排队",
+            }
+        )
+
+    def _convert_job_public(self, job_id: str) -> dict[str, Any] | None:
+        with self.server.convert_jobs_lock:
+            job = self.server.convert_jobs.get(job_id)
+            if job is None:
+                return None
+            data = {
+                k: copy.deepcopy(v)
+                for k, v in job.items()
+                if not k.startswith("_")
+            }
+        return data
+
+    def _convert_job_get(self, job_id: str) -> None:
+        data = self._convert_job_public(job_id)
+        if data is None:
+            self._api_error(404, "转换任务不存在")
+            return
+        self._send_json(data)
+
+    def _convert_jobs_list(self) -> None:
+        with self.server.convert_jobs_lock:
+            ids = list(self.server.convert_job_order)[-20:][::-1]
+        jobs: list[dict[str, Any]] = []
+        for jid in ids:
+            data = self._convert_job_public(jid)
+            if data is not None:
+                jobs.append(data)
+        self._send_json(
+            {"ok": True, "jobs": jobs, "history": jobs, "count": len(jobs)}
+        )
+
+    def _set_convert_progress(self, job_id: str, progress: int) -> None:
+        with self.server.convert_jobs_lock:
+            job = self.server.convert_jobs.get(job_id)
+            if job is None:
+                return
+            p = max(0, min(100, int(progress)))
+            job["progress"] = p
+            job["进度"] = p
+            elapsed = round(time.monotonic() - float(job.get("_t0") or time.monotonic()), 2)
+            job["elapsed"] = elapsed
+            job["用时"] = elapsed
+
+    @staticmethod
+    def _convert_file_result(res: dict[str, Any], src: str) -> dict[str, Any]:
+        out_path = res.get("out_path")
+        size_before = 0
+        size_after = 0
+        try:
+            if src and Path(src).is_file():
+                size_before = Path(src).stat().st_size
+        except OSError:
+            pass
+        try:
+            if out_path and Path(str(out_path)).is_file():
+                size_after = Path(str(out_path)).stat().st_size
+        except OSError:
+            pass
+        item = {
+            "ok": bool(res.get("ok")),
+            "src": src,
+            "out_path": out_path,
+            "out_paths": [out_path] if out_path else [],
+            "error": res.get("error"),
+            "size_before": size_before,
+            "size_after": size_after,
+        }
+        for key in ("message", "note", "format", "fallback", "route", "steps"):
+            if key in res and res.get(key) is not None:
+                item[key] = res.get(key)
+        if not item["ok"] and not item["error"]:
+            item["error"] = "转换失败"
+        return item
+
+    @staticmethod
+    def _pdf_result_item(res: dict[str, Any], src: str | None = None) -> dict[str, Any]:
+        out_path = res.get("out_path")
+        out_paths = res.get("out_paths")
+        if not out_paths and out_path:
+            out_paths = [out_path]
+        item: dict[str, Any] = {
+            "ok": bool(res.get("ok")),
+            "src": src,
+            "out_path": out_path,
+            "out_paths": list(out_paths or []),
+            "error": res.get("error"),
+            "size_before": int(res.get("size_before") or 0),
+            "size_after": int(res.get("size_after") or 0),
+        }
+        for key in ("message", "note", "format", "fallback", "quality", "warning"):
+            if key in res and res.get(key) is not None:
+                item[key] = res.get(key)
+        if not item["ok"] and not item["error"]:
+            item["error"] = "操作失败"
+        return item
+
+    def _run_convert_job(self, job_id: str, request: dict[str, Any]) -> None:
+        t0 = time.monotonic()
+        files = list(request.get("files") or [])
+        op = request.get("op") or "convert"
+        preset = request.get("preset") or {}
+        out_dir = request.get("out_dir")
+        pages = request.get("pages")
+        if pages is None:
+            pages = preset.get("pages")
+        results: list[dict[str, Any]] = []
+        self._set_convert_progress(job_id, 3)
+        try:
+            total = max(1, len(files))
+            if op == "convert":
+                to = str(request.get("to") or "")
+                quality = self._convert_quality_int(preset.get("quality"))
+                options: dict[str, Any] = {}
+                if preset.get("dpi") not in (None, ""):
+                    dpi = self._convert_int(preset.get("dpi"))
+                    if dpi is not None:
+                        options["dpi"] = dpi
+                if pages not in (None, ""):
+                    options["pages"] = pages
+                for idx, src in enumerate(files):
+                    self._set_convert_progress(
+                        job_id, 5 + int(idx * 88 / total)
+                    )
+                    src_path = Path(src)
+                    src_ext = convert_mod.normalize_ext(src_path.suffix)
+                    if src_ext == "pdf" and to == "docx":
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}.docx"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_to_docx(src_path, out=out_arg)
+                        item = self._convert_file_result(res, src)
+                    else:
+                        res = convert_mod.convert_file(
+                            src_path,
+                            to,
+                            out_dir=out_dir,
+                            quality=quality,
+                            options=options or None,
+                        )
+                        item = self._convert_file_result(res, src)
+                    results.append(item)
+            elif op == "merge":
+                first = Path(files[0])
+                out_arg = (
+                    Path(out_dir) / f"{first.stem}_合并.pdf" if out_dir else None
+                )
+                res = pdfedit.pdf_merge(files, out_arg)
+                results.append(self._pdf_result_item(res, files[0]))
+            elif op == "images_to_pdf":
+                first = Path(files[0])
+                out_arg = Path(out_dir) / f"{first.stem}.pdf" if out_dir else None
+                res = pdfedit.images_to_pdf(files, out_arg)
+                results.append(self._pdf_result_item(res, files[0]))
+            elif op == "split":
+                if pages in (None, "") or (
+                    isinstance(pages, str) and not pages.strip()
+                ):
+                    raise pdfedit.PdfEditError(
+                        "拆分需要填写页码范围，例如 1-2;3"
+                    )
+                for idx, src in enumerate(files):
+                    self._set_convert_progress(
+                        job_id, 5 + int(idx * 88 / total)
+                    )
+                    res = pdfedit.pdf_split(src, pages, out_dir=out_dir)
+                    if res.get("ok"):
+                        out_paths = list(res.get("out_paths") or [])
+                        if not out_paths and res.get("out_path"):
+                            out_paths = [res["out_path"]]
+                        for opath in out_paths:
+                            try:
+                                size_after = Path(opath).stat().st_size
+                            except OSError:
+                                size_after = 0
+                            results.append(
+                                {
+                                    "ok": True,
+                                    "src": src,
+                                    "out_path": opath,
+                                    "out_paths": [opath],
+                                    "error": None,
+                                    "size_before": 0,
+                                    "size_after": size_after,
+                                }
+                            )
+                        if not out_paths:
+                            results.append(self._pdf_result_item(res, src))
+                    else:
+                        results.append(self._pdf_result_item(res, src))
+            elif op in ("delete_pages", "rotate", "compress", "pdf_to_docx",
+                        "watermark", "encrypt", "decrypt"):
+                for idx, src in enumerate(files):
+                    self._set_convert_progress(
+                        job_id, 5 + int(idx * 88 / total)
+                    )
+                    src_path = Path(src)
+                    if op == "delete_pages":
+                        if pages in (None, "") or (
+                            isinstance(pages, str) and not pages.strip()
+                        ):
+                            raise pdfedit.PdfEditError(
+                                "删除页需要填写页码，例如 2 或 1,3"
+                            )
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}_删页.pdf"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_delete_pages(src_path, pages, out_arg)
+                        item = self._pdf_result_item(res, src)
+                    elif op == "rotate":
+                        angle = request.get("angle")
+                        if angle in (None, ""):
+                            angle = 90
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}_旋转.pdf"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_rotate(src_path, pages, angle, out_arg)
+                        item = self._pdf_result_item(res, src)
+                    elif op == "compress":
+                        quality_value = (
+                            preset.get("quality")
+                            if preset.get("quality") not in (None, "")
+                            else "中"
+                        )
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}_压缩.pdf"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_compress(
+                            src_path, quality_value, out_arg
+                        )
+                        item = self._pdf_result_item(res, src)
+                    elif op == "pdf_to_docx":
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}.docx"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_to_docx(src_path, out=out_arg)
+                        item = self._convert_file_result(res, src)
+                        if res.get("ok") is False:
+                            item.update(
+                                {
+                                    "size_before": res.get("size_before", 0),
+                                    "size_after": 0,
+                                }
+                            )
+                    elif op == "watermark":
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}_水印.pdf"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_watermark(
+                            src_path, request.get("text") or "", out_arg
+                        )
+                        item = self._pdf_result_item(res, src)
+                    elif op == "encrypt":
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}_加密.pdf"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_encrypt(
+                            src_path, request.get("password") or "", out_arg
+                        )
+                        item = self._pdf_result_item(res, src)
+                    else:  # decrypt
+                        out_arg = (
+                            Path(out_dir) / f"{src_path.stem}_去密码.pdf"
+                            if out_dir
+                            else None
+                        )
+                        res = pdfedit.pdf_decrypt(
+                            src_path, request.get("password") or "", out_arg
+                        )
+                        item = self._pdf_result_item(res, src)
+                    results.append(item)
+            else:
+                raise pdfedit.PdfEditError(f"不支持的操作：{op}")
+        except Exception as exc:
+            msg = str(exc).strip() or "转换失败"
+            if not re.search(r"[一-鿿]", msg):
+                msg = "转换失败：" + msg
+            src_label = files[0] if files else None
+            results.append(
+                {
+                    "ok": False,
+                    "src": src_label,
+                    "out_path": None,
+                    "out_paths": [],
+                    "error": msg,
+                    "size_before": 0,
+                    "size_after": 0,
+                }
+            )
+
+        elapsed = round(time.monotonic() - t0, 2)
+        failed = [r for r in results if not r.get("ok")]
+        with self.server.convert_jobs_lock:
+            job = self.server.convert_jobs.get(job_id)
+            if job is not None:
+                job["results"] = results
+                job["结果列表"] = results
+                job["progress"] = 100
+                job["进度"] = 100
+                job["elapsed"] = elapsed
+                job["用时"] = elapsed
+                if failed:
+                    err = failed[0].get("error") or "转换失败"
+                    job["status"] = "failed"
+                    job["status_label"] = "失败"
+                    job["状态"] = "失败"
+                    job["error"] = err
+                    job["error_message"] = err
+                else:
+                    job["status"] = "done"
+                    job["status_label"] = "完成"
+                    job["状态"] = "完成"
+                    job["error"] = None
+                    job["error_message"] = None
+        # 清理拖拽上传的临时源文件
+        for src in files:
+            try:
+                p = Path(src)
+                if self._is_convert_upload_path(p) and p.is_file():
+                    p.unlink()
+                    parent = p.parent
+                    if parent.is_dir() and not any(parent.iterdir()):
+                        parent.rmdir()
+            except OSError:
+                pass
+
+    def _convert_upload(self) -> None:
+        content_type = str(self.headers.get("Content-Type") or "")
+        if "multipart/form-data" not in content_type.lower():
+            self._api_error(400, "上传格式不对，请用 multipart/form-data")
+            return
+        body = self._read_body(MAX_DRAIN_BYTES)
+        if body is None:
+            return
+        try:
+            parts = _parse_multipart_form(content_type, body)
+        except ValueError as exc:
+            self._api_error(400, f"上传内容解析失败：{exc}")
+            return
+        upload_root = self._convert_upload_root()
+        batch_dir = upload_root / ("u_" + uuid.uuid4().hex)
+        saved: list[str] = []
+        reserved: set[str] = set()
+        try:
+            for part in parts:
+                filename = part.get("filename")
+                if not filename:
+                    continue
+                if len(saved) >= MAX_CONVERT_FILES:
+                    raise ValueError(
+                        f"一次最多转换 {MAX_CONVERT_FILES} 个文件"
+                    )
+                try:
+                    safe_name = clean_attachment_name(Path(str(filename)).name)
+                except ValueError:
+                    safe_name = "文件"
+                data = part.get("data") or b""
+                if len(data) > MAX_CONVERT_FILE_BYTES:
+                    raise ValueError(f"单个文件超过 2GB 上限：{safe_name}")
+                batch_dir.mkdir(parents=True, exist_ok=True)
+                candidate = batch_dir / safe_name
+                n = 1
+                while candidate.exists() or str(candidate).lower() in reserved:
+                    candidate = batch_dir / f"{Path(safe_name).stem}_{n}{Path(safe_name).suffix}"
+                    n += 1
+                reserved.add(str(candidate).lower())
+                candidate.write_bytes(data)
+                saved.append(str(candidate.resolve()))
+            if not saved:
+                raise ValueError("没有选择要转换的文件")
+        except Exception as exc:
+            try:
+                if batch_dir.exists():
+                    import shutil as _shutil
+
+                    _shutil.rmtree(batch_dir, ignore_errors=True)
+            except Exception:
+                pass
+            self._api_error(400, str(exc))
+            return
+        try:
+            cfg = cfgmod.load_config()
+            dirs = cfg.get("dirs") if isinstance(cfg.get("dirs"), dict) else {}
+            work_dir = str(dirs.get("work_dir") or "").strip()
+            default_out = Path(work_dir).expanduser() if work_dir else (Path.home() / "Downloads")
+            default_out.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            default_out = Path.home() / "Downloads"
+        self._send_json(
+            {
+                "ok": True,
+                "files": saved,
+                "default_out_dir": str(default_out),
+                "message": f"已接收 {len(saved)} 个文件",
+            }
+        )
+
+    def _files_open(self) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        raw_path = data.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            self._api_error(400, "缺少文件路径")
+            return
+        session_id = str(data.get("session_id") or "").strip()
+        try:
+            roots = self._convert_roots(session_id)
+            path = files_mod.resolve_safe_path(raw_path.strip(), roots)
+        except files_mod.FileAccessError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        mode = str(data.get("mode") or "").strip().lower()
+        want_folder = mode in ("folder", "dir", "reveal") or bool(data.get("reveal"))
+        if want_folder:
+            target = path if path.is_dir() else path.parent
+        else:
+            target = path
+        if not target.exists():
+            self._api_error(404, "文件不存在")
+            return
+        try:
+            if os.name == "nt":
+                if target.is_dir():
+                    subprocess.Popen(
+                        ["explorer", str(target)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        shell=False,
+                    )
+                else:
+                    starter = getattr(os, "startfile", None)
+                    if callable(starter):
+                        starter(str(target))
+                    else:
+                        subprocess.Popen(
+                            ["explorer", str(target)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            shell=False,
+                        )
+            elif sys.platform == "darwin":
+                subprocess.Popen(
+                    ["open", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                )
+            else:
+                subprocess.Popen(
+                    ["xdg-open", str(target)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                )
+        except Exception as exc:
+            self._api_error(500, f"打开文件失败：{exc}")
+            return
+        label = "已打开所在文件夹" if target.is_dir() else "已打开文件"
+        self._send_json({"ok": True, "path": str(target), "message": label})
+
     # ---------- T19b 电脑操作 ----------
 
     def _computer_status(self) -> None:
@@ -5067,6 +5931,10 @@ class UIServer(ThreadingHTTPServer):
         self.map_builds: dict[str, dict] = {}
         self.map_lock = threading.Lock()
         self.map_seq = 0
+        # T28 转换任务登记表（内存里保留最近 100 条，接口返回最近 20 条）
+        self.convert_jobs: dict[str, dict] = {}
+        self.convert_job_order: list[str] = []
+        self.convert_jobs_lock = threading.Lock()
         super().__init__(server_address, handler_cls)
         # T18：自动化调度器（后台线程每 15 秒 tick 一次；测试可调快）
         self.automation_scheduler = automation.Scheduler(

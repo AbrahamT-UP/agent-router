@@ -24,6 +24,7 @@
     </div>
     <div class="top-right">
       <button type="button" class="top-git-btn" id="filesOpenBtn" aria-pressed="false">工作区</button>
+      <button type="button" class="top-git-btn" id="convertOpenBtn" aria-pressed="false">转换</button>
       <button type="button" class="top-git-btn" id="browserOpenBtn" aria-pressed="false">浏览器</button>
       <button type="button" class="top-git-btn" id="automationOpenBtn" aria-pressed="false">自动化</button>
       <button type="button" class="top-git-btn" id="phoneOpenBtn" aria-pressed="false">手机</button>
@@ -889,6 +890,39 @@
       </div>
     </section>
 
+    <!-- T28 转换页签：引擎状态 + 最近转换记录 -->
+    <section class="panel convert-panel" id="panel-convert" aria-label="转换">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">转换</div>
+          <div class="lane-sub">格式转换、PDF 压缩 / 拆页 / 旋转，以及转换引擎状态</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="convertPickFilesBtn">选择文件转换…</button>
+          <button type="button" class="task-btn" id="convertRefreshEnginesBtn">重新检测引擎</button>
+          <button type="button" class="task-btn" id="convertBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="convert-scroll">
+        <section class="convert-card">
+          <div class="convert-card-head">
+            <span class="task-section-title">转换引擎</span>
+            <span class="convert-chip" id="convertEngineState">检测中…</span>
+          </div>
+          <div class="engine-list" id="convertEngineList"></div>
+        </section>
+        <section class="convert-card">
+          <div class="convert-card-head">
+            <span class="task-section-title">最近转换记录</span>
+            <button type="button" class="task-btn" id="convertJobsRefreshBtn">刷新</button>
+          </div>
+          <div class="convert-jobs" id="convertJobsList">
+            <div class="convert-empty">还没有转换记录</div>
+          </div>
+        </section>
+      </div>
+    </section>
+
     <!-- T19a 浏览器页签：地址栏 + 同源 iframe + 设计模式右侧抓取面板 -->
     <section class="panel browser-panel" id="panel-browser" aria-label="浏览器">
       <div class="lane-head">
@@ -1017,6 +1051,7 @@
     <button type="button" class="tab-btn is-active" data-view="chat" aria-pressed="true">聊天</button>
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
     <button type="button" class="tab-btn" data-view="files" aria-pressed="false">工作区</button>
+    <button type="button" class="tab-btn" data-view="convert" aria-pressed="false">转换</button>
     <button type="button" class="tab-btn" data-view="browser" aria-pressed="false">浏览器</button>
     <button type="button" class="tab-btn" data-view="map" aria-pressed="false">地图</button>
     <button type="button" class="tab-btn" data-view="automation" aria-pressed="false">自动化</button>
@@ -1184,6 +1219,101 @@
     <pre class="raw-text" id="rawText"></pre>
   </div>
 </div>
+<!-- T28 文件树右键菜单 -->
+<div class="ctx-menu" id="fileCtxMenu" hidden>
+  <button type="button" class="ctx-item" id="fileCtxConvertBtn">转换 / 压缩 / 拆页…</button>
+</div>
+<!-- T28 转换面板弹窗 -->
+<div class="modal-backdrop convert-backdrop" id="convertModal" hidden>
+  <div class="convert-modal" role="dialog" aria-modal="true" aria-labelledby="convertModalTitle">
+    <div class="convert-modal-head">
+      <div>
+        <div class="convert-kicker">文件转换</div>
+        <h2 id="convertModalTitle">转换 / 压缩 / 拆页</h2>
+      </div>
+      <button type="button" class="task-btn" id="convertModalCloseBtn">关闭</button>
+    </div>
+    <div class="convert-modal-body">
+      <div class="convert-files" id="convertFiles"></div>
+      <div class="convert-form-grid">
+        <label class="convert-field">
+          <span>操作</span>
+          <select id="convertOp" aria-label="操作">
+            <option value="convert">转换格式</option>
+            <option value="compress">压缩 PDF</option>
+            <option value="split">拆分 PDF</option>
+            <option value="delete_pages">删除页</option>
+            <option value="rotate">旋转页</option>
+            <option value="pdf_to_docx">PDF 转 Word</option>
+            <option value="merge">合并 PDF</option>
+            <option value="images_to_pdf">图片合成 PDF</option>
+            <option value="watermark">加水印</option>
+            <option value="encrypt">PDF 加密</option>
+            <option value="decrypt">PDF 去密码</option>
+          </select>
+        </label>
+        <label class="convert-field">
+          <span>目标格式</span>
+          <select id="convertTarget" aria-label="目标格式"></select>
+        </label>
+        <label class="convert-field">
+          <span>质量</span>
+          <select id="convertQuality" aria-label="质量">
+            <option value="高">高（文件大、清晰）</option>
+            <option value="中" selected>中（推荐）</option>
+            <option value="低">低（最小）</option>
+          </select>
+        </label>
+        <label class="convert-field">
+          <span>图片 DPI</span>
+          <select id="convertDpi" aria-label="图片 DPI">
+            <option value="72">72</option>
+            <option value="150" selected>150</option>
+            <option value="300">300</option>
+          </select>
+        </label>
+        <label class="convert-field">
+          <span>页码范围</span>
+          <input id="convertPages" type="text" placeholder="例如 1-3,5 或拆页 1-2;3" autocomplete="off">
+        </label>
+        <label class="convert-field">
+          <span>旋转角度</span>
+          <select id="convertAngle" aria-label="旋转角度">
+            <option value="90">90 度</option>
+            <option value="180">180 度</option>
+            <option value="270">270 度</option>
+          </select>
+        </label>
+        <label class="convert-field convert-field-wide">
+          <span>输出目录（默认同目录）</span>
+          <input id="convertOutDir" type="text" placeholder="留空则输出到源文件所在目录" autocomplete="off">
+        </label>
+        <label class="convert-field convert-field-wide" id="convertWatermarkField" hidden>
+          <span>水印文字</span>
+          <input id="convertWatermarkText" type="text" placeholder="例如 内部资料 请勿外传" autocomplete="off">
+        </label>
+        <label class="convert-field convert-field-wide" id="convertPasswordField" hidden>
+          <span>密码</span>
+          <input id="convertPassword" type="password" placeholder="PDF 加密 / 去密码用" autocomplete="off">
+        </label>
+      </div>
+      <div class="convert-hint" id="convertHint">选好后点「开始转换」，转换在后台进行，可以继续做别的事。</div>
+      <div class="convert-progress" id="convertProgress" hidden>
+        <div class="convert-progress-head">
+          <span id="convertProgressText">排队</span>
+          <span id="convertProgressPct">0%</span>
+        </div>
+        <div class="convert-progress-track"><div class="convert-progress-bar" id="convertProgressBar"></div></div>
+      </div>
+      <div class="convert-results" id="convertResults"></div>
+      <div class="convert-modal-actions">
+        <button type="button" class="task-btn primary" id="convertStartBtn">开始转换</button>
+        <button type="button" class="task-btn" id="convertCancelBtn">取消</button>
+      </div>
+    </div>
+  </div>
+</div>
+<input type="file" id="convertFileInput" multiple hidden aria-label="选择要转换的文件">
 <script src="/app.js"></script>
 </body>
 </html>
