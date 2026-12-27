@@ -189,6 +189,58 @@
   var mapReportCloseBtn = document.getElementById("mapReportCloseBtn");
   var mapReportText = document.getElementById("mapReportText");
 
+  // T18 自动化
+  var automationOpenBtn = document.getElementById("automationOpenBtn");
+  var panelAutomation = document.getElementById("panel-automation");
+  var automationBackBtn = document.getElementById("automationBackBtn");
+  var autoNewJobBtn = document.getElementById("autoNewJobBtn");
+  var autoJobForm = document.getElementById("autoJobForm");
+  var autoJobId = document.getElementById("autoJobId");
+  var autoJobName = document.getElementById("autoJobName");
+  var autoJobDir = document.getElementById("autoJobDir");
+  var autoJobPrompt = document.getElementById("autoJobPrompt");
+  var autoJobCli = document.getElementById("autoJobCli");
+  var autoJobVoice = document.getElementById("autoJobVoice");
+  var autoJobTrigger = document.getElementById("autoJobTrigger");
+  var autoJobRuleField = document.getElementById("autoJobRuleField");
+  var autoJobRule = document.getElementById("autoJobRule");
+  var autoRulePreview = document.getElementById("autoRulePreview");
+  var autoJobEventFields = document.getElementById("autoJobEventFields");
+  var autoWatchField = document.getElementById("autoWatchField");
+  var autoJobWatchDir = document.getElementById("autoJobWatchDir");
+  var autoExtField = document.getElementById("autoExtField");
+  var autoJobExt = document.getElementById("autoJobExt");
+  var autoDebounceField = document.getElementById("autoDebounceField");
+  var autoJobDebounce = document.getElementById("autoJobDebounce");
+  var autoTokenField = document.getElementById("autoTokenField");
+  var autoJobToken = document.getElementById("autoJobToken");
+  var autoJobMemory = document.getElementById("autoJobMemory");
+  var autoJobEnabled = document.getElementById("autoJobEnabled");
+  var autoJobCancelBtn = document.getElementById("autoJobCancelBtn");
+  var autoJobList = document.getElementById("autoJobList");
+  var tplNewBtn = document.getElementById("tplNewBtn");
+  var tplForm = document.getElementById("tplForm");
+  var tplId = document.getElementById("tplId");
+  var tplName = document.getElementById("tplName");
+  var tplDesc = document.getElementById("tplDesc");
+  var tplDir = document.getElementById("tplDir");
+  var tplPrompt = document.getElementById("tplPrompt");
+  var tplCli = document.getElementById("tplCli");
+  var tplVoice = document.getElementById("tplVoice");
+  var tplMemory = document.getElementById("tplMemory");
+  var tplEnabled = document.getElementById("tplEnabled");
+  var tplCancelBtn = document.getElementById("tplCancelBtn");
+  var tplList = document.getElementById("tplList");
+  var memoryScopeGlobal = document.getElementById("memoryScopeGlobal");
+  var memoryScopeProject = document.getElementById("memoryScopeProject");
+  var memoryProjectField = document.getElementById("memoryProjectField");
+  var memoryProjectDir = document.getElementById("memoryProjectDir");
+  var memoryUpdated = document.getElementById("memoryUpdated");
+  var memoryText = document.getElementById("memoryText");
+  var memorySaveBtn = document.getElementById("memorySaveBtn");
+  var memoryClearBtn = document.getElementById("memoryClearBtn");
+  var memoryReloadBtn = document.getElementById("memoryReloadBtn");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -281,6 +333,15 @@
       dragMoved: false,
       lastX: 0,
       lastY: 0
+    },
+    automation: {
+      jobs: [],
+      templates: [],
+      memoryScope: "global",
+      memoryProjectDir: "",
+      memoryInfo: null,
+      ruleSeq: 0,
+      ruleTimer: null
     }
   };
 
@@ -4086,8 +4147,577 @@
     });
   }
 
+  // ---------- T18 自动化 ----------
+
+  function formatFullTime(ms) {
+    if (!ms) {
+      return "";
+    }
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) {
+      return "";
+    }
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
+      " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+
+  function autoTriggerName(trigger) {
+    if (trigger === "file_change") { return "目录变动"; }
+    if (trigger === "task_done") { return "任务完成"; }
+    if (trigger === "task_failed") { return "任务失败"; }
+    if (trigger === "webhook") { return "Webhook"; }
+    return "定时";
+  }
+
+  function renderAutomationJobs() {
+    if (!autoJobList) { return; }
+    autoJobList.textContent = "";
+    var jobs = state.automation.jobs || [];
+    if (!jobs.length) {
+      autoJobList.appendChild(makeEl("div", "auto-empty", "还没有自动化任务，点右上角「＋ 新建」添加一个。"));
+      return;
+    }
+    jobs.forEach(function (job) {
+      var card = makeEl("div", "auto-job" + (job.enabled ? "" : " is-disabled"));
+      var top = makeEl("div", "auto-job-top");
+      top.appendChild(makeEl("span", "auto-job-name", job.name || "未命名"));
+      var trig = job.trigger_type === "event" ? (job.event_type || "") : "schedule";
+      top.appendChild(makeEl("span", "auto-pill", autoTriggerName(trig)));
+      if (job.last_status) {
+        var pillCls = "auto-pill";
+        if (job.last_status === "failed") { pillCls += " is-failed"; }
+        if (job.last_status === "missed") { pillCls += " is-missed"; }
+        top.appendChild(makeEl("span", pillCls, job.status_label || job.last_status));
+      }
+      card.appendChild(top);
+
+      var meta = [];
+      if (job.trigger_type === "event") {
+        if (job.event_type === "file_change") {
+          var exts = (job.extensions || []).join(" ");
+          meta.push("监控：" + (job.watch_dir || job.project_dir || "未填目录") + (exts ? "（" + exts + "）" : ""));
+        } else if (job.project_dir) {
+          meta.push("项目：" + job.project_dir);
+        } else {
+          meta.push("范围：全局");
+        }
+      } else {
+        meta.push("规则：" + (job.rule || ""));
+        meta.push("下次运行：" + (job.next_run_text || "待计算"));
+        if (job.project_dir) { meta.push("项目：" + job.project_dir); }
+      }
+      meta.push("上次运行：" + (job.last_run_text || "还没运行过"));
+      card.appendChild(makeEl("div", "auto-job-meta", meta.join(" · ")));
+      if (job.last_result) {
+        card.appendChild(makeEl("div", "auto-job-result", "上次结果：" + job.last_result));
+      }
+      if (job.trigger_type === "event" && job.event_type === "webhook" && job.hook_token) {
+        card.appendChild(makeEl(
+          "div",
+          "auto-job-token",
+          "POST /api/hooks/" + job.id + "  令牌：" + job.hook_token
+        ));
+      }
+
+      var actions = makeEl("div", "auto-job-actions");
+      var toggleLabel = makeEl("label", "auto-job-toggle");
+      var toggle = makeEl("input");
+      toggle.type = "checkbox";
+      toggle.checked = !!job.enabled;
+      toggle.addEventListener("change", function () {
+        apiJson("/api/automation/jobs/toggle", "POST", { id: job.id, enabled: toggle.checked })
+          .then(function () {
+            toast(toggle.checked ? "已启用" : "已停用");
+            loadAutomationJobs();
+          })
+          .catch(function (err) {
+            toggle.checked = !toggle.checked;
+            toast("切换失败：" + (err && err.message ? err.message : "网络错误"));
+          });
+      });
+      toggleLabel.appendChild(toggle);
+      toggleLabel.appendChild(makeEl("span", "", "启用"));
+      actions.appendChild(toggleLabel);
+
+      var runBtn = makeEl("button", "task-btn primary", "立即运行");
+      runBtn.type = "button";
+      runBtn.addEventListener("click", function () { runAutomationJob(job, runBtn); });
+      actions.appendChild(runBtn);
+
+      var editBtn = makeEl("button", "task-btn", "编辑");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", function () { editAutomationJob(job); });
+      actions.appendChild(editBtn);
+
+      var delBtn = makeEl("button", "task-btn danger", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", function () {
+        if (!window.confirm("确定删除自动化任务「" + (job.name || "") + "」吗？")) {
+          return;
+        }
+        api("/api/automation/jobs?id=" + encodeURIComponent(job.id), { method: "DELETE" })
+          .then(function () {
+            toast("已删除");
+            loadAutomationJobs();
+          })
+          .catch(function (err) {
+            toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+          });
+      });
+      actions.appendChild(delBtn);
+      card.appendChild(actions);
+      autoJobList.appendChild(card);
+    });
+  }
+
+  function loadAutomationJobs() {
+    return api("/api/automation/jobs")
+      .then(function (data) {
+        state.automation.jobs = data.jobs || [];
+        renderAutomationJobs();
+      })
+      .catch(function (err) {
+        toast("加载自动化任务失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function runAutomationJob(job, btn) {
+    if (btn) { btn.disabled = true; }
+    apiJson("/api/automation/run", "POST", { id: job.id })
+      .then(function (data) {
+        toast("已派发任务：" + (data.task_id || ""));
+        loadAutomationJobs();
+      })
+      .catch(function (err) {
+        toast("运行失败：" + (err && err.message ? err.message : "网络错误"));
+      })
+      .then(function () {
+        if (btn) { btn.disabled = false; }
+      });
+  }
+
+  function syncJobFormFields() {
+    var trig = autoJobTrigger.value;
+    var isSchedule = trig === "schedule";
+    var showWatch = trig === "file_change";
+    var showToken = trig === "webhook";
+    autoJobRuleField.hidden = !isSchedule;
+    autoRulePreview.hidden = !isSchedule;
+    autoJobEventFields.hidden = !(showWatch || showToken);
+    autoWatchField.hidden = !showWatch;
+    autoExtField.hidden = !showWatch;
+    autoDebounceField.hidden = !showWatch;
+    autoTokenField.hidden = !showToken;
+    if (!isSchedule) {
+      autoRulePreview.classList.remove("is-error");
+      autoRulePreview.textContent = "输入规则后这里显示接下来 5 次运行时间";
+    }
+  }
+
+  function resetJobForm() {
+    autoJobForm.reset();
+    autoJobId.value = "";
+    autoJobCli.value = "claude";
+    autoJobVoice.value = "normal";
+    autoJobTrigger.value = "schedule";
+    autoJobMemory.checked = true;
+    autoJobEnabled.checked = true;
+    autoJobExt.value = "";
+    autoJobDebounce.value = "2";
+    autoJobToken.value = "";
+    autoRulePreview.textContent = "输入规则后这里显示接下来 5 次运行时间";
+    autoRulePreview.classList.remove("is-error");
+    syncJobFormFields();
+  }
+
+  function editAutomationJob(job) {
+    autoJobForm.hidden = false;
+    autoJobId.value = job.id || "";
+    autoJobName.value = job.name || "";
+    autoJobDir.value = job.project_dir || "";
+    autoJobPrompt.value = job.prompt || "";
+    autoJobCli.value = job.cli || "claude";
+    autoJobVoice.value = job.voice_level || "normal";
+    var trig = job.trigger_type === "event" ? (job.event_type || "file_change") : "schedule";
+    autoJobTrigger.value = trig;
+    autoJobRule.value = job.rule || "";
+    autoJobWatchDir.value = job.watch_dir || "";
+    autoJobExt.value = (job.extensions || []).join(",");
+    autoJobDebounce.value = job.debounce_seconds != null ? String(job.debounce_seconds) : "2";
+    autoJobToken.value = job.hook_token || "";
+    autoJobMemory.checked = !!job.use_memory;
+    autoJobEnabled.checked = !!job.enabled;
+    syncJobFormFields();
+    if (trig === "schedule" && autoJobRule.value.trim()) {
+      previewCronRule(autoJobRule.value);
+    }
+    autoJobForm.scrollIntoView({ block: "nearest" });
+  }
+
+  function previewCronRule(rule) {
+    if (state.automation.ruleTimer) {
+      window.clearTimeout(state.automation.ruleTimer);
+      state.automation.ruleTimer = null;
+    }
+    var seq = ++state.automation.ruleSeq;
+    if (!rule || !rule.trim()) {
+      autoRulePreview.classList.remove("is-error");
+      autoRulePreview.textContent = "输入规则后这里显示接下来 5 次运行时间";
+      return;
+    }
+    apiJson("/api/automation/test-cron", "POST", { rule: rule.trim() })
+      .then(function (data) {
+        if (seq !== state.automation.ruleSeq) { return; }
+        autoRulePreview.classList.remove("is-error");
+        var lines = ["接下来 5 次运行时间："];
+        (data.next_runs || []).forEach(function (t) { lines.push(t); });
+        autoRulePreview.textContent = lines.join("\n");
+      })
+      .catch(function (err) {
+        if (seq !== state.automation.ruleSeq) { return; }
+        autoRulePreview.classList.add("is-error");
+        autoRulePreview.textContent = err && err.message ? err.message : "规则不对";
+      });
+  }
+
+  function submitJobForm(event) {
+    event.preventDefault();
+    var trig = autoJobTrigger.value;
+    var payload = {
+      name: autoJobName.value.trim(),
+      project_dir: autoJobDir.value.trim(),
+      prompt: autoJobPrompt.value.trim(),
+      cli: autoJobCli.value.trim() || "claude",
+      voice_level: autoJobVoice.value,
+      use_memory: autoJobMemory.checked,
+      enabled: autoJobEnabled.checked
+    };
+    if (autoJobId.value.trim()) {
+      payload.id = autoJobId.value.trim();
+    }
+    if (trig === "schedule") {
+      payload.trigger_type = "schedule";
+      payload.rule = autoJobRule.value.trim();
+    } else if (trig === "file_change") {
+      payload.trigger_type = "event";
+      payload.event_type = "file_change";
+      payload.watch_dir = autoJobWatchDir.value.trim();
+      payload.extensions = autoJobExt.value.trim();
+      payload.debounce_seconds = Number(autoJobDebounce.value || 0);
+    } else if (trig === "webhook") {
+      payload.trigger_type = "webhook";
+      payload.hook_token = autoJobToken.value.trim();
+    } else {
+      payload.trigger_type = "event";
+      payload.event_type = trig;
+    }
+    apiJson("/api/automation/jobs", "POST", payload)
+      .then(function () {
+        autoJobForm.hidden = true;
+        resetJobForm();
+        toast("已保存自动化任务");
+        loadAutomationJobs();
+      })
+      .catch(function (err) {
+        toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function renderTemplates() {
+    if (!tplList) { return; }
+    tplList.textContent = "";
+    var templates = state.automation.templates || [];
+    if (!templates.length) {
+      tplList.appendChild(makeEl("div", "auto-empty", "还没有任务模板。"));
+      return;
+    }
+    templates.forEach(function (tpl) {
+      var card = makeEl("div", "tpl-card");
+      var top = makeEl("div", "tpl-card-top");
+      top.appendChild(makeEl("span", "tpl-card-name", tpl.name || "未命名模板"));
+      top.appendChild(makeEl(
+        "span",
+        "auto-pill" + (tpl.enabled ? " is-on" : " is-off"),
+        tpl.enabled ? "启用" : "停用"
+      ));
+      top.appendChild(makeEl("span", "auto-pill", "已跑 " + (Number(tpl.run_count) || 0) + " 次"));
+      card.appendChild(top);
+      if (tpl.description) {
+        card.appendChild(makeEl("div", "tpl-card-desc", tpl.description));
+      }
+      var meta = [];
+      if (tpl.project_dir) { meta.push("项目：" + tpl.project_dir); }
+      meta.push("CLI：" + (tpl.cli || "claude"));
+      meta.push("档位：" + (tpl.voice_level_name || tpl.voice_level || "正常"));
+      meta.push(tpl.use_memory ? "带记忆文件" : "不带记忆文件");
+      card.appendChild(makeEl("div", "auto-job-meta", meta.join(" · ")));
+      if (tpl.prompt) {
+        card.appendChild(makeEl("div", "tpl-card-desc", tpl.prompt));
+      }
+      var actions = makeEl("div", "tpl-card-actions");
+      var runBtn = makeEl("button", "task-btn primary", "一键起任务");
+      runBtn.type = "button";
+      runBtn.addEventListener("click", function () { runTemplate(tpl, runBtn); });
+      actions.appendChild(runBtn);
+      var editBtn = makeEl("button", "task-btn", "编辑");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", function () { editTemplate(tpl); });
+      actions.appendChild(editBtn);
+      var delBtn = makeEl("button", "task-btn danger", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", function () {
+        if (!window.confirm("确定删除模板「" + (tpl.name || "") + "」吗？")) {
+          return;
+        }
+        api("/api/templates?id=" + encodeURIComponent(tpl.id), { method: "DELETE" })
+          .then(function () {
+            toast("已删除模板");
+            loadTemplates();
+          })
+          .catch(function (err) {
+            toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+          });
+      });
+      actions.appendChild(delBtn);
+      card.appendChild(actions);
+      tplList.appendChild(card);
+    });
+  }
+
+  function loadTemplates() {
+    return api("/api/templates")
+      .then(function (data) {
+        state.automation.templates = data.templates || [];
+        renderTemplates();
+      })
+      .catch(function (err) {
+        toast("加载模板失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function runTemplate(tpl, btn) {
+    if (btn) { btn.disabled = true; }
+    apiJson("/api/templates/run", "POST", { id: tpl.id })
+      .then(function (data) {
+        toast("已从模板起任务：" + (data.task_id || ""));
+        loadTemplates();
+      })
+      .catch(function (err) {
+        toast("起任务失败：" + (err && err.message ? err.message : "网络错误"));
+      })
+      .then(function () {
+        if (btn) { btn.disabled = false; }
+      });
+  }
+
+  function resetTemplateForm() {
+    tplForm.reset();
+    tplId.value = "";
+    tplCli.value = "claude";
+    tplVoice.value = "normal";
+    tplMemory.checked = true;
+    tplEnabled.checked = true;
+  }
+
+  function editTemplate(tpl) {
+    tplForm.hidden = false;
+    tplId.value = tpl.id || "";
+    tplName.value = tpl.name || "";
+    tplDesc.value = tpl.description || "";
+    tplDir.value = tpl.project_dir || "";
+    tplPrompt.value = tpl.prompt || "";
+    tplCli.value = tpl.cli || "claude";
+    tplVoice.value = tpl.voice_level || "normal";
+    tplMemory.checked = !!tpl.use_memory;
+    tplEnabled.checked = !!tpl.enabled;
+    tplForm.scrollIntoView({ block: "nearest" });
+  }
+
+  function submitTemplateForm(event) {
+    event.preventDefault();
+    var payload = {
+      name: tplName.value.trim(),
+      description: tplDesc.value.trim(),
+      project_dir: tplDir.value.trim(),
+      prompt: tplPrompt.value.trim(),
+      cli: tplCli.value.trim() || "claude",
+      voice_level: tplVoice.value,
+      use_memory: tplMemory.checked,
+      enabled: tplEnabled.checked
+    };
+    if (tplId.value.trim()) {
+      payload.id = tplId.value.trim();
+    }
+    apiJson("/api/templates", "POST", payload)
+      .then(function () {
+        tplForm.hidden = true;
+        resetTemplateForm();
+        toast("已保存模板");
+        loadTemplates();
+      })
+      .catch(function (err) {
+        toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function syncMemoryScopeUI() {
+    var isProject = state.automation.memoryScope === "project";
+    memoryProjectField.hidden = !isProject;
+    memoryScopeGlobal.classList.toggle("is-active", !isProject);
+    memoryScopeProject.classList.toggle("is-active", isProject);
+  }
+
+  function loadMemory() {
+    var scope = state.automation.memoryScope;
+    var dir = memoryProjectDir ? memoryProjectDir.value.trim() : "";
+    state.automation.memoryProjectDir = dir;
+    if (scope === "project" && !dir) {
+      state.automation.memoryInfo = null;
+      memoryText.value = "";
+      memoryUpdated.textContent = "先填项目目录";
+      return Promise.resolve();
+    }
+    var url = "/api/memory?scope=" + encodeURIComponent(scope);
+    if (scope === "project") {
+      url += "&project_dir=" + encodeURIComponent(dir);
+    }
+    return api(url)
+      .then(function (data) {
+        state.automation.memoryInfo = data;
+        memoryText.value = data.text || "";
+        memoryUpdated.textContent = data.updated_text || "还没保存过";
+      })
+      .catch(function (err) {
+        toast("读取记忆失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function saveMemory(clear) {
+    var scope = state.automation.memoryScope;
+    var dir = memoryProjectDir ? memoryProjectDir.value.trim() : "";
+    state.automation.memoryProjectDir = dir;
+    if (scope === "project" && !dir) {
+      toast("先填项目目录");
+      return;
+    }
+    if (clear && !window.confirm("确定清空这份记忆文件吗？")) {
+      return;
+    }
+    apiJson("/api/memory", "POST", {
+      scope: scope,
+      project_dir: dir,
+      text: clear ? "" : memoryText.value
+    })
+      .then(function (data) {
+        state.automation.memoryInfo = data;
+        memoryText.value = data.text || "";
+        memoryUpdated.textContent = data.updated_text || "还没保存过";
+        toast(clear ? "已清空记忆文件" : "已保存记忆文件");
+      })
+      .catch(function (err) {
+        toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function loadAutomation() {
+    syncMemoryScopeUI();
+    loadAutomationJobs();
+    loadTemplates();
+    loadMemory();
+  }
+
+  function automationBindEvents() {
+    if (automationOpenBtn) {
+      automationOpenBtn.addEventListener("click", function () {
+        setView(state.view === "automation" ? "chat" : "automation");
+      });
+    }
+    if (automationBackBtn) {
+      automationBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (autoNewJobBtn) {
+      autoNewJobBtn.addEventListener("click", function () {
+        resetJobForm();
+        autoJobForm.hidden = false;
+        autoJobName.focus();
+      });
+    }
+    if (autoJobCancelBtn) {
+      autoJobCancelBtn.addEventListener("click", function () {
+        autoJobForm.hidden = true;
+        resetJobForm();
+      });
+    }
+    if (autoJobForm) {
+      autoJobForm.addEventListener("submit", submitJobForm);
+    }
+    if (autoJobTrigger) {
+      autoJobTrigger.addEventListener("change", function () {
+        syncJobFormFields();
+        if (autoJobTrigger.value === "schedule" && autoJobRule.value.trim()) {
+          previewCronRule(autoJobRule.value);
+        }
+      });
+    }
+    if (autoJobRule) {
+      autoJobRule.addEventListener("input", function () {
+        if (state.automation.ruleTimer) {
+          window.clearTimeout(state.automation.ruleTimer);
+        }
+        state.automation.ruleTimer = window.setTimeout(function () {
+          previewCronRule(autoJobRule.value);
+        }, 260);
+      });
+    }
+    if (tplNewBtn) {
+      tplNewBtn.addEventListener("click", function () {
+        resetTemplateForm();
+        tplForm.hidden = false;
+        tplName.focus();
+      });
+    }
+    if (tplCancelBtn) {
+      tplCancelBtn.addEventListener("click", function () {
+        tplForm.hidden = true;
+        resetTemplateForm();
+      });
+    }
+    if (tplForm) {
+      tplForm.addEventListener("submit", submitTemplateForm);
+    }
+    if (memoryScopeGlobal) {
+      memoryScopeGlobal.addEventListener("click", function () {
+        state.automation.memoryScope = "global";
+        syncMemoryScopeUI();
+        loadMemory();
+      });
+    }
+    if (memoryScopeProject) {
+      memoryScopeProject.addEventListener("click", function () {
+        state.automation.memoryScope = "project";
+        syncMemoryScopeUI();
+        loadMemory();
+      });
+    }
+    if (memoryProjectDir) {
+      memoryProjectDir.addEventListener("change", function () {
+        state.automation.memoryProjectDir = memoryProjectDir.value.trim();
+        loadMemory();
+      });
+    }
+    if (memorySaveBtn) {
+      memorySaveBtn.addEventListener("click", function () { saveMemory(false); });
+    }
+    if (memoryClearBtn) {
+      memoryClearBtn.addEventListener("click", function () { saveMemory(true); });
+    }
+    if (memoryReloadBtn) {
+      memoryReloadBtn.addEventListener("click", function () { loadMemory(); });
+    }
+  }
+
   function setView(view) {
-    if (["sessions", "chat", "task", "git", "map", "settings"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "git", "map", "automation", "settings"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -4100,6 +4730,11 @@
     }
     var onGit = view === "git";
     var onSettings = view === "settings";
+    var onAutomation = view === "automation";
+    if (automationOpenBtn) {
+      automationOpenBtn.classList.toggle("is-active", onAutomation);
+      automationOpenBtn.setAttribute("aria-pressed", onAutomation ? "true" : "false");
+    }
     gitOpenBtn.classList.toggle("is-active", onGit);
     gitOpenBtn.setAttribute("aria-pressed", onGit ? "true" : "false");
     if (mobileOpenBtn) {
@@ -4148,6 +4783,9 @@
     }
     if (view === "chat") {
       messageInput.focus();
+    }
+    if (onAutomation) {
+      loadAutomation();
     }
   }
 
@@ -4765,6 +5403,7 @@
   function boot() {
     renderAll();
     mapBindEvents();
+    automationBindEvents();
     setView("chat");
     autoResize();
     checkHealth();

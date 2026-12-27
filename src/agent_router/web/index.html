@@ -23,6 +23,7 @@
       </div>
     </div>
     <div class="top-right">
+      <button type="button" class="top-git-btn" id="automationOpenBtn" aria-pressed="false">自动化</button>
       <button type="button" class="top-git-btn" id="gitOpenBtn" aria-pressed="false">Git</button>
       <button type="button" class="top-git-btn" id="mobileOpenBtn" aria-pressed="false">手机接入</button>
       <button type="button" class="top-git-btn" id="settingsOpenBtn" aria-pressed="false">设置</button>
@@ -622,6 +623,187 @@
         </aside>
       </div>
     </section>
+
+    <!-- T18 自动化页签：定时任务、事件触发、任务模板与记忆文件 -->
+    <section class="panel automation-panel" id="panel-automation" aria-label="自动化">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">自动化</div>
+          <div class="lane-sub">定时任务、目录变动 / 任务事件 / Webhook 触发、任务模板与智能体记忆文件</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="automationBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="automation-scroll">
+        <div class="automation-layout">
+          <section class="automation-card">
+            <div class="automation-head">
+              <span class="task-section-title">定时任务</span>
+              <button type="button" class="new-btn" id="autoNewJobBtn">＋ 新建</button>
+            </div>
+            <form class="auto-form" id="autoJobForm" hidden>
+              <input type="hidden" id="autoJobId">
+              <label class="auto-field">
+                <span>名称</span>
+                <input id="autoJobName" type="text" placeholder="例如 每天早上检查待办" autocomplete="off">
+              </label>
+              <label class="auto-field">
+                <span>项目目录</span>
+                <input id="autoJobDir" type="text" placeholder="留空用默认工作目录" autocomplete="off">
+              </label>
+              <label class="auto-field">
+                <span>提示词</span>
+                <textarea id="autoJobPrompt" rows="3" placeholder="要交给命令行助手做的事"></textarea>
+              </label>
+              <div class="auto-row">
+                <label class="auto-field">
+                  <span>CLI</span>
+                  <input id="autoJobCli" type="text" value="claude" autocomplete="off">
+                </label>
+                <label class="auto-field">
+                  <span>说话档位</span>
+                  <select id="autoJobVoice">
+                    <option value="normal">正常</option>
+                    <option value="brief">简明</option>
+                    <option value="terse">极简</option>
+                    <option value="wenyan">文言文</option>
+                  </select>
+                </label>
+                <label class="auto-field">
+                  <span>触发方式</span>
+                  <select id="autoJobTrigger">
+                    <option value="schedule">定时</option>
+                    <option value="file_change">目录文件变动</option>
+                    <option value="task_done">任务完成</option>
+                    <option value="task_failed">任务失败</option>
+                    <option value="webhook">Webhook</option>
+                  </select>
+                </label>
+              </div>
+              <label class="auto-field" id="autoJobRuleField">
+                <span>触发规则（支持：每天 09:30、每周一 08:00、每 15 分钟、每小时、工作日 09:00，或 5 段 cron）</span>
+                <input id="autoJobRule" type="text" placeholder="每天 09:30" autocomplete="off">
+              </label>
+              <div class="auto-rule-preview" id="autoRulePreview">输入规则后这里显示接下来 5 次运行时间</div>
+              <div class="auto-row" id="autoJobEventFields" hidden>
+                <label class="auto-field" id="autoWatchField">
+                  <span>监控目录（留空用项目目录）</span>
+                  <input id="autoJobWatchDir" type="text" autocomplete="off">
+                </label>
+                <label class="auto-field" id="autoExtField">
+                  <span>后缀（逗号分隔，留空全部）</span>
+                  <input id="autoJobExt" type="text" placeholder=".py,.md" autocomplete="off">
+                </label>
+                <label class="auto-field" id="autoDebounceField">
+                  <span>防抖秒数</span>
+                  <input id="autoJobDebounce" type="number" min="0" step="0.5" value="2">
+                </label>
+                <label class="auto-field" id="autoTokenField" hidden>
+                  <span>Webhook 令牌（留空自动生成）</span>
+                  <input id="autoJobToken" type="text" autocomplete="off">
+                </label>
+              </div>
+              <div class="auto-checks">
+                <label class="auto-check">
+                  <input type="checkbox" id="autoJobMemory" checked>
+                  <span>带记忆文件</span>
+                </label>
+                <label class="auto-check">
+                  <input type="checkbox" id="autoJobEnabled" checked>
+                  <span>启用</span>
+                </label>
+              </div>
+              <div class="auto-form-actions">
+                <button type="submit" class="task-btn primary" id="autoJobSaveBtn">保存</button>
+                <button type="button" class="task-btn" id="autoJobCancelBtn">取消</button>
+              </div>
+            </form>
+            <div class="auto-job-list" id="autoJobList"></div>
+          </section>
+
+          <section class="automation-card">
+            <div class="automation-head">
+              <span class="task-section-title">任务模板</span>
+              <button type="button" class="new-btn" id="tplNewBtn">＋ 新建</button>
+            </div>
+            <form class="auto-form" id="tplForm" hidden>
+              <input type="hidden" id="tplId">
+              <label class="auto-field">
+                <span>名称</span>
+                <input id="tplName" type="text" autocomplete="off">
+              </label>
+              <label class="auto-field">
+                <span>说明</span>
+                <input id="tplDesc" type="text" autocomplete="off">
+              </label>
+              <label class="auto-field">
+                <span>项目目录</span>
+                <input id="tplDir" type="text" autocomplete="off">
+              </label>
+              <label class="auto-field">
+                <span>提示词</span>
+                <textarea id="tplPrompt" rows="3"></textarea>
+              </label>
+              <div class="auto-row">
+                <label class="auto-field">
+                  <span>CLI</span>
+                  <input id="tplCli" type="text" value="claude" autocomplete="off">
+                </label>
+                <label class="auto-field">
+                  <span>说话档位</span>
+                  <select id="tplVoice">
+                    <option value="normal">正常</option>
+                    <option value="brief">简明</option>
+                    <option value="terse">极简</option>
+                    <option value="wenyan">文言文</option>
+                  </select>
+                </label>
+              </div>
+              <div class="auto-checks">
+                <label class="auto-check">
+                  <input type="checkbox" id="tplMemory" checked>
+                  <span>带记忆文件</span>
+                </label>
+                <label class="auto-check">
+                  <input type="checkbox" id="tplEnabled" checked>
+                  <span>启用</span>
+                </label>
+              </div>
+              <div class="auto-form-actions">
+                <button type="submit" class="task-btn primary" id="tplSaveBtn">保存</button>
+                <button type="button" class="task-btn" id="tplCancelBtn">取消</button>
+              </div>
+            </form>
+            <div class="tpl-list" id="tplList"></div>
+          </section>
+
+          <section class="automation-card">
+            <div class="automation-head">
+              <span class="task-section-title">智能体记忆文件</span>
+              <span class="auto-memory-updated" id="memoryUpdated">还没保存过</span>
+            </div>
+            <div class="auto-memory-tabs">
+              <button type="button" class="auto-seg is-active" id="memoryScopeGlobal" data-scope="global">全局</button>
+              <button type="button" class="auto-seg" id="memoryScopeProject" data-scope="project">项目</button>
+            </div>
+            <label class="auto-field" id="memoryProjectField" hidden>
+              <span>项目目录</span>
+              <input id="memoryProjectDir" type="text" placeholder="填写项目文件夹的完整路径" autocomplete="off">
+            </label>
+            <label class="auto-field">
+              <span>记忆内容（任务开启「带记忆文件」时拼在提示词前面，最多取前 4000 字）</span>
+              <textarea id="memoryText" rows="6" placeholder="例如：这个项目用 Python 3.11，测试命令是 …"></textarea>
+            </label>
+            <div class="auto-form-actions">
+              <button type="button" class="task-btn primary" id="memorySaveBtn">保存</button>
+              <button type="button" class="task-btn danger" id="memoryClearBtn">清空</button>
+              <button type="button" class="task-btn" id="memoryReloadBtn">刷新</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
   </main>
 
   <nav class="tabbar" id="tabbar" aria-label="视图切换">
@@ -630,6 +812,7 @@
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
     <button type="button" class="tab-btn" data-view="git" aria-pressed="false">Git</button>
     <button type="button" class="tab-btn" data-view="map" aria-pressed="false">地图</button>
+    <button type="button" class="tab-btn" data-view="automation" aria-pressed="false">自动化</button>
     <button type="button" class="tab-btn" data-view="settings" aria-pressed="false">设置</button>
   </nav>
 </div>

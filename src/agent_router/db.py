@@ -299,6 +299,85 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_compress_items_created ON compress_items(created_at);
         """,
     ),
+    (
+        11,
+        """
+        -- T18 自动化：定时/事件任务、运行历史、任务模板
+        CREATE TABLE IF NOT EXISTS automation_jobs (
+            id            TEXT PRIMARY KEY,
+            name          TEXT NOT NULL DEFAULT '',
+            project_dir   TEXT NOT NULL DEFAULT '',
+            prompt        TEXT NOT NULL DEFAULT '',
+            cli           TEXT NOT NULL DEFAULT 'claude',
+            voice_level   TEXT NOT NULL DEFAULT 'normal',
+            mode          TEXT NOT NULL DEFAULT 'readonly',
+            trigger_type  TEXT NOT NULL DEFAULT 'schedule',
+            event_type    TEXT NOT NULL DEFAULT '',
+            rule          TEXT NOT NULL DEFAULT '',
+            event_config  TEXT NOT NULL DEFAULT '{}',
+            hook_token    TEXT NOT NULL DEFAULT '',
+            use_memory    INTEGER NOT NULL DEFAULT 1,
+            enabled       INTEGER NOT NULL DEFAULT 1,
+            last_run_at   INTEGER,
+            next_run_at   INTEGER,
+            last_status   TEXT NOT NULL DEFAULT '',
+            last_result   TEXT NOT NULL DEFAULT '',
+            created_at    INTEGER NOT NULL,
+            updated_at    INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_automation_jobs_enabled ON automation_jobs(enabled, trigger_type);
+
+        CREATE TABLE IF NOT EXISTS automation_runs (
+            id             TEXT PRIMARY KEY,
+            job_id         TEXT NOT NULL REFERENCES automation_jobs(id) ON DELETE CASCADE,
+            task_id        TEXT NOT NULL DEFAULT '',
+            session_id     TEXT NOT NULL DEFAULT '',
+            trigger        TEXT NOT NULL DEFAULT '',
+            status         TEXT NOT NULL DEFAULT 'running',
+            scheduled_for  INTEGER,
+            event_key      TEXT NOT NULL DEFAULT '',
+            result         TEXT NOT NULL DEFAULT '',
+            error          TEXT NOT NULL DEFAULT '',
+            started_at     INTEGER NOT NULL,
+            finished_at    INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_automation_runs_job ON automation_runs(job_id, started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_automation_runs_started ON automation_runs(started_at DESC);
+
+        CREATE TABLE IF NOT EXISTS automation_templates (
+            id           TEXT PRIMARY KEY,
+            name         TEXT NOT NULL DEFAULT '',
+            description  TEXT NOT NULL DEFAULT '',
+            project_dir  TEXT NOT NULL DEFAULT '',
+            prompt       TEXT NOT NULL DEFAULT '',
+            cli          TEXT NOT NULL DEFAULT 'claude',
+            voice_level  TEXT NOT NULL DEFAULT 'normal',
+            mode         TEXT NOT NULL DEFAULT 'readonly',
+            use_memory   INTEGER NOT NULL DEFAULT 1,
+            enabled      INTEGER NOT NULL DEFAULT 1,
+            run_count    INTEGER NOT NULL DEFAULT 0,
+            created_at   INTEGER NOT NULL,
+            updated_at   INTEGER NOT NULL
+        );
+
+        -- 预置 3 个中文模板（只在迁移时种一次，删掉后不会再自动加回来）
+        INSERT OR IGNORE INTO automation_templates
+            (id, name, description, project_dir, prompt, cli, voice_level, mode, use_memory, enabled, run_count, created_at, updated_at)
+        VALUES
+            ('tpl_todo', '逐步检查待办',
+             '逐项检查项目里的待办事项，列出未完成项和下一步',
+             '', '请逐步检查这个项目里的待办事项：先列出所有 TODO、FIXME 和未完成清单，再逐项说明当前状态和建议的下一步。',
+             'claude', 'normal', 'readonly', 1, 1, 0, 0, 0),
+            ('tpl_tests', '跑一遍测试并总结失败',
+             '跑一遍项目测试，把失败用例和报错原因逐条总结出来',
+             '', '请跑一遍项目的测试，把失败的用例和报错原因逐条总结出来，并给出修复建议。',
+             'claude', 'normal', 'readonly', 1, 1, 0, 0, 0),
+            ('tpl_changes', '整理今天改动说明',
+             '整理今天的改动，按文件归类写中文说明',
+             '', '请整理今天这个项目里的改动，按文件归类，用中文写一份简明的改动说明。',
+             'claude', 'normal', 'readonly', 1, 1, 0, 0, 0);
+        """,
+    ),
 ]
 
 # T15：压缩原文限制

@@ -1222,6 +1222,15 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 on_finish(final_task)
             except Exception:
                 pass
+
+        # T18：任务完成 / 失败事件触发自动化规则（放在 on_finish 之后，不拖慢现有消息回填）
+        if final_task is not None:
+            try:
+                from . import automation as _automation
+
+                _automation.on_task_finished_safe(db_path, final_task)
+            except Exception:
+                pass
     finally:
         _unregister_handle(handle)
         _dispatch()

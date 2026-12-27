@@ -79,6 +79,22 @@ T17 代码地图接口：
   GET    /api/map/search?q=<关键词>&id=      搜符号或文件名
   GET    /api/map/report?id=<map_id>         取 report.md 中文报告
   POST   /api/map/query                      查图 {"symbol"|"path"|"explain", "id"?}
+
+T18 自动化接口：
+  GET    /api/automation/jobs                自动化任务列表
+  POST   /api/automation/jobs                新建/修改自动化任务（定时或事件触发）
+  POST   /api/automation/jobs/toggle         启用/停用 {"id","enabled"}
+  DELETE /api/automation/jobs?id=<id>        删除自动化任务
+  POST   /api/automation/run                 立即运行一次 {"id"}（不影响下次定时）
+  GET    /api/automation/runs?job_id=<id>    运行历史（成功/失败/错过）
+  POST   /api/automation/test-cron           预览规则接下来 5 次运行时间 {"rule"}
+  POST   /api/hooks/<id>                     外部 webhook 触发（带令牌，错令牌 401）
+  GET    /api/templates                      任务模板列表
+  POST   /api/templates                      新建/修改任务模板
+  DELETE /api/templates?id=<id>              删除任务模板
+  POST   /api/templates/run                  从模板一键起任务 {"id"}
+  GET    /api/memory?scope=&project_dir=     读记忆文件（全局或项目）
+  POST   /api/memory                         保存/清空记忆文件 {"scope","project_dir","text"}
 """
 
 from __future__ import annotations
@@ -89,13 +105,16 @@ import json
 import logging
 import mimetypes
 import re
+import secrets
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
+from . import automation
 from . import codemap
 from . import compress
 from . import config as cfgmod
@@ -123,6 +142,7 @@ _ATTACHMENTS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/attachm
 _SESSION_TASKS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/tasks$")
 _TASK_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})$")
 _TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retry)$")
+_HOOK_PATH_RE = re.compile(r"^/api/hooks/([A-Za-z0-9_-]{1,64})$")
 _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
 
 _MIME_TYPES = {
@@ -427,6 +447,7 @@ def post_chat_message_flow(
     remote_host_id: str = "",
     remote_dir: str = "",
     remote_command: str = "",
+    extra_on_finish=None,
 ) -> dict:
     """桌面和手机共用的发消息流程：写用户消息 → 建任务 → 占位回复 → 后台起 CLI。
 
@@ -499,10 +520,21 @@ def post_chat_message_flow(
     finally:
         conn.close()
 
+    message_finalizer = make_message_finalizer(db_path, assistant_mid)
+    if extra_on_finish is not None:
+        def _combined_finalizer(task: dict) -> None:
+            message_finalizer(task)
+            try:
+                extra_on_finish(task)
+            except Exception:
+                pass
+        on_finish = _combined_finalizer
+    else:
+        on_finish = message_finalizer
     executor.launch_task(
         db_path,
         tid,
-        on_finish=make_message_finalizer(db_path, assistant_mid),
+        on_finish=on_finish,
     )
     return {
         "messages": messages,
@@ -875,6 +907,23 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._map_report()
             return
 
+        # ---------- T18 自动化 ----------
+        if path == "/api/automation/jobs":
+            self._automation_list_jobs()
+            return
+
+        if path == "/api/automation/runs":
+            self._automation_list_runs()
+            return
+
+        if path == "/api/templates":
+            self._templates_list()
+            return
+
+        if path == "/api/memory":
+            self._memory_get()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -1059,6 +1108,41 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/map/query" and method == "POST":
             self._map_query_post()
+            return
+
+        # ---------- T18 自动化 ----------
+        if path == "/api/automation/jobs":
+            if method == "POST":
+                self._automation_save_job()
+                return
+            if method == "DELETE":
+                self._automation_delete_job()
+                return
+        if path == "/api/automation/jobs/toggle" and method == "POST":
+            self._automation_toggle_job()
+            return
+        if path == "/api/automation/run" and method == "POST":
+            self._automation_run_now()
+            return
+        if path == "/api/automation/test-cron" and method == "POST":
+            self._automation_test_cron()
+            return
+        if path == "/api/templates":
+            if method == "POST":
+                self._templates_save()
+                return
+            if method == "DELETE":
+                self._templates_delete()
+                return
+        if path == "/api/templates/run" and method == "POST":
+            self._templates_run()
+            return
+        if path == "/api/memory" and method == "POST":
+            self._memory_post()
+            return
+        hook_match = _HOOK_PATH_RE.match(path)
+        if hook_match and method == "POST":
+            self._automation_hook(hook_match.group(1))
             return
 
         self._api_error(404, "接口不存在")
@@ -3496,6 +3580,558 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         result.setdefault("ok", True)
         self._send_json(result)
 
+    # ---------- T18 自动化 ----------
+
+    def _automation_list_jobs(self) -> None:
+        conn = self._connect()
+        try:
+            jobs = [automation.public_job(j) for j in automation.list_jobs(conn)]
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "jobs": jobs})
+
+    def _automation_save_job(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        job_id = data.get("id")
+        if job_id is not None and not isinstance(job_id, str):
+            self._api_error(400, "任务编号必须是字符串")
+            return
+        job_id = (job_id or "").strip()
+
+        conn = self._connect()
+        try:
+            existing = automation.get_job(conn, job_id) if job_id else None
+            if job_id and not existing:
+                self._api_error(404, "自动化任务不存在")
+                return
+
+            def pick(key, default):
+                if key in data:
+                    return data.get(key)
+                return default
+
+            def as_text(value, label: str) -> str:
+                if value is None:
+                    return ""
+                if not isinstance(value, str):
+                    raise automation.AutomationError(f"{label}必须是字符串")
+                return value.strip()
+
+            name_value = pick("name", existing.get("name") if existing else "")
+            prompt_value = pick("prompt", existing.get("prompt") if existing else "")
+            if "project_dir" in data:
+                project_dir = data.get("project_dir")
+            elif "dir" in data and not (existing and existing.get("trigger_type") == "event"):
+                project_dir = data.get("dir")
+            else:
+                project_dir = existing.get("project_dir") if existing else ""
+            cli_value = pick("cli", existing.get("cli") if existing else "claude")
+            voice_value = pick(
+                "voice_level",
+                pick("voice", pick("level", existing.get("voice_level") if existing else "normal")),
+            )
+            mode_value = pick("mode", existing.get("mode") if existing else "readonly")
+            use_memory = (
+                _truthy_flag(data.get("use_memory", data.get("memory")))
+                if ("use_memory" in data or "memory" in data)
+                else (existing.get("use_memory") if existing else True)
+            )
+            enabled = (
+                _truthy_flag(data.get("enabled"))
+                if "enabled" in data
+                else (existing.get("enabled") if existing else True)
+            )
+
+            raw_trigger = data.get("trigger_type")
+            if raw_trigger is None:
+                if existing:
+                    trigger_type = existing.get("trigger_type") or "schedule"
+                elif str(data.get("event_type") or "").strip():
+                    trigger_type = "event"
+                else:
+                    trigger_type = "schedule"
+            else:
+                trigger_type = as_text(raw_trigger, "触发方式").lower()
+
+            if "event_type" in data:
+                event_type = as_text(data.get("event_type"), "事件类型").lower()
+            else:
+                event_type = (existing.get("event_type") or "") if existing else ""
+            if trigger_type == "webhook":
+                trigger_type = "event"
+                event_type = "webhook"
+            if trigger_type == "schedule":
+                event_type = ""
+
+            rule_value = pick("rule", existing.get("rule") if existing else "")
+            if "rule" not in data:
+                if "trigger_rule" in data:
+                    rule_value = data.get("trigger_rule")
+                elif "cron" in data:
+                    rule_value = data.get("cron")
+            if rule_value is not None and not isinstance(rule_value, str):
+                raise automation.AutomationError("触发规则必须是字符串")
+            rule_value = (rule_value or "").strip()
+
+            cfg = dict((existing or {}).get("event_config") or {})
+            if "watch_dir" in data:
+                cfg["dir"] = as_text(data.get("watch_dir"), "监控目录")
+            if "extensions" in data:
+                cfg["extensions"] = data.get("extensions")
+            if "debounce_seconds" in data:
+                cfg["debounce_seconds"] = data.get("debounce_seconds")
+
+            if "hook_token" in data:
+                token_value = as_text(data.get("hook_token"), "webhook 令牌")
+            elif "token" in data:
+                token_value = as_text(data.get("token"), "webhook 令牌")
+            else:
+                token_value = (existing.get("hook_token") or "") if existing else ""
+            if trigger_type == "event" and event_type == "webhook" and not token_value:
+                token_value = secrets.token_urlsafe(18)
+
+            name_text = as_text(name_value, "任务名称")
+            prompt_text = as_text(prompt_value, "提示词")
+            project_text = as_text(project_dir, "项目目录")
+            cli_text = as_text(cli_value, "CLI") or "claude"
+            mode_text = as_text(mode_value, "权限模式") or "readonly"
+            voice_text = as_text(voice_value, "说话档位") or "normal"
+
+            if existing:
+                update_fields = {
+                    "name": name_text,
+                    "prompt": prompt_text,
+                    "project_dir": project_text,
+                    "cli": cli_text,
+                    "voice_level": voice_text,
+                    "mode": mode_text,
+                    "trigger_type": trigger_type,
+                    "event_type": event_type,
+                    "rule": rule_value,
+                    "event_config": cfg,
+                    "hook_token": token_value,
+                    "use_memory": bool(use_memory),
+                    "enabled": bool(enabled),
+                }
+                if trigger_type != "schedule":
+                    update_fields["next_run_at"] = None
+                automation.update_job(conn, job_id, **update_fields)
+                job = automation.get_job(conn, job_id)
+                status = 200
+            else:
+                job_id = automation.create_job(
+                    conn,
+                    name=name_text,
+                    prompt=prompt_text,
+                    project_dir=project_text,
+                    cli=cli_text,
+                    voice_level=voice_text,
+                    mode=mode_text,
+                    trigger_type=trigger_type,
+                    event_type=event_type,
+                    rule=rule_value,
+                    event_config=cfg,
+                    hook_token=token_value,
+                    use_memory=bool(use_memory),
+                    enabled=bool(enabled),
+                )
+                job = automation.get_job(conn, job_id)
+                status = 201
+        except (automation.AutomationError, automation.RuleError, ValueError) as exc:
+            self._api_error(400, str(exc))
+            return
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "job": automation.public_job(job)}, status=status)
+
+    def _automation_delete_job(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        job_id = ((query.get("id") or [""])[0] or "").strip()
+        if not job_id:
+            self._api_error(400, "缺少 id 参数")
+            return
+        if len(job_id) > 64 or "\x00" in job_id:
+            self._api_error(400, "id 不合法")
+            return
+        conn = self._connect()
+        try:
+            ok = automation.delete_job(conn, job_id)
+        finally:
+            conn.close()
+        if not ok:
+            self._api_error(404, "自动化任务不存在")
+            return
+        self._send_json({"ok": True})
+
+    def _automation_toggle_job(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        job_id = data.get("id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            self._api_error(400, "缺少任务编号 id")
+            return
+        job_id = job_id.strip()
+        if len(job_id) > 64 or "\x00" in job_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        if "enabled" not in data:
+            self._api_error(400, "缺少 enabled 参数")
+            return
+        enabled = _truthy_flag(data.get("enabled"))
+        conn = self._connect()
+        try:
+            job = automation.toggle_job(conn, job_id, enabled)
+        finally:
+            conn.close()
+        if not job:
+            self._api_error(404, "自动化任务不存在")
+            return
+        self._send_json({"ok": True, "job": automation.public_job(job)})
+
+    def _automation_run_now(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        job_id = data.get("id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            self._api_error(400, "缺少任务编号 id")
+            return
+        job_id = job_id.strip()
+        if len(job_id) > 64 or "\x00" in job_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        conn = self._connect()
+        try:
+            if not automation.get_job(conn, job_id):
+                self._api_error(404, "自动化任务不存在")
+                return
+        finally:
+            conn.close()
+        res = automation.run_job(self._db_path(), job_id, trigger="manual")
+        if res.get("error"):
+            self._api_error(400, "立即运行失败：" + str(res.get("error")))
+            return
+        conn = self._connect()
+        try:
+            run = automation.get_run(conn, res.get("run_id") or "")
+        finally:
+            conn.close()
+        payload = {
+            "ok": True,
+            "run_id": res.get("run_id") or "",
+            "task_id": res.get("task_id") or "",
+            "session_id": res.get("session_id") or "",
+        }
+        if run:
+            payload["run"] = automation.public_run(run)
+        self._send_json(payload)
+
+    def _automation_list_runs(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        job_id = ((query.get("job_id") or [""])[0] or "").strip()
+        if job_id and (len(job_id) > 64 or "\x00" in job_id):
+            self._api_error(400, "job_id 不合法")
+            return
+        conn = self._connect()
+        try:
+            runs = [
+                automation.public_run(r)
+                for r in automation.list_runs(conn, job_id or None)
+            ]
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "runs": runs})
+
+    def _automation_test_cron(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        rule = data.get("rule")
+        if not isinstance(rule, str) or not rule.strip():
+            self._api_error(400, "触发规则不能为空")
+            return
+        rule = rule.strip()
+        if len(rule) > 200:
+            self._api_error(400, "触发规则太长")
+            return
+        try:
+            parsed = automation.parse_rule(rule)
+            times = automation.next_runs(parsed, after=datetime.now(), count=5)
+        except automation.RuleError as exc:
+            self._api_error(400, str(exc))
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "rule": rule,
+                "next_runs": [automation.format_dt(t) for t in times],
+                "next_run_times": [automation.format_dt(t) for t in times],
+            }
+        )
+
+    def _templates_list(self) -> None:
+        conn = self._connect()
+        try:
+            templates = [
+                automation.public_template(t) for t in automation.list_templates(conn)
+            ]
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "templates": templates})
+
+    def _templates_save(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        tpl_id = data.get("id")
+        if tpl_id is not None and not isinstance(tpl_id, str):
+            self._api_error(400, "模板编号必须是字符串")
+            return
+        tpl_id = (tpl_id or "").strip()
+
+        def as_text(value, label: str) -> str:
+            if value is None:
+                return ""
+            if not isinstance(value, str):
+                raise automation.AutomationError(f"{label}必须是字符串")
+            return value.strip()
+
+        conn = self._connect()
+        try:
+            existing = automation.get_template(conn, tpl_id) if tpl_id else None
+            if tpl_id and not existing:
+                self._api_error(404, "模板不存在")
+                return
+
+            def pick(key, default):
+                if key in data:
+                    return data.get(key)
+                return default
+
+            name_value = as_text(
+                pick("name", existing.get("name") if existing else ""), "模板名称"
+            )
+            prompt_value = as_text(
+                pick("prompt", existing.get("prompt") if existing else ""), "模板提示词"
+            )
+            description = as_text(
+                pick("description", existing.get("description") if existing else ""),
+                "模板说明",
+            )
+            project_dir = as_text(
+                pick("project_dir", existing.get("project_dir") if existing else ""),
+                "项目目录",
+            )
+            cli_value = as_text(
+                pick("cli", existing.get("cli") if existing else "claude"), "CLI"
+            ) or "claude"
+            voice_value = as_text(
+                pick(
+                    "voice_level",
+                    pick("level", existing.get("voice_level") if existing else "normal"),
+                ),
+                "说话档位",
+            ) or "normal"
+            mode_value = as_text(
+                pick("mode", existing.get("mode") if existing else "readonly"), "权限模式"
+            ) or "readonly"
+            use_memory = (
+                _truthy_flag(data.get("use_memory"))
+                if "use_memory" in data
+                else (existing.get("use_memory") if existing else True)
+            )
+            enabled = (
+                _truthy_flag(data.get("enabled"))
+                if "enabled" in data
+                else (existing.get("enabled") if existing else True)
+            )
+            if existing:
+                automation.update_template(
+                    conn,
+                    tpl_id,
+                    name=name_value,
+                    description=description,
+                    project_dir=project_dir,
+                    prompt=prompt_value,
+                    cli=cli_value,
+                    voice_level=voice_value,
+                    mode=mode_value,
+                    use_memory=bool(use_memory),
+                    enabled=bool(enabled),
+                )
+                tpl = automation.get_template(conn, tpl_id)
+                status = 200
+            else:
+                tpl_id = automation.create_template(
+                    conn,
+                    name=name_value,
+                    description=description,
+                    project_dir=project_dir,
+                    prompt=prompt_value,
+                    cli=cli_value,
+                    voice_level=voice_value,
+                    mode=mode_value,
+                    use_memory=bool(use_memory),
+                    enabled=bool(enabled),
+                )
+                tpl = automation.get_template(conn, tpl_id)
+                status = 201
+        except (automation.AutomationError, ValueError) as exc:
+            self._api_error(400, str(exc))
+            return
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "template": automation.public_template(tpl)}, status=status)
+
+    def _templates_delete(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        tpl_id = ((query.get("id") or [""])[0] or "").strip()
+        if not tpl_id:
+            self._api_error(400, "缺少 id 参数")
+            return
+        if len(tpl_id) > 64 or "\x00" in tpl_id:
+            self._api_error(400, "id 不合法")
+            return
+        conn = self._connect()
+        try:
+            ok = automation.delete_template(conn, tpl_id)
+        finally:
+            conn.close()
+        if not ok:
+            self._api_error(404, "模板不存在")
+            return
+        self._send_json({"ok": True})
+
+    def _templates_run(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        tpl_id = data.get("id")
+        if not isinstance(tpl_id, str) or not tpl_id.strip():
+            self._api_error(400, "缺少模板编号 id")
+            return
+        tpl_id = tpl_id.strip()
+        if len(tpl_id) > 64 or "\x00" in tpl_id:
+            self._api_error(400, "模板编号不合法")
+            return
+        project_dir = None
+        if "project_dir" in data:
+            value = data.get("project_dir")
+            if value is not None and not isinstance(value, str):
+                self._api_error(400, "项目目录必须是字符串")
+                return
+            project_dir = (value or "").strip()
+        elif "dir" in data:
+            value = data.get("dir")
+            if value is not None and not isinstance(value, str):
+                self._api_error(400, "目录必须是字符串")
+                return
+            project_dir = (value or "").strip()
+        cli_value = data.get("cli")
+        if cli_value is not None and not isinstance(cli_value, str):
+            self._api_error(400, "CLI 必须是字符串")
+            return
+        voice_value = data.get("voice_level", data.get("level"))
+        if voice_value is not None and not isinstance(voice_value, str):
+            self._api_error(400, "说话档位必须是字符串")
+            return
+        try:
+            res = automation.run_template(
+                self._db_path(),
+                tpl_id,
+                project_dir=project_dir,
+                cli=cli_value,
+                voice_level=voice_value,
+            )
+        except automation.AutomationError as exc:
+            status = 404 if "不存在" in str(exc) else 400
+            self._api_error(status, str(exc))
+            return
+        self._send_json({"ok": True, **res})
+
+    def _memory_get(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        scope = ((query.get("scope") or ["global"])[0] or "global").strip().lower()
+        if scope in ("全局", "all"):
+            scope = "global"
+        elif scope == "项目":
+            scope = "project"
+        project_dir = ((query.get("project_dir") or [""])[0] or "").strip()
+        if scope not in ("global", "project"):
+            self._api_error(400, "记忆范围只能是 global 或 project")
+            return
+        if scope == "project" and not project_dir:
+            self._api_error(400, "项目记忆需要先填项目目录")
+            return
+        try:
+            info = automation.memory_info(scope, project_dir)
+        except automation.AutomationError as exc:
+            self._api_error(400, str(exc))
+            return
+        self._send_json({"ok": True, **info})
+
+    def _memory_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        scope_raw = data.get("scope", "global")
+        if scope_raw is None:
+            scope_raw = "global"
+        if not isinstance(scope_raw, str):
+            self._api_error(400, "记忆范围必须是字符串")
+            return
+        scope = scope_raw.strip().lower()
+        if scope in ("全局", "all"):
+            scope = "global"
+        elif scope == "项目":
+            scope = "project"
+        if scope not in ("global", "project"):
+            self._api_error(400, "记忆范围只能是 global 或 project")
+            return
+        project_raw = data.get("project_dir", "")
+        if project_raw is None:
+            project_raw = ""
+        if not isinstance(project_raw, str):
+            self._api_error(400, "项目目录必须是字符串")
+            return
+        project_dir = project_raw.strip()
+        if scope == "project" and not project_dir:
+            self._api_error(400, "项目记忆需要先填项目目录")
+            return
+        if "text" not in data:
+            self._api_error(400, "缺少 text 参数")
+            return
+        text = data.get("text")
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
+            self._api_error(400, "记忆内容必须是字符串")
+            return
+        try:
+            info = automation.save_memory(scope, project_dir, text)
+        except automation.AutomationError as exc:
+            self._api_error(400, str(exc))
+            return
+        self._send_json({"ok": True, **info})
+
+    def _automation_hook(self, job_id: str) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        body = self._read_json(self._json_body_limit(), allow_empty=True)
+        if body is None:
+            return
+        token = body.get("token")
+        if not isinstance(token, str) or not token:
+            token = self.headers.get("X-Hook-Token") or ((query.get("token") or [""])[0] or "")
+        try:
+            res = automation.trigger_webhook(self._db_path(), job_id, token)
+        except automation.WebhookError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        self._send_json(res)
+
     def _read_body(self, limit: int) -> bytes | None:
         if self.headers.get("Transfer-Encoding"):
             self._api_error(400, "不支持分块传输")
@@ -3634,6 +4270,7 @@ class UIServer(ThreadingHTTPServer):
         db_path: Path | str | None = None,
         attachments_dir: Path | str | None = None,
         mobile_port: int | None = None,
+        scheduler_tick_seconds: float = automation.SCHEDULER_TICK_SECONDS,
     ) -> None:
         root = Path(web_root)
         if not root.is_dir():
@@ -3657,6 +4294,11 @@ class UIServer(ThreadingHTTPServer):
         self.map_lock = threading.Lock()
         self.map_seq = 0
         super().__init__(server_address, handler_cls)
+        # T18：自动化调度器（后台线程每 15 秒 tick 一次；测试可调快）
+        self.automation_scheduler = automation.Scheduler(
+            self.db_path, tick_seconds=scheduler_tick_seconds
+        )
+        self.automation_scheduler.start()
 
     @property
     def notification_transport(self):
@@ -3678,6 +4320,12 @@ class UIServer(ThreadingHTTPServer):
         remote_hosts.set_runner(value)
 
     def server_close(self) -> None:
+        scheduler = getattr(self, "automation_scheduler", None)
+        if scheduler is not None:
+            try:
+                scheduler.stop()
+            except Exception:
+                pass
         # 主服务关闭时顺手把手机入口停掉（线程级，不重启进程）
         manager = getattr(self, "mobile_manager", None)
         if manager is not None and manager.is_running():
@@ -3699,6 +4347,7 @@ def create_server(
     db_path: Path | str | None = None,
     attachments_dir: Path | str | None = None,
     mobile_port: int | None = None,
+    scheduler_tick_seconds: float = automation.SCHEDULER_TICK_SECONDS,
 ) -> UIServer:
     """创建界面服务；port 传 0 时由系统随机分配端口（测试用）。"""
     # 安全要求：只监听本机回环地址
@@ -3712,4 +4361,5 @@ def create_server(
         db_path=db_path,
         attachments_dir=attachments_dir,
         mobile_port=mobile_port,
+        scheduler_tick_seconds=scheduler_tick_seconds,
     )
