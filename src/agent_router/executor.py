@@ -13,15 +13,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import compress
+from . import agents, clis, compress
 from . import config as cfgmod
-from . import db, notifications, remote_hosts, runner, safety, voice, workspace
+from . import db, notifications, providers, remote_hosts, runner, safety, voice, workspace
 
 # 权限模式：对外接受中文或英文，内部统一成这两个值
 MODE_READONLY = "readonly"
@@ -274,8 +275,24 @@ def build_command(
     Claude Code 固定带 stream-json 参数；只读和放开通过权限参数区分。
     continue_=True 时给 Claude Code 加 --continue，接着同一个 CLI 会话跑。
     其它 CLI 只给 `-p <任务>`，当纯文本兜底。
+    T30：hermes 一次性调用用 `-z <任务>`。
     """
     normalized = normalize_mode(mode)
+    raw_cli = (cli or "").strip()
+    if raw_cli.lower() == "hermes" or Path(raw_cli).stem.lower() == "hermes":
+        if raw_cli.lower() == "hermes":
+            try:
+                spec = clis.get_cli("hermes")
+            except clis.CliError as exc:
+                raise ExecutorError(str(exc)) from exc
+            resolved = clis.find_executable(spec)
+            if not resolved:
+                raise ExecutorError(
+                    "没找到命令行工具「hermes」。本机没装 Hermes Agent，请先安装或检查 PATH。"
+                )
+        else:
+            resolved = resolve_cli(raw_cli)
+        return _executable_prefix(resolved) + ["-z", prompt], False
     resolved = resolve_cli(cli)
     prefix = _executable_prefix(resolved)
     if is_claude_cli(cli, resolved):
@@ -292,6 +309,36 @@ def build_command(
     if continue_:
         return prefix + ["-p", prompt, "--continue"], False
     return prefix + ["-p", prompt], False
+
+
+def build_agent_command(
+    agent: dict,
+    prompt: str,
+    mode: str = MODE_READONLY,
+    *,
+    continue_: bool = False,
+) -> tuple[list[str], bool, bool]:
+    """按智能体配置拼命令，返回 (argv, 是否 stream-json, 是否自定义命令从 stdin 读提示词)。
+
+    内置 CLI（claude/qwen/codex/opencode/hermes）沿用 build_command 的逻辑；
+    custom 按 shlex 拆 agent.command，提示词从 stdin 写入，stdout 当回复。
+    """
+    cli = str((agent or {}).get("cli") or "").strip().lower()
+    if cli == agents.CUSTOM_CLI_ID:
+        command = str((agent or {}).get("command") or "").strip()
+        if not command:
+            raise ExecutorError("自定义智能体没有填写命令（command）")
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            raise ExecutorError(f"自定义命令格式不对：{exc}") from exc
+        if not argv:
+            raise ExecutorError("自定义智能体没有填写命令（command）")
+        return argv, False, True
+    if not cli:
+        raise ExecutorError("智能体没有配置命令行工具（cli）")
+    argv, is_stream = build_command(cli, prompt, mode, continue_=continue_)
+    return argv, is_stream, False
 
 
 def translate_tool(name: str, tool_input) -> tuple[str, str]:
@@ -587,33 +634,129 @@ def _load_timeout(timeout) -> float:
     return DEFAULT_TIMEOUT_SECONDS
 
 
-def _task_env(task_id: str = "", db_path=None) -> dict | None:
+def _task_agent(task: dict | None) -> dict | None:
+    """按 task.agent_id 找对应智能体；找不到返回 None（走老路径）。"""
+    if not isinstance(task, dict):
+        return None
+    agent_id = str(task.get("agent_id") or "").strip()
+    if not agent_id:
+        return None
+    try:
+        cfg = cfgmod.load_config()
+        return agents.find_agent(cfg, agent_id)
+    except Exception:
+        return None
+
+
+def _agent_provider_info(cfg: dict, agent: dict) -> dict:
+    """按智能体的 provider/base_url/model 拼出 runner.build_env 需要的供应商信息。"""
+    pcfg = cfg.get("provider") if isinstance(cfg.get("provider"), dict) else {}
+    entries = pcfg.get("providers") if isinstance(pcfg.get("providers"), dict) else {}
+    pid = str(agent.get("provider_id") or "").strip()
+    if pid:
+        try:
+            pid = providers.canonical_provider_id(pid)
+        except Exception:
+            pass
+    entry = entries.get(pid) if isinstance(entries.get(pid), dict) else {}
+    preset = providers.PRESETS.get(pid)
+    info = dict(entry)
+    if preset is not None:
+        info.setdefault("label", preset.name)
+        info.setdefault("kind", preset.protocol)
+        info.setdefault("base_url", preset.base_url)
+        info.setdefault("model", preset.default_model)
+    info.setdefault("kind", "anthropic")
+    # 智能体自己填的地址/模型覆盖供应商默认值
+    base_url = str(agent.get("base_url") or "").strip()
+    if base_url:
+        info["base_url"] = base_url
+    model = str(agent.get("model") or "").strip()
+    if model:
+        info["model"] = model
+    return info
+
+
+def _agent_api_key(agent: dict, provider_entry: dict | None) -> str:
+    """智能体自己的 Key 优先，没有就回退原来按供应商存的 Key（含老配置内联 Key）。"""
+    agent_id = str(agent.get("id") or "").strip()
+    if agent_id:
+        try:
+            key = (providers.get_agent_key(agent_id) or "").strip()
+        except Exception:
+            key = ""
+        if key:
+            return key
+    entry = provider_entry if isinstance(provider_entry, dict) else {}
+    inline = (entry.get("api_key") or "").strip()
+    if inline:
+        return inline
+    pid = str(agent.get("provider_id") or "").strip()
+    if pid:
+        try:
+            return (providers.get_api_key(pid) or "").strip()
+        except Exception:
+            return ""
+    return ""
+
+
+def _task_env(task=None, db_path=None) -> dict | None:
     """默认供应商填了 Key 就按它组装环境变量，否则沿用当前环境（官方登录态）。
 
+    T30：task.agent_id 有对应智能体时，用该智能体的 provider/base_url/model 和
+    agent key（没有 agent key 就回退原来按供应商存的 key）；没有 agent 走老路径。
     T15：压缩开启时把垫片目录前置到 PATH、把 SHELL 指到垫片，
     CLI 的 shell 工具输出就会先压短再进模型上下文；垫片出问题不影响任务。
     """
     env: dict | None = None
+    task_id = ""
+    task_dict: dict | None = None
     try:
-        cfg = cfgmod.load_config()
-        provider_id = cfg.get("provider", {}).get("default", "")
-        info = cfg.get("provider", {}).get("providers", {}).get(provider_id)
-        api_key = ""
-        if isinstance(info, dict):
-            api_key = (info.get("api_key") or "").strip()
-            if not api_key:
-                # 向导把 Key 存在单独的密钥文件里，配置里的 api_key 是空的；这里要兜住，
-                # 不然任务起来时没有 ANTHROPIC_AUTH_TOKEN，claude 只会回「Not logged in」
+        if isinstance(task, dict):
+            task_dict = task
+            task_id = str(task.get("id") or "")
+        elif isinstance(task, str) and task:
+            task_id = task
+            # 兼容老的 _task_env(task_id, db_path) 调用，能查到任务就按 agent_id 走
+            try:
+                conn = db.connect(db_path) if db_path else db.connect()
                 try:
-                    from . import providers as provmod
-
-                    api_key = (provmod.get_api_key(provider_id) or "").strip()
-                except Exception:
-                    api_key = ""
-        if isinstance(info, dict) and api_key:
-            info = dict(info)
-            info["api_key"] = api_key
+                    task_dict = db.get_task(conn, task)
+                finally:
+                    conn.close()
+            except Exception:
+                task_dict = None
+        elif task is None:
+            task_id = ""
+        cfg = cfgmod.load_config()
+        agent = None
+        if task_dict is not None:
+            agent = _task_agent(task_dict)
+        if agent is not None:
+            info = _agent_provider_info(cfg, agent)
+            pcfg = cfg.get("provider") if isinstance(cfg.get("provider"), dict) else {}
+            entries = pcfg.get("providers") if isinstance(pcfg.get("providers"), dict) else {}
+            pid = str(agent.get("provider_id") or "").strip()
+            provider_entry = entries.get(pid)
+            info["api_key"] = _agent_api_key(agent, provider_entry)
             env = runner.build_env(info)
+        else:
+            provider_id = cfg.get("provider", {}).get("default", "")
+            info = cfg.get("provider", {}).get("providers", {}).get(provider_id)
+            api_key = ""
+            if isinstance(info, dict):
+                api_key = (info.get("api_key") or "").strip()
+                if not api_key:
+                    # 向导把 Key 存在单独的密钥文件里，配置里的 api_key 是空的；这里要兜住，
+                    # 不然任务起来时没有 ANTHROPIC_AUTH_TOKEN，claude 只会回「Not logged in」
+                    try:
+                        api_key = (providers.get_api_key(provider_id) or "").strip()
+                    except Exception:
+                        api_key = ""
+            if isinstance(info, dict) and api_key:
+                info = dict(info)
+                info["api_key"] = api_key
+                env = runner.build_env(info)
     except Exception:
         env = None
     try:
@@ -657,6 +800,7 @@ def prepare_task(
     base_dir: str | None = None,
     remote_host_id: str = "",
     remote_dir: str = "",
+    agent_id: str = "",
 ) -> str:
     """只建任务记录（queued），不启动线程；返回新任务 id。"""
     normalized = normalize_mode(mode)
@@ -678,6 +822,7 @@ def prepare_task(
             mode=normalized,
             remote_host_id=remote_host_id,
             remote_dir=remote_dir,
+            agent_id=agent_id,
         )
     finally:
         conn.close()
@@ -761,6 +906,7 @@ def start_task(
     base_dir: str | None = None,
     remote_host_id: str = "",
     remote_dir: str = "",
+    agent_id: str = "",
 ) -> str:
     """建任务并交给调度器，返回任务 id。"""
     tid = prepare_task(
@@ -775,6 +921,7 @@ def start_task(
         meta=meta,
         remote_host_id=remote_host_id,
         remote_dir=remote_dir,
+        agent_id=agent_id,
     )
     launch_task(db_path, tid, timeout=timeout, on_finish=on_finish)
     return tid
@@ -798,6 +945,10 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         cli = task.get("cli") or "claude"
         mode = task.get("mode") or MODE_READONLY
         task_meta = dict(task.get("meta") or {})
+        # T30：按任务所属智能体选 CLI（显式传了 cli 的老调用保持原样）
+        task_agent = None if task_meta.get("explicit_cli") else _task_agent(task)
+        if task_agent is not None:
+            cli = str(task_agent.get("cli") or cli) or cli
         # T19b：高危命令安全阀——命中破坏性写法且开启确认时，停在「等待确认」
         if not task_meta.get("dangerous_confirmed"):
             command_parts = [prompt]
@@ -997,6 +1148,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
 
         argv = None
         remote_cmd = ""
+        is_custom_cli = False
         if run_allowed:
             if remote_host is not None:
                 try:
@@ -1046,13 +1198,19 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     run_allowed = False
             else:
                 try:
-                    argv, is_stream = build_command(
-                        cli, launch_prompt, mode, continue_=continue_session
-                    )
+                    if task_agent is not None:
+                        argv, is_stream, is_custom_cli = build_agent_command(
+                            task_agent, launch_prompt, mode, continue_=continue_session
+                        )
+                    else:
+                        argv, is_stream = build_command(
+                            cli, launch_prompt, mode, continue_=continue_session
+                        )
                 except Exception as exc:
                     status = "failed"
                     error = str(exc)
                     argv = None
+                    is_custom_cli = False
 
         remote_ran = False
         if argv is not None or (run_allowed and remote_host is not None and remote_cmd):
@@ -1075,14 +1233,18 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                         runner.terminate(proc)
 
                 try:
-                    res = runner.run_process(
-                        argv,
+                    run_kwargs = dict(
                         cwd=actual_workdir,
-                        env=_task_env(task_id, db_path),
+                        env=_task_env(task, db_path),
                         timeout=timeout_seconds,
                         on_line=on_line,
                         on_proc=on_proc,
                     )
+                    if is_custom_cli:
+                        # 自定义命令：提示词从 stdin 写进去，stderr 单独收集做错误尾巴
+                        run_kwargs["stdin_text"] = launch_prompt
+                        run_kwargs["capture_stderr"] = True
+                    res = runner.run_process(argv, **run_kwargs)
                 except Exception as exc:
                     status = "failed"
                     error = f"启动或执行失败：{exc}"
@@ -1146,7 +1308,10 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     status = "done"
                 else:
                     status = "failed"
-                    if parser is not None and parser.is_error:
+                    if is_custom_cli and getattr(res, "stderr", "").strip():
+                        tail = _preview(res.stderr, 300)
+                        error = f"命令退出码 {res.returncode}：{tail}"
+                    elif parser is not None and parser.is_error:
                         error = _preview(parser.final_answer(), 300) or f"任务执行出错（退出码 {res.returncode}）"
                     elif remote_stderr and (
                         res.returncode == 255 or remote_hosts.looks_like_ssh_error(remote_stderr)
@@ -1514,6 +1679,7 @@ def retry_task(
             mode=old.get("mode") or MODE_READONLY,
             remote_host_id=old.get("remote_host_id") or "",
             remote_dir=old.get("remote_dir") or "",
+            agent_id=old.get("agent_id") or "",
         )
     finally:
         conn.close()

@@ -402,6 +402,60 @@ def get_api_key(provider_id: str) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# T30 每个智能体单独的 Key（键名 "agent:" + agent_id，不动原来按供应商存的 Key）
+# ---------------------------------------------------------------------------
+
+AGENT_KEY_PREFIX = "agent:"
+
+
+def _agent_key_name(agent_id: str) -> str:
+    aid = str(agent_id or "").strip()
+    if not aid:
+        raise ProviderError("缺少智能体编号，无法读写 API Key")
+    return f"{AGENT_KEY_PREFIX}{aid}"
+
+
+def get_agent_key(agent_id: str) -> str:
+    """取某个智能体单独的 Key；没有就返回空字符串。"""
+    aid = str(agent_id or "").strip()
+    if not aid:
+        return ""
+    stored = _load_stored_keys()
+    raw = stored.get(_agent_key_name(aid))
+    if not raw:
+        return ""
+    return _decrypt_key(raw)
+
+
+def set_agent_key(agent_id: str, key: str) -> str:
+    """保存某个智能体单独的 API Key（写单独密钥文件），返回打码后的显示文本。"""
+    name = _agent_key_name(agent_id)
+    cleaned = (key or "").strip()
+    if not cleaned:
+        raise ProviderError("API Key 不能为空，请重新输入")
+    stored = _load_stored_keys()
+    stored[name] = _encrypt_key(cleaned)
+    _save_stored_keys(stored)
+    masked = mask_key(cleaned)
+    logger.info("已保存智能体 %s 的 API Key：%s", agent_id, masked)
+    return masked
+
+
+def delete_agent_key(agent_id: str) -> bool:
+    """删除某个智能体的 Key（删除智能体时清理用）；没有这个 Key 返回 False。"""
+    aid = str(agent_id or "").strip()
+    if not aid:
+        return False
+    stored = _load_stored_keys()
+    name = _agent_key_name(aid)
+    if name not in stored:
+        return False
+    stored.pop(name, None)
+    _save_stored_keys(stored)
+    return True
+
+
 def set_provider_key(
     provider_id: str,
     key: str,

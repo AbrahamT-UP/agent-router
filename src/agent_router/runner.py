@@ -39,6 +39,8 @@ class RunResult:
     duration_ms: int = 0
     timed_out: bool = False
     lines: list[str] = field(default_factory=list)
+    # T30 自定义智能体：单独收集的 stderr（默认空）
+    stderr: str = ""
 
 
 def resolve_cli(name: str) -> str | None:
@@ -215,21 +217,32 @@ def run_process(
     timeout: float | None = None,
     on_line=None,
     on_proc=None,
+    stdin_text: str | None = None,
+    capture_stderr: bool = False,
 ) -> RunResult:
     """跑一条命令，收全文；可选逐行回调、拿到进程对象、超时。
 
     on_proc(proc) 在进程刚启动后调用，调用方可以借此保存 Popen，
     之后从别的线程用 runner.terminate(proc) 整组停止。
+
+    T30：stdin_text 不为空时把文字写进子进程 stdin（自定义智能体用）；
+    capture_stderr=True 时把 stderr 单独收集到 RunResult.stderr，不和 stdout 混在一起。
     """
     started = time.monotonic()
     proc = spawn_process(
         argv,
         cwd=cwd,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE if capture_stderr else subprocess.STDOUT,
     )
+    if stdin_text is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
     if on_proc is not None:
         try:
             on_proc(proc)
@@ -237,16 +250,18 @@ def run_process(
             pass  # 回调出问题不能把任务带崩
 
     lines: list[str] = []
+    stderr_lines: list[str] = []
     timed_out = False
 
-    def _reader() -> None:
-        assert proc.stdout is not None
+    def _reader(stream, target: list[str], emit: bool) -> None:
+        if stream is None:
+            return
         try:
-            for raw in proc.stdout:
+            for raw in stream:
                 # 输出按字节读，逐行决定编码，兼容 Windows 的 GBK 输出
                 line = _decode_output_line(raw).rstrip("\r\n")
-                lines.append(line)
-                if on_line:
+                target.append(line)
+                if emit and on_line:
                     try:
                         on_line(line)
                     except Exception:
@@ -254,8 +269,16 @@ def run_process(
         except Exception:
             pass
 
-    reader = threading.Thread(target=_reader, daemon=True)
+    reader = threading.Thread(
+        target=_reader, args=(proc.stdout, lines, True), daemon=True
+    )
     reader.start()
+    err_reader = None
+    if capture_stderr:
+        err_reader = threading.Thread(
+            target=_reader, args=(proc.stderr, stderr_lines, False), daemon=True
+        )
+        err_reader.start()
     try:
         try:
             proc.wait(timeout=timeout)
@@ -265,15 +288,25 @@ def run_process(
     except KeyboardInterrupt:
         terminate(proc)
         reader.join(timeout=2)
+        if err_reader is not None:
+            err_reader.join(timeout=2)
         raise
     finally:
         if proc.poll() is None:
             terminate(proc)
         procs.unregister(proc)
     reader.join(timeout=5)
-    if proc.stdout is not None:
+    if err_reader is not None:
+        err_reader.join(timeout=5)
+    for stream in (proc.stdout, proc.stderr if capture_stderr else None):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if proc.stdin is not None:
         try:
-            proc.stdout.close()
+            proc.stdin.close()
         except OSError:
             pass
     return RunResult(
@@ -282,6 +315,7 @@ def run_process(
         duration_ms=int((time.monotonic() - started) * 1000),
         timed_out=timed_out,
         lines=lines,
+        stderr="\n".join(stderr_lines),
     )
 
 

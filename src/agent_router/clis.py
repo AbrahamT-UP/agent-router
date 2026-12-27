@@ -81,6 +81,10 @@ class CliSpec:
     description: str = ""
     verified: bool = False     # 装法是否核实过（比如 npm 上确实有这个包）
     notes: str = ""            # 核实说明或提醒
+    # T30：PATH 里找不到时再试的固定路径（支持 ~ 展开），比如 Hermes 装在自己的目录里
+    fallback_paths: list[str] = field(default_factory=list)
+    # T30：给用户看的固定安装提示（留空则按装法类型自动拼）
+    install_hint_text: str = ""
 
     def supported_on(self, platform_name: str) -> bool:
         return platform_name in [p.lower() for p in self.platforms]
@@ -88,6 +92,8 @@ class CliSpec:
     def install_hint(self, platform_name: str | None = None) -> str:
         """给用户看的一句安装说明。"""
         platform_name = platform_name or current_platform()
+        if self.install_hint_text:
+            return self.install_hint_text
         if not self.supported_on(platform_name):
             return f"{self.name} 不支持当前平台（{platform_name}）。"
         mark = "" if self.verified else "（装法未核实，请以官网为准）"
@@ -150,12 +156,32 @@ _BUILTIN_CLIS: tuple[CliSpec, ...] = (
         verified=True,
         notes="已核实：npm 上存在 @openai/codex（2026-12-27 查到 0.180.0），可执行名 codex。",
     ),
+    CliSpec(
+        # T30：Hermes Agent，一般装在自己的目录里，不在 PATH 时要再查默认位置
+        id="hermes",
+        name="Hermes",
+        executable="hermes",
+        version_args=["--version"],
+        install_type="manual",
+        install_source="本机没装 Hermes Agent",
+        platforms=["windows", "macos", "linux"],
+        description="Hermes Agent 命令行智能体，支持一次性执行提示词并打印回复。",
+        verified=False,
+        notes="本机没装 Hermes Agent 时，可查 PATH 或 ~/.hermes/hermes-agent/.hermes/bin/hermes。",
+        fallback_paths=["~/.hermes/hermes-agent/.hermes/bin/hermes"],
+        install_hint_text="本机没装 Hermes Agent",
+    ),
 )
 
 
 def _copy_spec(spec: CliSpec) -> CliSpec:
     """复制一份，避免调用方改到内置模板。"""
-    return replace(spec, version_args=list(spec.version_args), platforms=list(spec.platforms))
+    return replace(
+        spec,
+        version_args=list(spec.version_args),
+        platforms=list(spec.platforms),
+        fallback_paths=list(spec.fallback_paths),
+    )
 
 
 def default_registry() -> dict[str, CliSpec]:
@@ -330,6 +356,21 @@ def find_npm(env: dict | None = None) -> str | None:
     return None
 
 
+def find_executable(spec: CliSpec, env: dict | None = None) -> str | None:
+    """按 PATH 找 CLI 可执行文件；PATH 里没有再看 spec 里登记的固定路径。"""
+    path = _which(spec.executable, env)
+    if path:
+        return path
+    for raw in spec.fallback_paths or ():
+        candidate = Path(str(raw)).expanduser()
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def _probe_version(
     path: str,
     version_args: list[str],
@@ -419,7 +460,7 @@ def detect_cli(
     platform = _normalize_platform(platform_name)
     supported = spec.supported_on(platform)
     hint = spec.install_hint(platform)
-    path = _which(spec.executable, env)
+    path = find_executable(spec, env)
     if not path:
         return CliStatus(
             id=spec.id,

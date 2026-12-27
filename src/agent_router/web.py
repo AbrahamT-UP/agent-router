@@ -130,6 +130,14 @@ T29 设置页「智能体与模型」接口：
   POST   /api/agent/provider                 切换默认供应商 {"id"}（必须已填 Key）
   POST   /api/agent/provider-key             保存/覆盖供应商 Key {"id","api_key"}（只回打码）
   POST   /api/agent/provider-test            用已存 Key 测连通 {"id"}
+
+T30 多智能体后端接口：
+  GET    /api/agents                         智能体列表（状态按 tasks 表现算，Key 打码）
+  GET    /api/agents/candidates              可选 CLI 候选（4 个内置 + hermes）
+  POST   /api/agents                         新建智能体（可同时存单独 Key）
+  PATCH  /api/agents/<id>                    局部更新智能体（改名/模型/供应商/Key/命令）
+  DELETE /api/agents/<id>                    删除智能体（至少保留一个，删默认自动顺延）
+  POST   /api/agents/<id>/test               用该智能体的 provider/base_url/model/Key 测连通
 """
 
 from __future__ import annotations
@@ -154,7 +162,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
-from . import agent_settings
+from . import agent_settings, agents
 from . import android
 from . import automation
 from . import codemap
@@ -191,6 +199,8 @@ _TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retr
 _HOOK_PATH_RE = re.compile(r"^/api/hooks/([A-Za-z0-9_-]{1,64})$")
 _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
 _CONVERT_JOB_PATH_RE = re.compile(r"^/api/convert/jobs/([A-Za-z0-9_-]{1,64})$")
+_AGENT_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})$")
+_AGENT_TEST_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})/test$")
 
 # T28 转换任务限制
 MAX_CONVERT_FILES = 50
@@ -525,6 +535,7 @@ def post_chat_message_flow(
     remote_host_id: str = "",
     remote_dir: str = "",
     remote_command: str = "",
+    agent_id: str = "",
     extra_on_finish=None,
 ) -> dict:
     """桌面和手机共用的发消息流程：写用户消息 → 建任务 → 占位回复 → 后台起 CLI。
@@ -573,6 +584,7 @@ def post_chat_message_flow(
             mode=mode,
             remote_host_id=remote_host_id,
             remote_dir=remote_dir,
+            agent_id=agent_id,
         )
         try:
             pending_voice = voice.resolve_level(merged_meta)
@@ -1142,6 +1154,15 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._agent_settings_get()
             return
 
+        # ---------- T30 多智能体 ----------
+        if path == "/api/agents":
+            self._agents_list_get()
+            return
+
+        if path == "/api/agents/candidates":
+            self._agents_candidates_get()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -1156,6 +1177,25 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/sessions":
             self._create_session()
             return
+
+        # ---------- T30 多智能体 ----------
+        if method == "POST" and path == "/api/agents":
+            self._agent_create_post()
+            return
+
+        m = _AGENT_TEST_PATH_RE.match(path)
+        if m and method == "POST":
+            self._agent_test_post(m.group(1))
+            return
+
+        m = _AGENT_PATH_RE.match(path)
+        if m:
+            if method == "PATCH":
+                self._agent_patch(m.group(1))
+                return
+            if method == "DELETE":
+                self._agent_delete(m.group(1))
+                return
 
         if method == "POST" and path == "/api/coordinator/run":
             self._run_coordinator()
@@ -1551,6 +1591,43 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if len(cli) > 200 or "\x00" in cli:
             self._api_error(400, "cli 不合法")
             return
+
+        # T30：可选指定智能体；没给就用默认智能体，任务记录里写上 agent_id。
+        # 老客户端显式传 cli（且没指定 agent_id）时仍按它原来的 CLI 走，避免改坏既有行为。
+        cli_was_given = "cli" in data and data.get("cli") not in (None, "")
+        raw_agent = data.get("agent_id", "")
+        if raw_agent is None:
+            raw_agent = ""
+        if not isinstance(raw_agent, str):
+            self._api_error(400, "agent_id 必须是字符串")
+            return
+        agent_id = raw_agent.strip()
+        if len(agent_id) > 64 or "\x00" in agent_id:
+            self._api_error(400, "智能体编号不合法")
+            return
+        cfg_obj = self._load_cfg_or_error()
+        if cfg_obj is None:
+            return
+        try:
+            agents.ensure_agents(cfg_obj)
+        except Exception as exc:
+            self._api_error(500, f"读取智能体配置失败：{exc}")
+            return
+        agent_obj = None
+        if agent_id:
+            agent_obj = agents.find_agent(cfg_obj, agent_id)
+            if not agent_obj:
+                self._api_error(400, "智能体不存在")
+                return
+        else:
+            agent_obj = agents.default_agent(cfg_obj)
+            if agent_obj is not None:
+                agent_id = str(agent_obj.get("id") or "")
+        explicit_cli = False
+        if agent_obj is not None and (raw_agent.strip() or not cli_was_given):
+            cli = str(agent_obj.get("cli") or "claude").strip() or "claude"
+        else:
+            explicit_cli = cli_was_given
         try:
             mode = executor.normalize_mode(data.get("mode", "readonly"))
         except ValueError as exc:
@@ -1646,6 +1723,9 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         # T16：可选本次任务临时说话档位覆盖（存任务记录 meta，不改全局设置）
         task_meta: dict = {}
+        if explicit_cli:
+            # 老调用显式传了 cli：执行器按 task.cli 走，不被默认智能体改写
+            task_meta["explicit_cli"] = True
         if "voice_level" in data and data.get("voice_level") not in (None, ""):
             raw_voice = data.get("voice_level")
             if not isinstance(raw_voice, str):
@@ -1679,6 +1759,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 remote_dir=remote_dir,
                 remote_command=remote_command,
                 task_meta=task_meta or None,
+                agent_id=agent_id,
             )
         except ChatFlowError as exc:
             self._api_error(exc.status, str(exc))
@@ -1817,6 +1898,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 mode=old.get("mode") or executor.MODE_READONLY,
                 remote_host_id=old.get("remote_host_id") or "",
                 remote_dir=old.get("remote_dir") or "",
+                agent_id=old.get("agent_id") or "",
             )
             assistant_mid = ""
             sid = old.get("session_id")
@@ -5961,6 +6043,111 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 "provider": pid.strip().lower(),
                 "status": None,
                 "url": "",
+            }
+        self._send_json(result)
+
+    # ---------- T30 多智能体 ----------
+
+    def _agents_list_get(self) -> None:
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            agents.ensure_agents(cfg, save=True)
+            conn = self._connect()
+            try:
+                tasks = db.list_tasks(conn)
+            finally:
+                conn.close()
+            items = agents.list_agents_public(cfg, tasks)
+            self._send_json(
+                {
+                    "ok": True,
+                    "default_id": agents.default_agent_id(cfg),
+                    "items": items,
+                }
+            )
+        except Exception as exc:
+            self._api_error(500, f"读取智能体列表失败：{exc}")
+
+    def _agents_candidates_get(self) -> None:
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            items = agents.list_candidates(cfg)
+        except Exception as exc:
+            self._api_error(500, f"读取候选 CLI 列表失败：{exc}")
+            return
+        self._send_json({"ok": True, "items": items})
+
+    def _agent_create_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            agent = agents.create_agent(cfg, data)
+        except agents.AgentError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except Exception as exc:
+            # 异常详情里可能带请求内容（含 Key），只回类型名
+            self._api_error(500, f"创建智能体失败：{type(exc).__name__}")
+            return
+        item = agents.agent_public(cfg, agent, detail=True)
+        self._send_json({"ok": True, "agent": item})
+
+    def _agent_patch(self, agent_id: str) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            agent = agents.update_agent(cfg, agent_id, data)
+        except agents.AgentError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"更新智能体失败：{type(exc).__name__}")
+            return
+        item = agents.agent_public(cfg, agent, detail=True)
+        self._send_json({"ok": True, "agent": item})
+
+    def _agent_delete(self, agent_id: str) -> None:
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            result = agents.delete_agent(cfg, agent_id)
+        except agents.AgentError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"删除智能体失败：{type(exc).__name__}")
+            return
+        self._send_json(result)
+
+    def _agent_test_post(self, agent_id: str) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            result = agents.test_agent(cfg, agent_id)
+        except agents.AgentError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except Exception as exc:  # 兜底：连通测试接口绝不抛错，也不带出 Key
+            result = {
+                "ok": False,
+                "message": f"连接失败：发生了未知错误（{type(exc).__name__}）",
             }
         self._send_json(result)
 

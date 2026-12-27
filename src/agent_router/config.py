@@ -30,6 +30,8 @@ DEFAULTS: dict = {
     },
     # T29 设置页里选的默认命令行 AI（claude / codex / opencode / qwen），留空表示没设
     "cli": "",
+    # T30 多智能体列表；为空时 load_config 会按现有 cli/供应商自动补一条默认智能体
+    "agents": [],
     # 模型供应商：默认用 DeepSeek，key 由首次向导填
     "provider": {
         "default": "deepseek",
@@ -159,6 +161,7 @@ def load_config(path: Path | None = None) -> dict:
     p = Path(path) if path else config_path()
     if not p.exists():
         cfg = _deep_merge(DEFAULTS, {})
+        _migrate_agents(cfg)
         save_config(cfg, p)
         return cfg
     try:
@@ -168,10 +171,24 @@ def load_config(path: Path | None = None) -> dict:
     if not isinstance(raw, dict):
         raise ConfigError(f"配置文件格式不对（应该是 JSON 对象）：{p}")
     cfg = _deep_merge(DEFAULTS, raw)
+    changed = _migrate_agents(cfg)
     if raw.get("version") != CONFIG_VERSION:
         cfg["version"] = CONFIG_VERSION
+        changed = True
+    if changed:
         save_config(cfg, p)
     return cfg
+
+
+def _migrate_agents(cfg: dict) -> bool:
+    """T30：老配置没有 agents 或为空时按现有 cli/供应商补一条默认智能体。"""
+    try:
+        from . import agents as agents_mod
+
+        return agents_mod.migrate_agents(cfg)
+    except Exception:
+        # 配置读取不能因为智能体迁移失败而整体挂掉
+        return False
 
 
 def save_config(cfg: dict, path: Path | None = None) -> None:

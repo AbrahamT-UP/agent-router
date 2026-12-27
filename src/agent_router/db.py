@@ -382,6 +382,13 @@ MIGRATIONS: list[tuple[int, str]] = [
              'claude', 'normal', 'readonly', 1, 1, 0, 0, 0);
         """,
     ),
+    (
+        12,
+        """
+        -- T30 多智能体：任务记录所属智能体 id（空表示老路径/未指定）
+        ALTER TABLE tasks ADD COLUMN agent_id TEXT NOT NULL DEFAULT '';
+        """,
+    ),
 ]
 
 # T15：压缩原文限制
@@ -611,6 +618,7 @@ def create_task(
     parent_id: str = "",
     remote_host_id: str = "",
     remote_dir: str = "",
+    agent_id: str = "",
 ) -> str:
     tid = new_id("t_")
     ts = now_ms()
@@ -618,12 +626,13 @@ def create_task(
     original_dir = workdir if base_dir is None else base_dir
     with conn:
         conn.execute(
-            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta, base_dir, changed_files, kind, parent_id, remote_host_id, remote_dir)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta, base_dir, changed_files, kind, parent_id, remote_host_id, remote_dir, agent_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 tid, session_id, title, prompt, "queued", workdir, branch, cli, model, mode,
                 ts, json.dumps(meta or {}, ensure_ascii=False), original_dir, "[]",
                 kind or "task", parent_id or "", remote_host_id or "", remote_dir or "",
+                agent_id or "",
             ),
         )
     return tid
@@ -638,7 +647,7 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
         "tokens_in", "tokens_out", "cached_tokens", "cost_usd", "num_turns",
         "assistant_message_id", "base_dir", "changed_files",
         "kind", "parent_id", "diff_json",
-        "remote_host_id", "remote_dir",
+        "remote_host_id", "remote_dir", "agent_id",
     }
     bad = set(fields) - allowed
     if bad:
@@ -691,6 +700,8 @@ def _parse_task_row(row) -> dict:
         d["remote_host_id"] = ""
     if d.get("remote_dir") is None:
         d["remote_dir"] = ""
+    if d.get("agent_id") is None:
+        d["agent_id"] = ""
     return d
 
 
