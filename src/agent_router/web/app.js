@@ -26,6 +26,13 @@
   var sessionItemTemplate = document.getElementById("sessionItemTemplate");
   var searchInput = document.getElementById("searchInput");
   var newSessionBtn = document.getElementById("newSessionBtn");
+  var agentNewSessionBtn = document.getElementById("agentNewSessionBtn");
+  var sessionAgentOverlay = document.getElementById("sessionAgentOverlay");
+  var sessionAgentList = document.getElementById("sessionAgentList");
+  var sessionAgentError = document.getElementById("sessionAgentError");
+  var sessionAgentConfirmBtn = document.getElementById("sessionAgentConfirmBtn");
+  var sessionAgentCancelBtn = document.getElementById("sessionAgentCancelBtn");
+  var sessionAgentCloseBtn = document.getElementById("sessionAgentCloseBtn");
   // T33 群聊：新建群聊弹窗、群成员状态条、@名字联想、工作过程模板
   var newGroupBtn = document.getElementById("newGroupBtn");
   var groupModeEntry = document.getElementById("groupModeEntry");
@@ -2691,6 +2698,112 @@
     } else {
       openGroupCreateDialog();
     }
+  }
+
+  // T34：新建会话弹窗——列出已安装的智能体，单选一个再建会话
+  function sessionAgentBoxes() {
+    if (!sessionAgentList) {
+      return [];
+    }
+    return Array.prototype.slice.call(sessionAgentList.querySelectorAll('input[type="radio"][name="sessionAgentPick"]'));
+  }
+
+  function renderSessionAgentChoices() {
+    if (!sessionAgentList) {
+      return;
+    }
+    sessionAgentList.textContent = "";
+    var items = Array.isArray(state.agents.items) ? state.agents.items : [];
+    if (!items.length) {
+      sessionAgentList.appendChild(makeEl(
+        "div",
+        "agent-empty",
+        state.agents.loaded ? "还没有智能体，先点「＋ 添加」装一个。" : "正在读取智能体…"
+      ));
+      return;
+    }
+    var defaultId = state.agents.defaultId || (items[0] && items[0].id) || "";
+    items.forEach(function (item) {
+      var id = item && item.id ? String(item.id) : "";
+      if (!id) {
+        return;
+      }
+      var label = makeEl("label", "group-member-choice session-agent-choice");
+      var box = document.createElement("input");
+      box.type = "radio";
+      box.name = "sessionAgentPick";
+      box.value = id;
+      box.checked = id === defaultId;
+      label.appendChild(box);
+      label.appendChild(makeAgentAvatar(id, item.name || id, "agent-avatar-sm"));
+      var main = makeEl("span", "group-member-choice-main");
+      main.appendChild(makeEl("span", "group-member-choice-name", item.name || id));
+      if (item.id === state.agents.defaultId) {
+        main.appendChild(makeEl("span", "agent-default-badge", "默认"));
+      }
+      var info = groupMemberStatus(item, null);
+      main.appendChild(makeEl("span", "group-member-choice-status " + info.cls, info.text));
+      var sub = makeEl("span", "session-agent-choice-sub",
+        (item.provider_name || "") + " · " + (item.model || "默认模型"));
+      main.appendChild(sub);
+      label.appendChild(main);
+      sessionAgentList.appendChild(label);
+    });
+  }
+
+  function openSessionAgentDialog() {
+    if (!sessionAgentOverlay) {
+      return;
+    }
+    if (sessionAgentError) {
+      sessionAgentError.textContent = "";
+    }
+    renderSessionAgentChoices();
+    sessionAgentOverlay.hidden = false;
+    if (!state.agents.loaded) {
+      loadAgents().then(function () {
+        if (sessionAgentOverlay && !sessionAgentOverlay.hidden) {
+          renderSessionAgentChoices();
+        }
+      });
+    }
+  }
+
+  function closeSessionAgentDialog() {
+    if (!sessionAgentOverlay) {
+      return;
+    }
+    sessionAgentOverlay.hidden = true;
+    if (sessionAgentError) {
+      sessionAgentError.textContent = "";
+    }
+  }
+
+  function confirmSessionAgentChoice() {
+    var picked = "";
+    sessionAgentBoxes().forEach(function (box) {
+      if (box.checked && box.value) {
+        picked = String(box.value);
+      }
+    });
+    if (!picked) {
+      if (sessionAgentError) {
+        sessionAgentError.textContent = "先选一个智能体，再开始聊";
+      }
+      return;
+    }
+    closeSessionAgentDialog();
+    createSessionRemote(picked).then(function () {
+      toast("已新建会话");
+      if (state.view !== "chat") {
+        setView("chat");
+      }
+      if (messageInput) {
+        messageInput.focus();
+      }
+    }).catch(function (err) {
+      toast("新建会话失败：" + err.message);
+    });
   }
 
   function openGroupCreateDialog() {
@@ -11928,6 +12041,9 @@
     if (groupCreateOverlay && !groupCreateOverlay.hidden) {
       closeGroupCreateDialog();
     }
+    if (sessionAgentOverlay && !sessionAgentOverlay.hidden) {
+      closeSessionAgentDialog();
+    }
   });
   if (messageFeed) {
     messageFeed.addEventListener("click", function (event) {
@@ -11949,17 +12065,26 @@
     });
   }
 
-  newSessionBtn.addEventListener("click", function () {
-    createSessionRemote().then(function () {
-      toast("已新建会话");
-      if (state.view !== "chat") {
-        setView("chat");
+  newSessionBtn.addEventListener("click", openSessionAgentDialog);
+  if (agentNewSessionBtn) {
+    agentNewSessionBtn.addEventListener("click", openSessionAgentDialog);
+  }
+  if (sessionAgentCancelBtn) {
+    sessionAgentCancelBtn.addEventListener("click", closeSessionAgentDialog);
+  }
+  if (sessionAgentCloseBtn) {
+    sessionAgentCloseBtn.addEventListener("click", closeSessionAgentDialog);
+  }
+  if (sessionAgentConfirmBtn) {
+    sessionAgentConfirmBtn.addEventListener("click", confirmSessionAgentChoice);
+  }
+  if (sessionAgentOverlay) {
+    sessionAgentOverlay.addEventListener("click", function (event) {
+      if (event.target === sessionAgentOverlay) {
+        closeSessionAgentDialog();
       }
-      messageInput.focus();
-    }).catch(function (err) {
-      toast("新建会话失败：" + err.message);
     });
-  });
+  }
 
   sessionList.addEventListener("click", function (event) {
     var actionEl = event.target.closest("[data-action]");

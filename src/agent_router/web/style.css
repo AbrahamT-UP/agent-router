@@ -2300,6 +2300,10 @@ button:focus-visible{outline-offset:1px}
 .group-member-choice-status{font-size:10px;color:#8a9d93;white-space:nowrap}
 .group-member-choice-status.is-running{color:#f0d98a}
 .group-member-choice-status.is-missing{color:#c08d8d}
+/* T34 新建会话：选智能体（单选） */
+.session-agent-choice{align-items:flex-start}
+.session-agent-choice-sub{flex:0 0 100%;font-size:10px;color:#7f9489}
+.session-agent-modal{max-width:520px}
 .group-member-choice-status.is-idle{color:#9fe3bb}
 
 @media (max-width:759px){

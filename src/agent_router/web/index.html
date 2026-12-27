@@ -54,6 +54,7 @@
             <span class="agent-side-title">智能体</span>
             <span class="pane-count" id="agentCount">0</span>
           </button>
+          <button type="button" class="new-btn" id="agentNewSessionBtn" title="选一个智能体，新建单聊">＋ 会话</button>
           <button type="button" class="new-btn" id="agentAddBtn">＋ 添加</button>
         </div>
         <div class="agent-side-body" id="agentSidebarBody">
@@ -1327,6 +1328,30 @@
       <div class="agent-form-actions">
         <button type="button" class="task-btn" id="groupCreateCancelBtn">取消</button>
         <button type="button" class="task-btn primary" id="groupCreateConfirmBtn">建群聊</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- T34 新建会话弹窗：先选一个已安装的智能体（单选） -->
+<div class="modal-backdrop agent-modal-backdrop" id="sessionAgentOverlay" hidden>
+  <div class="agent-modal session-agent-modal" id="sessionAgentModal" role="dialog" aria-modal="true" aria-labelledby="sessionAgentTitle">
+    <div class="agent-modal-head">
+      <div>
+        <div class="agent-modal-kicker">NEW SESSION</div>
+        <h2 class="agent-modal-title" id="sessionAgentTitle">新建会话</h2>
+        <div class="agent-modal-sub">先选一个已安装的智能体，再开始聊。</div>
+      </div>
+      <button type="button" class="agent-modal-close" id="sessionAgentCloseBtn" aria-label="关闭">×</button>
+    </div>
+    <div class="agent-modal-body">
+      <div class="group-member-list" id="sessionAgentList">
+        <div class="agent-empty">正在读取智能体…</div>
+      </div>
+      <div class="agent-form-error" id="sessionAgentError"></div>
+      <div class="agent-form-actions">
+        <button type="button" class="task-btn" id="sessionAgentCancelBtn">取消</button>
+        <button type="button" class="task-btn primary" id="sessionAgentConfirmBtn">开始聊</button>
       </div>
     </div>
   </div>
