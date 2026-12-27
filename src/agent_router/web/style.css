@@ -2035,6 +2035,17 @@ button:focus-visible{outline-offset:1px}
 .agent-side-body::-webkit-scrollbar{width:6px}
 .agent-side-body::-webkit-scrollbar-thumb{background:#232c27;border-radius:6px}
 .agent-side-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+/* 多人对话（大神模式）：智能体列表最上面的常驻入口 */
+.agent-mode-entry{
+  display:flex;flex-direction:column;gap:2px;width:100%;margin:0 0 6px;
+  padding:8px 10px;border:1px solid #2c4a3d;border-radius:10px;
+  background:linear-gradient(135deg,#16241d,#111813);color:#dff3e6;
+  text-align:left;cursor:pointer;font-family:inherit;
+}
+.agent-mode-entry:hover{border-color:var(--green);background:linear-gradient(135deg,#1a2c22,#131c17)}
+.agent-mode-entry.is-active{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset}
+.agent-mode-name{font-size:13px;font-weight:600;letter-spacing:.2px}
+.agent-mode-sub{font-size:10.5px;color:#7f9489}
 .agent-side-empty{padding:8px 4px;font-size:10.5px;color:#66776e;line-height:1.55}
 .agent-side-item{
   display:flex;align-items:stretch;gap:4px;min-width:0;

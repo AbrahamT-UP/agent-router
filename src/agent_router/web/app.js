@@ -28,6 +28,7 @@
   var newSessionBtn = document.getElementById("newSessionBtn");
   // T33 群聊：新建群聊弹窗、群成员状态条、@名字联想、工作过程模板
   var newGroupBtn = document.getElementById("newGroupBtn");
+  var groupModeEntry = document.getElementById("groupModeEntry");
   var sessionFilterClearBtn = document.getElementById("sessionFilterClearBtn");
   var groupMemberBar = document.getElementById("groupMemberBar");
   var groupWorkTemplate = document.getElementById("groupWorkTemplate");
@@ -2640,6 +2641,32 @@
     updateGroupPickCount();
   }
 
+  // 多人对话（大神模式）入口：有群聊就进最近那个，没有就开新建群聊弹窗
+  function syncGroupModeEntry() {
+    if (!groupModeEntry) {
+      return;
+    }
+    var active = activeSession();
+    var isGroup = !!(active && active.kind === "group");
+    groupModeEntry.classList.toggle("is-active", isGroup);
+  }
+
+  function openGroupMode() {
+    var list = Array.isArray(state.sessions) ? state.sessions : [];
+    var latest = null;
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i] && list[i].kind === "group") {
+        latest = list[i];
+        break;
+      }
+    }
+    if (latest && latest.id) {
+      selectSession(latest.id);
+    } else {
+      openGroupCreateDialog();
+    }
+  }
+
   function openGroupCreateDialog() {
     if (!groupCreateOverlay) {
       return;
@@ -4337,6 +4364,7 @@
 
   function selectSession(id) {
     closeMentionPopover();
+    if (groupModeEntry) { setTimeout(syncGroupModeEntry, 0); }
     state.activeId = id;
     state.taskPinnedId = null;
     saveActiveId(id);
@@ -11543,6 +11571,9 @@
 
   if (newGroupBtn) {
     newGroupBtn.addEventListener("click", openGroupCreateDialog);
+  }
+  if (groupModeEntry) {
+    groupModeEntry.addEventListener("click", openGroupMode);
   }
   if (sessionFilterClearBtn) {
     sessionFilterClearBtn.addEventListener("click", function () {
