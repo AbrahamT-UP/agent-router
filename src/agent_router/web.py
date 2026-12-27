@@ -11,6 +11,7 @@ T6 会话接口（全部 JSON，只监听本机 127.0.0.1）：
   PATCH  /api/sessions/<id>                  改名
   DELETE /api/sessions/<id>                  删除会话（连消息一起删）
   GET    /api/sessions/<id>/messages         取消息
+  GET    /api/sessions/<id>/stats            会话详细信息（长度/token/工具/代码行数）
   POST   /api/sessions/<id>/messages         发消息（存用户消息 + 占位回复）
   POST   /api/sessions/<id>/attachments      上传附件（base64 JSON，单文件上限 20MB）
 
@@ -192,6 +193,7 @@ TASK_PENDING_TEXT = "（任务进行中，完成后这里会显示最终答复�
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SESSION_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})$")
 _MESSAGES_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/messages$")
+_SESSION_STATS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/stats$")
 _ATTACHMENTS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/attachments$")
 _SESSION_TASKS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/tasks$")
 _TASK_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})$")
@@ -308,6 +310,34 @@ def _changed_list(task: dict) -> list[str]:
         if text and text not in out:
             out.append(text)
     return out
+
+
+def _task_diff_public(task: dict) -> dict:
+    """给聊天窗口用的精简 diff（去掉原文大字段，只留路径/行数/diff）。"""
+    info = task.get("diff_info") if isinstance(task, dict) else {}
+    if not isinstance(info, dict):
+        info = {}
+    files = []
+    for item in info.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        files.append(
+            {
+                "path": str(item.get("path") or ""),
+                "added": int(item.get("added") or 0),
+                "deleted": int(item.get("deleted") or 0),
+                "is_new": bool(item.get("is_new")),
+                "is_deleted": bool(item.get("is_deleted")),
+                "diff": str(item.get("diff") or ""),
+            }
+        )
+    return {
+        "kind": str(info.get("kind") or ""),
+        "files": files,
+        "diff": str(info.get("diff") or ""),
+        "truncated": bool(info.get("truncated")),
+        "note": str(info.get("note") or ""),
+    }
 
 
 def task_public(task: dict, session_title: str | None = None) -> dict:
@@ -1092,6 +1122,20 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"session": session, "messages": messages})
             return
 
+        m = _SESSION_STATS_PATH_RE.match(path)
+        if m:
+            sid = m.group(1)
+            conn = self._connect()
+            try:
+                stats = db.session_stats(conn, sid)
+            finally:
+                conn.close()
+            if not stats:
+                self._api_error(404, "会话不存在")
+                return
+            self._send_json(stats)
+            return
+
         m = _SESSION_TASKS_PATH_RE.match(path)
         if m:
             sid = m.group(1)
@@ -1111,13 +1155,15 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             tid = m.group(1)
             conn = self._connect()
             try:
-                if not db.get_task(conn, tid):
+                raw_task = db.get_task(conn, tid)
+                if not raw_task:
                     self._api_error(404, "任务不存在")
                     return
                 steps = db.list_steps(conn, tid)
                 overview = _overview_tasks(conn)
                 current = next((t for t in overview if t.get("id") == tid), None)
                 cstats = db.compress_stats(conn, tid)
+                diff_public = _task_diff_public(raw_task)
             finally:
                 conn.close()
             if current is not None:
@@ -1126,7 +1172,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 current["compress_enabled"] = snap["effective_enabled"]
                 current["compress_global_enabled"] = snap["global_enabled"]
                 current["compress_task_disabled"] = snap["task_disabled"]
-            self._send_json({"task": current or {}, "steps": steps})
+            self._send_json({"task": current or {}, "steps": steps, "diff": diff_public})
             return
 
         if path == "/api/compress/item":

@@ -458,6 +458,21 @@ def init_db(conn: sqlite3.Connection) -> None:
                 if schema_version(conn) >= ver:
                     continue
                 raise
+        # T35：步骤完整输入/输出放附属表（按需自动补建，不改 user_version，老库升级也兼容）
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS step_io ("
+                " step_id INTEGER PRIMARY KEY REFERENCES steps(id) ON DELETE CASCADE,"
+                " input_text TEXT NOT NULL DEFAULT '',"
+                " output_text TEXT NOT NULL DEFAULT ''"
+                ")"
+            )
+            conn.commit()
+        except sqlite3.OperationalError:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
 
 # ---------- 会话与消息 ----------
@@ -798,6 +813,8 @@ def add_step(
     tool: str = "",
     summary: str = "",
     status: str = "running",
+    input_text: str = "",
+    output_text: str = "",
 ) -> int:
     """给任务加一条步骤，返回自增编号。"""
     ts = now_ms()
@@ -812,7 +829,15 @@ def add_step(
             " VALUES(?,?,?,?,?,?,?,?,?)",
             (task_id, idx, kind, tool, action, detail, summary, status, ts),
         )
-    return int(cur.lastrowid)
+        step_id = int(cur.lastrowid)
+        if input_text or output_text:
+            conn.execute(
+                "INSERT INTO step_io(step_id, input_text, output_text) VALUES(?,?,?)"
+                " ON CONFLICT(step_id) DO UPDATE SET"
+                " input_text=excluded.input_text, output_text=excluded.output_text",
+                (step_id, input_text, output_text),
+            )
+    return step_id
 
 
 def update_step(
@@ -821,22 +846,41 @@ def update_step(
     *,
     status: str | None = None,
     summary: str | None = None,
+    input_text: str | None = None,
+    output_text: str | None = None,
 ) -> None:
     fields: dict = {}
     if status is not None:
         fields["status"] = status
     if summary is not None:
         fields["summary"] = summary
-    if not fields:
+    if not fields and input_text is None and output_text is None:
         return
-    cols = ", ".join(f"{k}=?" for k in fields)
     with conn:
-        conn.execute(f"UPDATE steps SET {cols} WHERE id=?", (*fields.values(), step_id))
+        if fields:
+            cols = ", ".join(f"{k}=?" for k in fields)
+            conn.execute(f"UPDATE steps SET {cols} WHERE id=?", (*fields.values(), step_id))
+        if input_text is not None or output_text is not None:
+            conn.execute(
+                "INSERT INTO step_io(step_id, input_text, output_text) VALUES(?,?,?)"
+                " ON CONFLICT(step_id) DO UPDATE SET"
+                " input_text=CASE WHEN ? THEN excluded.input_text ELSE step_io.input_text END,"
+                " output_text=CASE WHEN ? THEN excluded.output_text ELSE step_io.output_text END",
+                (
+                    step_id,
+                    input_text or "",
+                    output_text or "",
+                    1 if input_text is not None else 0,
+                    1 if output_text is not None else 0,
+                ),
+            )
 
 
 def list_steps(conn: sqlite3.Connection, task_id: str) -> list[dict]:
     rows = conn.execute(
-        "SELECT id, task_id, idx, kind, tool, action, detail, summary, status, ts"
+        "SELECT id, task_id, idx, kind, tool, action, detail, summary, status, ts,"
+        " COALESCE((SELECT io.input_text FROM step_io io WHERE io.step_id = steps.id), '') AS input_text,"
+        " COALESCE((SELECT io.output_text FROM step_io io WHERE io.step_id = steps.id), '') AS output_text"
         " FROM steps WHERE task_id=? ORDER BY idx, id",
         (task_id,),
     )
@@ -870,6 +914,170 @@ def usage_summary(conn: sqlite3.Connection, task_id: str | None = None) -> dict:
         args = (task_id,)
     r = conn.execute(sql, args).fetchone()
     return {"tokens_in": r["ti"], "tokens_out": r["to_"], "cached_tokens": r["ct"], "cost_fen": r["cf"]}
+
+
+# ---------- T35 会话详细信息统计 ----------
+
+def _json_dict(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        val = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return val if isinstance(val, dict) else {}
+
+
+def session_stats(conn: sqlite3.Connection, session_id: str) -> dict | None:
+    """汇总一个会话的长度、token、对话数量、工具调用和代码改动。
+
+    拿不到实测数据的指标返回 None（不把缺数据编成 0）。
+    """
+    session = get_session(conn, session_id)
+    if not session:
+        return None
+    is_group = session.get("kind") == "group"
+
+    # 对话长度：全部消息数、用户轮数、正文总字数
+    msg_row = conn.execute(
+        "SELECT COUNT(*) AS n,"
+        " COALESCE(SUM(CASE WHEN role='user' THEN 1 ELSE 0 END),0) AS rounds,"
+        " COALESCE(SUM(LENGTH(COALESCE(content,''))),0) AS chars,"
+        " COALESCE(SUM(tokens_in),0) AS ti,"
+        " COALESCE(SUM(tokens_out),0) AS to_"
+        " FROM messages WHERE session_id=?",
+        (session_id,),
+    ).fetchone()
+    length = {
+        "messages": int(msg_row["n"] or 0),
+        "rounds": int(msg_row["rounds"] or 0),
+        "chars": int(msg_row["chars"] or 0),
+    }
+
+    # 本会话的任务（token、diff_json、agent_id 都在任务上）
+    task_rows = list(
+        conn.execute(
+            "SELECT id, agent_id, tokens_in, tokens_out, cached_tokens, meta, diff_json"
+            " FROM tasks WHERE session_id=? ORDER BY created_at, rowid",
+            (session_id,),
+        )
+    )
+    # token 用量：有实测 usage 才汇总，否则整项为 None
+    ti = to = ct = 0
+    has_usage = False
+    for r in task_rows:
+        t_in = int(r["tokens_in"] or 0)
+        t_out = int(r["tokens_out"] or 0)
+        t_cache = int(r["cached_tokens"] or 0)
+        ti += t_in
+        to += t_out
+        ct += t_cache
+        meta = _json_dict(r["meta"])
+        if meta.get("usage_recorded") is True or t_in or t_out or t_cache:
+            has_usage = True
+    if not task_rows:
+        # 老会话没有任务记录时，只能用消息上的 token 字段兜底
+        m_ti = int(msg_row["ti"] or 0)
+        m_to = int(msg_row["to_"] or 0)
+        if m_ti or m_to:
+            has_usage = True
+            ti, to, ct = m_ti, m_to, 0
+    tokens = (
+        {"input": ti, "output": to, "cache": ct, "total": ti + to + ct}
+        if has_usage
+        else {"input": None, "output": None, "cache": None, "total": None}
+    )
+
+    # 对话数量：全部未删会话数；单聊再算同智能体会话数（群聊为 null）
+    all_sessions = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL"
+        ).fetchone()[0]
+    )
+    agent_sessions = None
+    if not is_group:
+        agent_id = ""
+        for r in reversed(task_rows):
+            aid = str(r["agent_id"] or "").strip()
+            if aid:
+                agent_id = aid
+                break
+        if agent_id:
+            agent_sessions = int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT t.session_id) FROM tasks t"
+                    " JOIN sessions s ON s.id = t.session_id"
+                    " WHERE s.deleted_at IS NULL AND s.kind='single'"
+                    " AND t.agent_id = ? AND t.session_id IS NOT NULL",
+                    (agent_id,),
+                ).fetchone()[0]
+            )
+    conversations = {"all_sessions": all_sessions, "agent_sessions": agent_sessions}
+
+    # 工具调用明细：各任务步骤的工具名（文字步骤不算工具）
+    tool_counts: dict[str, int] = {}
+    if task_rows:
+        step_rows = conn.execute(
+            "SELECT st.tool AS tool, st.kind AS kind FROM steps st"
+            " JOIN tasks t ON t.id = st.task_id"
+            " WHERE t.session_id=?",
+            (session_id,),
+        ).fetchall()
+        for r in step_rows:
+            tool = str(r["tool"] or "").strip()
+            kind = str(r["kind"] or "").strip()
+            if not tool:
+                if kind == "text":
+                    continue
+                tool = "步骤"
+            tool_counts[tool] = tool_counts.get(tool, 0) + 1
+    tools = [
+        {"name": name, "count": count}
+        for name, count in sorted(tool_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    total_calls = sum(tool_counts.values())
+
+    # 代码改动：从任务的 diff_json 累计新增/删除行数与涉及文件数
+    added = removed = 0
+    changed_paths: set[str] = set()
+    has_diff_data = False
+    for r in task_rows:
+        info = _json_dict(r["diff_json"])
+        files = info.get("files")
+        if not isinstance(files, list):
+            continue
+        has_diff_data = True
+        for i, f in enumerate(files):
+            if not isinstance(f, dict):
+                continue
+            try:
+                added += int(f.get("added") or 0)
+            except (TypeError, ValueError):
+                pass
+            try:
+                removed += int(f.get("deleted") or f.get("removed") or 0)
+            except (TypeError, ValueError):
+                pass
+            path = str(f.get("path") or "").strip()
+            changed_paths.add(path or f"#{i}")
+    code = (
+        {"added": added, "removed": removed, "files": len(changed_paths)}
+        if has_diff_data
+        else {"added": None, "removed": None, "files": None}
+    )
+
+    return {
+        "ok": True,
+        "session_id": session_id,
+        "length": length,
+        "tokens": tokens,
+        "conversations": conversations,
+        "tools": tools,
+        "total_calls": total_calls,
+        "code": code,
+    }
 
 
 # ---------- 原文回查（J 省 token 引擎用） ----------

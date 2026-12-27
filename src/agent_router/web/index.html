@@ -127,6 +127,35 @@
           <span class="lane-chip">本地</span>
         </div>
       </div>
+      <!-- T35 会话详细信息条：一行紧凑展示，点「详情」展开明细 -->
+      <div class="session-stats" id="sessionStats" aria-label="会话详细信息">
+        <div class="stats-bar">
+          <span class="stats-summary" id="statsSummary">对话 0 轮</span>
+          <button type="button" class="stats-toggle" id="statsToggle" aria-expanded="false">详情</button>
+        </div>
+        <div class="stats-detail" id="statsDetail" hidden>
+          <div class="stats-row">
+            <span class="stats-label">对话</span>
+            <span class="stats-value" id="statsConversation">暂无</span>
+          </div>
+          <div class="stats-row">
+            <span class="stats-label">Token</span>
+            <span class="stats-value" id="statsTokens">暂无</span>
+          </div>
+          <div class="stats-row">
+            <span class="stats-label">对话数量</span>
+            <span class="stats-value" id="statsSessions">暂无</span>
+          </div>
+          <div class="stats-row">
+            <span class="stats-label">调用工具明细</span>
+            <div class="stats-tools" id="statsTools">暂无</div>
+          </div>
+          <div class="stats-row">
+            <span class="stats-label">代码行数</span>
+            <span class="stats-value" id="statsCode">暂无</span>
+          </div>
+        </div>
+      </div>
       <div class="group-member-bar" id="groupMemberBar" aria-label="群成员状态" hidden></div>
       <div class="feed-scroll" id="feedScroll">
         <div class="feed" id="messageFeed"></div>

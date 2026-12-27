@@ -60,6 +60,16 @@ DEFAULT_MAX_WORKERS = 3
 # 参数要点最多显示多少字、工具输出摘要最多显示多少字
 PARAM_LIMIT = 80
 SUMMARY_LIMIT = 200
+# T35：步骤完整输入/输出入库上限（防止一次写大文件把库撑爆）
+STEP_IO_LIMIT = 50000
+
+
+def _cap_io(text: str, limit: int = STEP_IO_LIMIT) -> str:
+    """把步骤完整输入/输出截到上限，超了留中文提示。"""
+    value = str(text or "")
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "\n…（内容过长，已截断）"
 
 # 工具名 -> 中文动作
 TOOL_ACTIONS = {
@@ -469,24 +479,24 @@ class StreamParser:
 
     # ---- 小工具 ----
 
-    def _add_step(self, action: str, detail: str, tool: str = "", kind: str = "tool") -> int | None:
+    def _add_step(self, action: str, detail: str, tool: str = "", kind: str = "tool", input_text: str = "") -> int | None:
         step_id = None
         if self.on_step:
             try:
-                step_id = self.on_step(action, detail, tool, kind)
+                step_id = self.on_step(action, detail, tool, kind, input_text)
             except Exception:
                 step_id = None
         if step_id is not None:
             self._inflight.add(int(step_id))
         return step_id
 
-    def _finish_step(self, step_id, status: str, summary: str) -> None:
+    def _finish_step(self, step_id, status: str, summary: str, output_text: str = "") -> None:
         if step_id is None:
             return
         self._inflight.discard(int(step_id))
         if self.on_step_update:
             try:
-                self.on_step_update(int(step_id), status, summary)
+                self.on_step_update(int(step_id), status, summary, output_text)
             except Exception:
                 pass
 
@@ -550,12 +560,19 @@ class StreamParser:
                     continue
                 self.assistant_texts.append(text)
                 step_id = self._add_step(text_action, _preview(text, PARAM_LIMIT), "", "text")
-                self._finish_step(step_id, "done", _preview(text, SUMMARY_LIMIT))
+                self._finish_step(step_id, "done", _preview(text, SUMMARY_LIMIT), _cap_io(text))
             elif btype == "tool_use":
                 name = str(block.get("name") or "")
                 tool_input = block.get("input")
                 action, detail = translate_tool(name, tool_input)
-                step_id = self._add_step(action, detail, name, "tool")
+                if isinstance(tool_input, str):
+                    input_text = tool_input
+                else:
+                    try:
+                        input_text = json.dumps(tool_input, ensure_ascii=False, indent=2)
+                    except (TypeError, ValueError):
+                        input_text = str(tool_input or "")
+                step_id = self._add_step(action, detail, name, "tool", _cap_io(input_text))
                 tool_id = str(block.get("id") or "")
                 if tool_id and step_id is not None:
                     self.pending_tools[tool_id] = step_id
@@ -574,9 +591,10 @@ class StreamParser:
             step_id = self.pending_tools.pop(tool_id, None)
             if step_id is None:
                 continue
-            summary = _preview(extract_tool_result(block.get("content")), SUMMARY_LIMIT)
+            full_output = extract_tool_result(block.get("content"))
+            summary = _preview(full_output, SUMMARY_LIMIT)
             status = "error" if block.get("is_error") else "done"
-            self._finish_step(step_id, status, summary)
+            self._finish_step(step_id, status, summary, _cap_io(full_output))
 
     def _handle_result(self, obj: dict) -> None:
         self.result_seen = True
@@ -835,19 +853,22 @@ def prepare_task(
 
 
 def _make_parser_callbacks(db_path, task_id):
-    def on_step(action, detail, tool, kind):
+    def on_step(action, detail, tool, kind, input_text=""):
         conn = _open(db_path)
         try:
             return db.add_step(
-                conn, task_id, action, detail, kind=kind, tool=tool, status="running"
+                conn, task_id, action, detail, kind=kind, tool=tool, status="running",
+                input_text=input_text,
             )
         finally:
             conn.close()
 
-    def on_step_update(step_id, status, summary):
+    def on_step_update(step_id, status, summary, output_text=""):
         conn = _open(db_path)
         try:
-            db.update_step(conn, step_id, status=status, summary=summary)
+            db.update_step(
+                conn, step_id, status=status, summary=summary, output_text=output_text
+            )
         finally:
             conn.close()
 
@@ -1454,6 +1475,12 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
 
         conn = _open(db_path)
         try:
+            # T35：标记本次是否真的拿到模型返回的 usage，避免把「没记录」当成实测 0
+            latest = db.get_task(conn, task_id)
+            final_meta = dict((latest or {}).get("meta") or {})
+            final_meta["usage_recorded"] = bool(
+                parser is not None and getattr(parser, "_usage_from_result", False)
+            )
             db.update_task(
                 conn,
                 task_id,
@@ -1470,6 +1497,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 num_turns=num_turns,
                 changed_files=changed,
                 diff_json=diff_info,
+                meta=final_meta,
             )
             final_task = db.get_task(conn, task_id)
         finally:

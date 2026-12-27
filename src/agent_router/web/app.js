@@ -54,6 +54,16 @@
   var panelChat = document.getElementById("panel-chat");
   var feedScroll = document.getElementById("feedScroll");
   var messageFeed = document.getElementById("messageFeed");
+  // T35 会话详细信息条
+  var sessionStats = document.getElementById("sessionStats");
+  var statsSummary = document.getElementById("statsSummary");
+  var statsToggle = document.getElementById("statsToggle");
+  var statsDetail = document.getElementById("statsDetail");
+  var statsConversation = document.getElementById("statsConversation");
+  var statsTokens = document.getElementById("statsTokens");
+  var statsSessions = document.getElementById("statsSessions");
+  var statsTools = document.getElementById("statsTools");
+  var statsCode = document.getElementById("statsCode");
   var composer = document.getElementById("composer");
   var messageInput = document.getElementById("messageInput");
   var sendBtn = document.getElementById("sendBtn");
@@ -546,6 +556,14 @@
     gitCi: null,
     gitBusy: false,
     lastMessagesPollAt: 0,
+    messagesSig: "",
+    stats: {
+      sessionId: "",
+      data: null,
+      open: false,
+      loading: false,
+      seq: 0
+    },
     mobile: {
       enabled: false,
       port: null,
@@ -1024,6 +1042,10 @@
         agentName: "",
         status: "queued",
         steps: [],
+        diff: {},
+        diffOpen: true,
+        diffFilesOpen: {},
+        task: null,
         active: false,
         loaded: false,
         loading: false,
@@ -1160,8 +1182,36 @@
     });
   }
 
+  function stepStatusInfo(status) {
+    if (status === "done") {
+      return { text: "完成", cls: "is-done" };
+    }
+    if (status === "error" || status === "failed" || status === "timeout") {
+      return { text: "失败", cls: "is-error" };
+    }
+    if (status === "stopped" || status === "cancelled" || status === "interrupted") {
+      return { text: "已停止", cls: "is-stopped" };
+    }
+    return { text: "执行中", cls: "is-running" };
+  }
+
+  function stepToolName(step) {
+    var tool = step && step.tool ? String(step.tool).trim() : "";
+    return tool || "步骤";
+  }
+
+  function stepArgPreview(step) {
+    var tool = step && step.tool ? String(step.tool).trim() : "";
+    var detail = step && step.detail ? String(step.detail) : "";
+    if (tool === "Bash" && detail.length > 60) {
+      return detail.slice(0, 60) + "…";
+    }
+    return detail;
+  }
+
   function buildStepItem(step, index, stepKey, expanded) {
     var status = step.status || "running";
+    var statusInfo = stepStatusInfo(status);
     var li = makeEl("li", "step");
     if (status === "running") {
       li.classList.add("is-active");
@@ -1182,18 +1232,42 @@
     head.appendChild(makeEl("span", "step-num", String(index + 1)));
 
     var content = makeEl("div", "step-content");
-    content.appendChild(makeEl("b", "", step.action || "步骤"));
-    content.appendChild(makeEl("small", "", step.detail || ""));
+    var line = makeEl("div", "step-line");
+    line.appendChild(makeEl("span", "step-tool", stepToolName(step)));
+    line.appendChild(makeEl("span", "step-arg", stepArgPreview(step)));
+    line.appendChild(makeEl("span", "step-status " + statusInfo.cls, statusInfo.text));
+    line.appendChild(makeEl("span", "step-chev", "▸"));
+    content.appendChild(line);
     head.appendChild(content);
     li.appendChild(head);
 
-    var summary = step.summary || "";
-    if (summary) {
-      li.appendChild(makeEl("div", "step-summary", summary));
-    } else {
-      // 没有摘要也保留节点，展开时显示占位文字
-      li.appendChild(makeEl("div", "step-summary", status === "running" ? "还在执行…" : "（没有输出摘要）"));
+    var summary = makeEl("div", "step-summary");
+    var inputText = step.input_text ? String(step.input_text) : "";
+    var outputText = step.output_text ? String(step.output_text) : "";
+    if (!inputText && step.detail) {
+      inputText = String(step.detail);
     }
+    if (!outputText && step.summary) {
+      outputText = String(step.summary);
+    }
+    if (!inputText && !outputText) {
+      // 没有输入/输出也保留节点，展开时显示占位文字
+      summary.appendChild(makeEl(
+        "div",
+        "step-plain",
+        status === "running" ? "还在执行…" : "（没有输入/输出记录）"
+      ));
+    } else {
+      if (inputText) {
+        summary.appendChild(makeEl("div", "step-io-label", "输入"));
+        summary.appendChild(makeEl("pre", "step-code", inputText));
+      }
+      if (outputText) {
+        summary.appendChild(makeEl("div", "step-io-label", "输出"));
+        summary.appendChild(makeEl("pre", "step-code", outputText));
+      }
+    }
+    li.appendChild(summary);
     return li;
   }
 
@@ -1219,9 +1293,11 @@
       toggle.dataset.taskId = work.taskId;
       toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
     }
-    var countText = work.loaded ? ("（" + (work.steps ? work.steps.length : 0) + " 步）") : "";
+    var countText = work.loaded
+      ? ("工作过程 · " + (work.steps ? work.steps.length : 0) + " 步")
+      : "工作过程 · 读取中";
     if (label) {
-      label.textContent = (expanded ? "收起" : "展开") + "工作过程" + countText;
+      label.textContent = countText;
     }
     if (!expanded) {
       if (empty) {
@@ -1281,6 +1357,7 @@
       var meta = makeEl("div", "msg-meta");
       meta.appendChild(makeAgentAvatar(work.agentId, name));
       meta.appendChild(makeEl("span", "who", name));
+      meta.appendChild(makeEl("span", "msg-status is-running", "工作中"));
       var n = work.steps && work.steps.length ? work.steps.length : 1;
       meta.appendChild(makeEl("span", "group-running-status", "正在干活 · 第" + n + "步"));
       var body = makeEl("div", "msg-body");
@@ -1327,10 +1404,170 @@
     });
   }
 
+  function formatNum(n) {
+    var num = Number(n);
+    if (!isFinite(num)) {
+      return "0";
+    }
+    try {
+      return num.toLocaleString("en-US");
+    } catch (e) {
+      return String(num);
+    }
+  }
+
+  function formatShortDuration(ms) {
+    var n = Number(ms) || 0;
+    if (n <= 0) {
+      return "";
+    }
+    if (n < 1000) {
+      return Math.round(n) + " 毫秒";
+    }
+    return (n / 1000).toFixed(1) + " 秒";
+  }
+
+  function chatMessageStatus(msgMeta, work) {
+    var st = (work && work.status) || (msgMeta && msgMeta.status) || "";
+    var pending = !!(msgMeta && msgMeta.pending === true);
+    if (pending || (work && work.active) || isTaskActive(st) || st === "pending") {
+      return { text: "工作中", cls: "is-running" };
+    }
+    if (st === "failed" || st === "timeout" || (msgMeta && msgMeta.error)) {
+      return { text: "失败", cls: "is-failed" };
+    }
+    if (st === "cancelled" || st === "interrupted") {
+      return { text: "已停止", cls: "is-failed" };
+    }
+    return { text: "完成", cls: "is-done" };
+  }
+
+  function buildMessageUsage(msg, work) {
+    var task = work && work.task ? work.task : null;
+    var ti = task ? (Number(task.tokens_in) || 0) : (Number(msg.tokens_in) || 0);
+    var to = task ? (Number(task.tokens_out) || 0) : (Number(msg.tokens_out) || 0);
+    var cache = task ? (Number(task.cached_tokens) || 0) : 0;
+    var meta = task && task.meta && typeof task.meta === "object" ? task.meta : {};
+    var hasTok = !!meta.usage_recorded || ti > 0 || to > 0 || cache > 0;
+    var dur = task ? taskElapsedFor(task) : 0;
+    if (!dur && !hasTok) {
+      return "";
+    }
+    var parts = [];
+    if (dur > 0) {
+      parts.push("用时 " + formatShortDuration(dur));
+    }
+    if (hasTok) {
+      parts.push(
+        "Token 输入 " + formatNum(ti) + "/输出 " + formatNum(to) + "/缓存 " + formatNum(cache)
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  function renderChatDiff(body, work) {
+    if (!work) {
+      return;
+    }
+    var diff = work.diff && typeof work.diff === "object" ? work.diff : {};
+    var files = Array.isArray(diff.files) ? diff.files : [];
+    if (!files.length) {
+      return;
+    }
+    var totalAdded = 0;
+    var totalRemoved = 0;
+    files.forEach(function (file) {
+      totalAdded += Number(file && file.added) || 0;
+      totalRemoved += Number(file && file.deleted) || 0;
+    });
+    var card = makeEl("div", "chat-diff");
+    if (work.diffOpen === false) {
+      card.classList.add("is-collapsed");
+    }
+    var toggle = makeEl("button", "chat-diff-toggle");
+    toggle.type = "button";
+    toggle.dataset.diffTask = work.taskId || "";
+    toggle.appendChild(makeEl("span", "chat-diff-caret", "▸"));
+    var sum = makeEl("span", "chat-diff-summary");
+    sum.appendChild(document.createTextNode("代码改动 · " + files.length + " 个文件 "));
+    sum.appendChild(makeEl("span", "add", "+" + totalAdded));
+    sum.appendChild(document.createTextNode(" "));
+    sum.appendChild(makeEl("span", "del", "-" + totalRemoved));
+    sum.appendChild(document.createTextNode(" 行"));
+    toggle.appendChild(sum);
+    card.appendChild(toggle);
+    if (diff.note) {
+      card.appendChild(makeEl("div", "chat-diff-note", String(diff.note)));
+    }
+
+    var diffBody = makeEl("div", "chat-diff-body");
+    files.forEach(function (file) {
+      var path = file && file.path ? String(file.path) : "（未知文件）";
+      var fileOpen = !(work.diffFilesOpen && work.diffFilesOpen[path] === false);
+      var fileCard = makeEl("div", "chat-diff-file");
+      if (fileOpen) {
+        fileCard.classList.add("is-open");
+      }
+      var head = makeEl("button", "chat-diff-file-head");
+      head.type = "button";
+      head.dataset.diffTask = work.taskId || "";
+      head.dataset.diffFile = path;
+      head.appendChild(makeEl("span", "chat-diff-arrow", fileOpen ? "▾" : "▸"));
+      head.appendChild(makeEl("span", "chat-diff-path", path));
+      head.appendChild(makeEl("span", "chat-diff-stat add", "+" + (Number(file.added) || 0)));
+      head.appendChild(makeEl("span", "chat-diff-stat del", "-" + (Number(file.deleted) || 0)));
+      fileCard.appendChild(head);
+
+      var fileBody = makeEl("div", "chat-diff-file-body");
+      var rows = parseDiffLines(file.diff || "");
+      if (!rows.length) {
+        fileBody.appendChild(makeEl(
+          "div",
+          "chat-diff-empty",
+          file.diff ? String(file.diff) : "（没有可显示的行）"
+        ));
+      }
+      rows.forEach(function (row) {
+        if (row.type === "hunk") {
+          fileBody.appendChild(makeEl("div", "diff-line diff-hunk", row.text));
+          return;
+        }
+        if (row.type === "meta") {
+          fileBody.appendChild(makeEl("div", "diff-line diff-meta", row.text));
+          return;
+        }
+        var lineEl = makeEl("div", "diff-line diff-" + row.type);
+        lineEl.appendChild(makeEl("span", "diff-mark", row.mark));
+        lineEl.appendChild(makeEl("span", "diff-text", row.text));
+        fileBody.appendChild(lineEl);
+      });
+      fileCard.appendChild(fileBody);
+      diffBody.appendChild(fileCard);
+    });
+    card.appendChild(diffBody);
+    body.appendChild(card);
+  }
+
+  function restoreFeedScroll(nearBottom, prevTop) {
+    if (!feedScroll) {
+      return;
+    }
+    if (state.autoScroll !== false && nearBottom) {
+      feedScroll.scrollTop = feedScroll.scrollHeight;
+    } else {
+      feedScroll.scrollTop = prevTop;
+    }
+  }
+
   function renderChat() {
     var session = activeSession();
     renderChatAgentChip();
     renderGroupMemberBar();
+    renderSessionStats();
+    var nearBottom = feedScroll
+      ? (feedScroll.scrollHeight - feedScroll.scrollTop - feedScroll.clientHeight < 80)
+      : true;
+    var prevTop = feedScroll ? feedScroll.scrollTop : 0;
     messageFeed.textContent = "";
     var isGroup = !!(session && session.kind === "group");
     messageInput.placeholder = isGroup
@@ -1348,6 +1585,7 @@
         "empty-state",
         "还没有会话，先在左侧点击「新建」，或直接在输入框发送消息。"
       ));
+      restoreFeedScroll(false, 0);
       return;
     }
 
@@ -1364,11 +1602,15 @@
         "empty-state",
         isGroup ? "还没有消息，写一句，或 @某个成员 单独派活吧。" : "还没有消息，在下方输入框发一条吧。"
       ));
+      restoreFeedScroll(nearBottom, prevTop);
       return;
     }
 
+    var singleAgentId = isGroup ? "" : agentForSession(session.id);
+    var singleAgent = singleAgentId ? findAgent(singleAgentId) : null;
     messageFeed.appendChild(makeEl("div", "date-divider", "消息记录"));
     var shownTaskIds = {};
+    var tasksToLoad = {};
     state.messages.forEach(function (msg) {
       var roleClass = msg.role === "user" ? "owner" : "agent";
       var isCoord = !!(msg.meta && msg.meta.coordinator);
@@ -1377,29 +1619,80 @@
       var item = makeEl("div", "msg " + roleClass);
       var agentName = msg.agent_name || msgMeta.agent_name || "";
       var agentId = msgMeta.agent_id || msg.agent_id || "";
-      if (isGroup && roleClass === "agent") {
-        if (!agentId && agentName) {
-          agentId = findAgentIdByName(agentName);
+      if (roleClass === "agent") {
+        if (isGroup) {
+          if (!agentId && agentName) {
+            agentId = findAgentIdByName(agentName);
+          }
+        } else {
+          if (!agentId && singleAgentId) {
+            agentId = singleAgentId;
+          }
+          if (!agentName && singleAgent) {
+            agentName = singleAgent.name || "";
+          }
         }
+        if (!agentName) {
+          agentName = "助手";
+        }
+      }
+      if (isGroup && roleClass === "agent") {
         var accent = agentColorFor(agentId || agentName);
         item.classList.add("group-msg");
         item.style.setProperty("--agent-accent", accent.border);
         item.dataset.agentId = agentId;
       }
 
+      var tid = msgMeta.task_id || msg.task_id || "";
+      var work = null;
+      if (roleClass === "agent" && tid && !isCoord) {
+        work = ensureGroupWork(tid, null);
+        if (!work.sessionId) {
+          work.sessionId = session.id;
+        }
+        if (!work.agentId && agentId) {
+          work.agentId = agentId;
+        }
+        if (!work.agentName && agentName) {
+          work.agentName = agentName;
+        }
+        var stFromMsg = msgMeta.status || "";
+        if (msgMeta.pending === true || isTaskActive(stFromMsg)) {
+          work.active = true;
+          if (!work.touched) {
+            work.expanded = true;
+          }
+        } else if (msgMeta.pending === false || (stFromMsg && !isTaskActive(stFromMsg))) {
+          work.active = false;
+        }
+        if (!work.loaded && !work.loading) {
+          tasksToLoad[tid] = true;
+        }
+        if (!isGroup) {
+          if (!agentId && work.agentId) {
+            agentId = work.agentId;
+          }
+          if ((!agentName || agentName === "助手") && work.agentName) {
+            agentName = work.agentName;
+          }
+        }
+      }
+
       var meta = makeEl("div", "msg-meta");
-      if (isGroup && roleClass === "agent") {
-        meta.appendChild(makeAgentAvatar(agentId, agentName || "助手"));
+      if (roleClass === "agent" && !isCoord) {
+        meta.appendChild(makeAgentAvatar(agentId || agentName, agentName || "助手"));
+        meta.appendChild(makeEl("span", "who", agentName || "助手"));
+        var stInfo = chatMessageStatus(msgMeta, work);
+        meta.appendChild(makeEl("span", "msg-status " + stInfo.cls, stInfo.text));
+        meta.appendChild(makeEl("span", "time", formatTime(msg.created_at)));
+      } else {
+        var whoText = roleClass === "owner" ? "我" : (isCoord ? "协调者" : "助手");
+        if (fromMobile && roleClass === "owner") {
+          whoText = "我（手机" + (msg.meta.device_name ? " · " + msg.meta.device_name : "") + "）";
+        }
+        meta.appendChild(makeEl("span", "who", whoText));
+        meta.appendChild(makeEl("span", "time", formatTime(msg.created_at)));
       }
-      var whoText = roleClass === "owner" ? "我" : (isCoord ? "协调者" : "助手");
-      if (isGroup && roleClass === "agent") {
-        whoText = agentName || "助手";
-      }
-      if (fromMobile && roleClass === "owner") {
-        whoText = "我（手机" + (msg.meta.device_name ? " · " + msg.meta.device_name : "") + "）";
-      }
-      meta.appendChild(makeEl("span", "who", whoText));
-      meta.appendChild(makeEl("span", "time", formatTime(msg.created_at)));
 
       var body = makeEl("div", "msg-body");
       if (isCoord) {
@@ -1412,23 +1705,20 @@
         if (errText) {
           body.appendChild(makeEl("div", "msg-error", errText));
         }
-        var tid = msgMeta.task_id || msg.task_id || "";
-        if (tid) {
-          shownTaskIds[tid] = true;
-          var work = ensureGroupWork(tid, null);
-          if (!work.sessionId) {
-            work.sessionId = session.id;
+      }
+      if (roleClass === "agent" && tid && !isCoord) {
+        shownTaskIds[tid] = true;
+        if (work) {
+          var showWork = work.active || (
+            work.loaded && (
+              (work.steps && work.steps.length) ||
+              (work.task && isTaskActive(work.status))
+            )
+          );
+          if (showWork) {
+            renderGroupWorkBlock(body, work);
           }
-          if (!work.agentId && agentId) {
-            work.agentId = agentId;
-          }
-          if (!work.agentName && agentName) {
-            work.agentName = agentName;
-          }
-          if (msgMeta.pending === false || (msgMeta.status && !isTaskActive(msgMeta.status))) {
-            work.active = false;
-          }
-          renderGroupWorkBlock(body, work);
+          renderChatDiff(body, work);
         }
       }
       if (Array.isArray(msg.attachments) && msg.attachments.length) {
@@ -1446,16 +1736,173 @@
 
       item.appendChild(meta);
       item.appendChild(body);
+      if (roleClass === "agent" && !isCoord) {
+        var usageText = buildMessageUsage(msg, work);
+        if (usageText) {
+          item.appendChild(makeEl("div", "msg-usage", usageText));
+        }
+      }
       messageFeed.appendChild(item);
     });
 
     if (isGroup) {
       renderGroupRunningBubbles(session, shownTaskIds);
     }
+    Object.keys(tasksToLoad).forEach(function (tid) {
+      refreshGroupWork(tid);
+    });
 
-    if (state.autoScroll !== false) {
-      feedScroll.scrollTop = feedScroll.scrollHeight;
+    restoreFeedScroll(nearBottom, prevTop);
+  }
+
+  // ---------- T35 会话详细信息条 ----------
+
+  function statsTokenText(tok) {
+    if (!tok || typeof tok !== "object" || tok.total === null || tok.total === undefined) {
+      return "暂无";
     }
+    return "输入 " + formatNum(tok.input) + " / 输出 " + formatNum(tok.output) +
+      " / 缓存 " + formatNum(tok.cache) + " / 合计 " + formatNum(tok.total);
+  }
+
+  function statsCodeText(code) {
+    if (!code || typeof code !== "object" ||
+        code.added === null || code.added === undefined) {
+      return "暂无";
+    }
+    return "新增 " + formatNum(code.added) + " 行 / 删除 " + formatNum(code.removed) +
+      " 行 / 涉及文件 " + formatNum(code.files) + " 个";
+  }
+
+  function renderSessionStats() {
+    if (!sessionStats || !statsSummary || !statsDetail) {
+      return;
+    }
+    var session = activeSession();
+    if (!session) {
+      sessionStats.hidden = true;
+      return;
+    }
+    sessionStats.hidden = false;
+    if (statsDetail) {
+      statsDetail.hidden = !state.stats.open;
+    }
+    if (statsToggle) {
+      statsToggle.textContent = state.stats.open ? "收起" : "详情";
+      statsToggle.setAttribute("aria-expanded", state.stats.open ? "true" : "false");
+    }
+    var data = state.stats.sessionId === session.id ? state.stats.data : null;
+    if (!data) {
+      statsSummary.textContent = "对话 0 轮";
+      if (statsConversation) {
+        statsConversation.textContent = "暂无";
+      }
+      if (statsTokens) {
+        statsTokens.textContent = "暂无";
+      }
+      if (statsSessions) {
+        statsSessions.textContent = "暂无";
+      }
+      if (statsTools) {
+        statsTools.textContent = "暂无";
+      }
+      if (statsCode) {
+        statsCode.textContent = "暂无";
+      }
+      return;
+    }
+
+    var length = data.length && typeof data.length === "object" ? data.length : {};
+    var rounds = Number(length.rounds) || 0;
+    var msgCount = Number(length.messages) || 0;
+    var chars = Number(length.chars) || 0;
+    var tokens = data.tokens && typeof data.tokens === "object" ? data.tokens : {};
+    var conversations = data.conversations && typeof data.conversations === "object"
+      ? data.conversations : {};
+    var tools = Array.isArray(data.tools) ? data.tools : [];
+    var totalCalls = Number(data.total_calls) || 0;
+    var code = data.code && typeof data.code === "object" ? data.code : {};
+
+    var parts = [];
+    parts.push("对话 " + rounds + " 轮");
+    if (msgCount > 0 || chars > 0) {
+      parts.push(formatNum(msgCount) + " 条");
+      parts.push(formatNum(chars) + " 字");
+    }
+    if (tokens.total !== null && tokens.total !== undefined) {
+      parts.push(
+        "Token " + formatNum(tokens.input) + "/" + formatNum(tokens.output) + "/" +
+        formatNum(tokens.cache)
+      );
+    }
+    if (totalCalls > 0) {
+      parts.push("工具 " + formatNum(totalCalls) + " 次");
+    }
+    if (code.added !== null && code.added !== undefined) {
+      parts.push("代码 +" + formatNum(code.added) + " −" + formatNum(code.removed) + " 行");
+    }
+    statsSummary.textContent = parts.join(" · ");
+
+    if (statsConversation) {
+      statsConversation.textContent = rounds + " 轮 / " + formatNum(msgCount) +
+        " 条 / " + formatNum(chars) + " 字";
+    }
+    if (statsTokens) {
+      statsTokens.textContent = statsTokenText(tokens);
+    }
+    if (statsSessions) {
+      var allSessions = conversations.all_sessions;
+      var agentSessions = conversations.agent_sessions;
+      statsSessions.textContent = "全部会话 " +
+        (allSessions === null || allSessions === undefined ? "暂无" : formatNum(allSessions) + " 个") +
+        "；本智能体 " +
+        (agentSessions === null || agentSessions === undefined ? "暂无" : formatNum(agentSessions) + " 个");
+    }
+    if (statsTools) {
+      statsTools.textContent = "";
+      if (!tools.length || totalCalls <= 0) {
+        statsTools.appendChild(makeEl("span", "stats-value", "暂无"));
+      } else {
+        tools.forEach(function (item) {
+          var name = item && item.name ? String(item.name) : "步骤";
+          var count = Number(item && item.count) || 0;
+          var chip = makeEl("span", "stats-tool");
+          chip.appendChild(document.createTextNode(name + " ×"));
+          chip.appendChild(makeEl("b", "", String(count)));
+          statsTools.appendChild(chip);
+        });
+      }
+    }
+    if (statsCode) {
+      statsCode.textContent = statsCodeText(code);
+    }
+  }
+
+  function loadSessionStats(sid) {
+    if (!sid) {
+      state.stats.sessionId = "";
+      state.stats.data = null;
+      renderSessionStats();
+      return Promise.resolve();
+    }
+    if (state.activeId && sid !== state.activeId) {
+      return Promise.resolve();
+    }
+    var seq = ++state.stats.seq;
+    state.stats.loading = true;
+    return api("/api/sessions/" + encodeURIComponent(sid) + "/stats").then(function (data) {
+      if (seq !== state.stats.seq || state.activeId !== sid) {
+        return;
+      }
+      state.stats.loading = false;
+      state.stats.sessionId = sid;
+      state.stats.data = data || null;
+      renderSessionStats();
+    }, function () {
+      if (seq === state.stats.seq) {
+        state.stats.loading = false;
+      }
+    });
   }
 
   function renderCoordinatorBody(body, meta) {
@@ -3237,6 +3684,7 @@
     state.agents.busy = true;
     state.agents.lastAt = Date.now();
     return api("/api/agents").then(function (data) {
+      var firstLoad = !state.agents.loaded;
       state.agents.busy = false;
       state.agents.loaded = true;
       state.agents.items = Array.isArray(data.items) ? data.items : [];
@@ -3245,6 +3693,11 @@
       renderAgents();
       // T33：群成员状态条跟着 /api/agents 的 3 秒轮询更新（名字用改过的新名字）
       renderGroupMemberBar();
+      if (firstLoad && state.activeId && activeSession() &&
+          activeSession().kind !== "group" && state.messages.length) {
+        // 首次拿到智能体名字后把单聊消息头换成真实名字/头像
+        renderChat();
+      }
       return data;
     }, function (err) {
       state.agents.busy = false;
@@ -4110,6 +4563,7 @@
   function loadMessages(id) {
     if (!id) {
       state.messages = [];
+      state.messagesSig = "";
       renderChat();
       return Promise.resolve();
     }
@@ -4117,14 +4571,19 @@
       if (state.activeId !== id) {
         return;
       }
-      state.messages = Array.isArray(data.messages) ? data.messages : [];
+      loadSessionStats(id);
       if (data.session) {
         updateSessionLocal(data.session);
       }
-      var loadedSession = findSession(id);
-      if (loadedSession && loadedSession.kind === "group") {
-        reconcileGroupWork(state.messages, id);
+      var nextMessages = Array.isArray(data.messages) ? data.messages : [];
+      var sig = JSON.stringify(nextMessages);
+      if (sig === state.messagesSig) {
+        // 轮询回来内容没变就不重绘，避免整页抖动
+        return;
       }
+      state.messages = nextMessages;
+      state.messagesSig = sig;
+      reconcileGroupWork(state.messages, id);
       renderSessions();
       renderChat();
     });
@@ -4174,7 +4633,19 @@
         entry.status = task.status;
       }
       entry.steps = Array.isArray(data && data.steps) ? data.steps : [];
+      entry.diff = data && data.diff && typeof data.diff === "object" ? data.diff : {};
+      if (!entry.diffFilesOpen || typeof entry.diffFilesOpen !== "object") {
+        entry.diffFilesOpen = {};
+      }
       entry.loaded = true;
+      var nextSig = JSON.stringify({
+        status: entry.status,
+        steps: entry.steps,
+        files: (entry.diff && Array.isArray(entry.diff.files)) ? entry.diff.files : [],
+        tokens: [task.tokens_in, task.tokens_out, task.cached_tokens, task.duration_ms]
+      });
+      var stateChanged = entry.sig !== nextSig;
+      entry.sig = nextSig;
       if (task.agent_id && !entry.agentId) {
         entry.agentId = task.agent_id;
       }
@@ -4193,12 +4664,13 @@
         if (sid && wasActive) {
           loadSessions().catch(function () {});
           loadTaskOverview();
+          loadSessionStats(sid);
           if (state.activeId === sid) {
             loadMessages(sid).catch(function () {});
           }
         }
       }
-      if (state.activeId === entry.sessionId) {
+      if (state.activeId === entry.sessionId && stateChanged) {
         renderChat();
       }
       renderGroupMemberBar();
@@ -4508,6 +4980,9 @@
     state.taskPinnedId = null;
     saveActiveId(id);
     state.messages = [];
+    state.messagesSig = "";
+    state.stats.sessionId = "";
+    state.stats.data = null;
     state.task = null;
     state.steps = [];
     state.expandedSteps = {};
@@ -4515,6 +4990,7 @@
     renderChat();
     renderTask();
     renderTaskOverview();
+    loadSessionStats(id);
     loadMessages(id).catch(function (err) {
       toast("加载消息失败：" + err.message);
     });
@@ -4537,6 +5013,9 @@
         saveSessionAgents();
       }
       state.messages = [];
+      state.messagesSig = "";
+      state.stats.sessionId = "";
+      state.stats.data = null;
       state.task = null;
       state.steps = [];
       state.expandedSteps = {};
@@ -4544,6 +5023,7 @@
       renderChat();
       renderTask();
       renderAgents();
+      loadSessionStats(session.id);
       return session;
     });
   }
@@ -4617,7 +5097,9 @@
       }
       if (state.activeId === targetId) {
         state.messages = state.messages.concat(Array.isArray(data.messages) ? data.messages : []);
+        state.messagesSig = "";
         renderChat();
+        loadSessionStats(targetId);
       }
       if (isGroupRequest) {
         loadTaskOverview();
@@ -12052,6 +12534,41 @@
         toggleGroupWork(toggle.dataset.taskId);
         return;
       }
+      var diffToggle = event.target.closest(".chat-diff-toggle");
+      if (diffToggle) {
+        var diffCard = diffToggle.closest(".chat-diff");
+        if (!diffCard) {
+          return;
+        }
+        var collapsed = !diffCard.classList.contains("is-collapsed");
+        diffCard.classList.toggle("is-collapsed", collapsed);
+        var diffWork = state.groupWork[diffToggle.dataset.diffTask || ""];
+        if (diffWork) {
+          diffWork.diffOpen = !collapsed;
+        }
+        return;
+      }
+      var diffHead = event.target.closest(".chat-diff-file-head");
+      if (diffHead) {
+        var fileCard = diffHead.closest(".chat-diff-file");
+        if (!fileCard) {
+          return;
+        }
+        var fileOpen = !fileCard.classList.contains("is-open");
+        fileCard.classList.toggle("is-open", fileOpen);
+        var arrow = diffHead.querySelector(".chat-diff-arrow");
+        if (arrow) {
+          arrow.textContent = fileOpen ? "▾" : "▸";
+        }
+        var fileWork = state.groupWork[diffHead.dataset.diffTask || ""];
+        if (fileWork) {
+          if (!fileWork.diffFilesOpen || typeof fileWork.diffFilesOpen !== "object") {
+            fileWork.diffFilesOpen = {};
+          }
+          fileWork.diffFilesOpen[diffHead.dataset.diffFile || ""] = fileOpen;
+        }
+        return;
+      }
       var head = event.target.closest(".step-head");
       if (!head) {
         return;
@@ -12062,6 +12579,12 @@
       }
       var expanded = li.classList.toggle("is-expanded");
       state.groupStepExpanded[li.dataset.workStepKey] = expanded;
+    });
+  }
+  if (statsToggle) {
+    statsToggle.addEventListener("click", function () {
+      state.stats.open = !state.stats.open;
+      renderSessionStats();
     });
   }
 
