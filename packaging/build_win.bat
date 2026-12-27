@@ -31,6 +31,8 @@ if errorlevel 1 (
 )
 
 echo [2/4] 安装打包依赖（packaging\requirements-pack.txt）...
+rem 国内默认走清华镜像，装得快；连不上可以删掉这行换官方源
+if not defined PIP_INDEX_URL set "PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
 python -m pip install --upgrade pip
 if errorlevel 1 (
   echo 出错：升级 pip 失败，请检查网络。
@@ -43,6 +45,8 @@ if errorlevel 1 (
   popd
   exit /b 1
 )
+echo [2/4] 顺带装 PDF 能力（pymupdf、pdf2docx；装不上也能打包，只是 PDF 编辑会提示缺引擎）
+python -m pip install pymupdf pdf2docx
 
 echo [3/4] 运行 PyInstaller（packaging\ar.spec）...
 python -m PyInstaller packaging\ar.spec --noconfirm --clean --distpath dist --workpath build\pyinstaller
