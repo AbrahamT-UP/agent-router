@@ -439,19 +439,21 @@ class ConvertFileTest(ConvertTestBase):
         self.assertTrue(has_chinese(res["preset"]["notes"]))
 
     def test_missing_engine_returns_chinese_and_no_english_exception(self):
-        self.assertFalse(conv.engine_available("ffmpeg"))
-        src = self.make_file("a.heic", b"x")
-        res = conv.convert_file(src, "jpg")  # 不注入 runner，走默认引擎检查
-        self.assertFalse(res["ok"])
-        self.assertIn("没找到 FFmpeg", res["error"])
-        self.assertIn("装完请重启 agent router", res["error"])
-        self.assertTrue(has_chinese(res["error"]))
-        self.assertNotIn("FileNotFoundError", res["error"])
-        self.assertNotIn("Errno", res["error"])
-        self.assertNotIn("Traceback", res["error"])
-        self.assertIn("没找到", conv.missing_engine_message("libreoffice"))
-        self.assertIn("LibreOffice", conv.missing_engine_message("libreoffice"))
-        self.assertFalse(src.with_suffix(".jpg").exists())
+        # 本机真装了 FFmpeg 时这个用例也得成立：把「引擎在不在」固定成没装
+        with mock.patch.object(conv, "engine_available", return_value=False):
+            self.assertFalse(conv.engine_available("ffmpeg"))
+            src = self.make_file("a.heic", b"x")
+            res = conv.convert_file(src, "jpg")  # 不注入 runner，走默认引擎检查
+            self.assertFalse(res["ok"])
+            self.assertIn("没找到 FFmpeg", res["error"])
+            self.assertIn("装完请重启 agent router", res["error"])
+            self.assertTrue(has_chinese(res["error"]))
+            self.assertNotIn("FileNotFoundError", res["error"])
+            self.assertNotIn("Errno", res["error"])
+            self.assertNotIn("Traceback", res["error"])
+            self.assertIn("没找到", conv.missing_engine_message("libreoffice"))
+            self.assertIn("LibreOffice", conv.missing_engine_message("libreoffice"))
+            self.assertFalse(src.with_suffix(".jpg").exists())
 
     def test_env_var_engine_path_works(self):
         envs = {
