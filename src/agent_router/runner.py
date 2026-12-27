@@ -167,7 +167,8 @@ def terminate(proc: subprocess.Popen, timeout: float = 5.0) -> None:
     if os.name == "nt":
         subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False,
         )
     else:
         try:

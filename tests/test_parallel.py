@@ -96,6 +96,8 @@ class ParallelTest(unittest.TestCase):
             [git, "-C", str(repo)] + args,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         )
         run(["init"])
@@ -107,7 +109,10 @@ class ParallelTest(unittest.TestCase):
         return repo
 
     def workspaces_dir(self) -> Path:
-        return self.home / ".agent-router" / "workspaces"
+        return self.home / "workspaces"
+
+    def assert_under_workspaces(self, workdir: str | Path) -> None:
+        self.assertTrue(Path(workdir).is_relative_to(self.workspaces_dir()))
 
     def wait_status(self, task_id: str, statuses: tuple[str, ...], timeout: float = 5.0) -> dict:
         deadline = time.monotonic() + timeout
@@ -162,7 +167,7 @@ class ParallelTest(unittest.TestCase):
             self.assertEqual(task["base_dir"], str(base))
             wd = Path(task["workdir"])
             self.assertTrue(wd.is_dir())
-            self.assertTrue(str(wd).startswith(str(self.workspaces_dir())))
+            self.assert_under_workspaces(wd)
             self.assertNotEqual(wd, base)
             self.assertTrue((wd / f"out{i}.txt").is_file())
             self.assertIn(f"out{i}.txt", task["changed_files"])
@@ -278,7 +283,7 @@ class ParallelTest(unittest.TestCase):
         workdir = Path(task["workdir"])
         self.assertTrue(workdir.is_dir())
         self.assertNotEqual(workdir, repo)
-        self.assertTrue(str(workdir).startswith(str(self.workspaces_dir())))
+        self.assert_under_workspaces(workdir)
         self.assertEqual(task["branch"], f"ar-{tid}")
         self.assertTrue((workdir / "new.txt").is_file())
         # 用户原目录没被改
@@ -289,12 +294,12 @@ class ParallelTest(unittest.TestCase):
         self.assertTrue(git)
         branch = subprocess.run(
             [git, "-C", str(workdir), "branch", "--show-current"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
         ).stdout.strip()
         self.assertEqual(branch, f"ar-{tid}")
         listed = subprocess.run(
             [git, "-C", str(repo), "worktree", "list", "--porcelain"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
         ).stdout
         self.assertIn(str(workdir), listed)
 
@@ -321,7 +326,7 @@ class ParallelTest(unittest.TestCase):
         workdir = Path(task["workdir"])
         self.assertTrue(workdir.is_dir())
         self.assertNotEqual(workdir, base)
-        self.assertTrue(str(workdir).startswith(str(self.workspaces_dir())))
+        self.assert_under_workspaces(workdir)
         self.assertEqual(task["branch"], "")
         self.assertTrue((workdir / "keep.txt").is_file())
         self.assertTrue((workdir / "added.txt").is_file())

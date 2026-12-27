@@ -277,6 +277,8 @@ class LifecycleTest(unittest.TestCase):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 child_pid = None
                 try:

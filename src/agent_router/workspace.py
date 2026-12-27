@@ -1,6 +1,6 @@
 """T8 工作隔离：每个任务在独立工作副本里跑，并算出改动过的文件。
 
-- git 仓库：用 `git worktree add -b ar-<task_id>` 建到 ~/.agent-router/workspaces/<task_id>/
+- git 仓库：用 `git worktree add -b ar-<task_id>` 建到 <数据目录>/workspaces/<task_id>/
 - 非 git 目录：复制一份过去，跳过依赖/缓存/构建目录和超过 50MB 的单文件
 - 任务结束比对改动文件：git 看 diff/status，副本递归比对同名文件的大小与哈希
 - 所有子进程参数都走列表，不经过 shell；git 用 shutil.which 找绝对路径
@@ -13,6 +13,8 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+
+from . import config
 
 # 复制与比对都要跳过的目录名
 IGNORED_NAMES = {
@@ -33,8 +35,8 @@ class WorkspaceError(Exception):
 
 
 def workspace_root() -> Path:
-    """所有任务工作副本的存放根目录：~/.agent-router/workspaces。"""
-    return Path.home() / ".agent-router" / "workspaces"
+    """所有任务工作副本的存放根目录：<数据目录>/workspaces。"""
+    return config.app_dir() / "workspaces"
 
 
 def _git_path() -> str | None:

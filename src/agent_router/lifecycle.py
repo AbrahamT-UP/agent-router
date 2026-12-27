@@ -320,6 +320,8 @@ def stop_running(timeout: float = 10.0) -> dict:
             ["taskkill", "/PID", str(pid), "/T"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     else:
@@ -342,6 +344,8 @@ def stop_running(timeout: float = 10.0) -> dict:
             ["taskkill", "/F", "/PID", str(pid), "/T"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     else:

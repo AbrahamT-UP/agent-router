@@ -21,6 +21,9 @@ def emit(obj: dict) -> None:
 
 
 def main() -> int:
+    # Windows 控制台/管道默认可能是 gbk，统一按 utf-8 输出
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     argv = sys.argv[1:]
     prompt = ""
     for i, arg in enumerate(argv):
