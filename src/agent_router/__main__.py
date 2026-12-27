@@ -9,7 +9,8 @@ import sys
 import unicodedata
 
 from . import __version__
-from . import autostart, clis, lifecycle, providers, web
+from . import autostart, clis, convert, lifecycle, providers, web
+from . import cli as format_cli
 from .config import ConfigError, config_path, get_value, load_config, save_config, set_value
 from .lifecycle import AlreadyRunningError, DaemonRuntime, LifecycleError
 
@@ -353,9 +354,11 @@ def _cmd_ui(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agent-router", description="agent router 工作台")
+    parser = format_cli.ChineseArgumentParser(
+        prog="agent-router", description="agent router 工作台"
+    )
     parser.add_argument("--version", action="version", version=f"agent router {__version__}")
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", title="子命令")
 
     cfg_p = sub.add_parser("config", help="看或改配置")
     cfg_p.add_argument("action", choices=["path", "get", "set"], nargs="?", default="get")
@@ -395,8 +398,21 @@ def main(argv: list[str] | None = None) -> int:
     ui_p = sub.add_parser("ui", help="前台启动网页界面（默认用配置里的 server.host/server.port）")
     ui_p.add_argument("--port", type=int, default=None, help="临时指定端口（方便测试）")
 
-    args = parser.parse_args(argv)
+    format_cli.add_subparsers(sub)
+
     try:
+        args = parser.parse_args(argv)
+    except format_cli.CliUsageError as exc:
+        return exc.code
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    try:
+        if args.command == "convert":
+            return format_cli.cmd_convert(args)
+        if args.command == "watch":
+            return format_cli.cmd_watch(args)
+        if args.command == "formats":
+            return format_cli.cmd_formats(args)
         if args.command == "config":
             return _cmd_config(args)
         if args.command == "start":
@@ -415,12 +431,15 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_provider(args)
         if args.command == "ui":
             return _cmd_ui(args)
+    except format_cli.CliUsageError as exc:
+        return exc.code
     except (
         ConfigError,
         LifecycleError,
         autostart.AutostartError,
         clis.CliError,
         providers.ProviderError,
+        convert.ConvertError,
     ) as exc:
         print(f"出错：{exc}", file=sys.stderr)
         return 1

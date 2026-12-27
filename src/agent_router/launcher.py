@@ -49,6 +49,9 @@ _CLI_SUBCOMMANDS = (
     "cli",
     "provider",
     "ui",
+    "convert",
+    "watch",
+    "formats",
 )
 
 
