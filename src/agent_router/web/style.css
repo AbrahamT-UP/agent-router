@@ -2180,3 +2180,122 @@ button:focus-visible{outline-offset:1px}
   .agent-cand-acts .task-btn{height:32px;padding:0 11px}
   .agent-manual-box > .task-btn{height:34px;width:100%;align-self:stretch}
 }
+
+/* ==========================================================================
+   T33 群聊前端：建群弹窗、会话群标记、成员状态条、@联想、工作过程
+   ========================================================================== */
+.pane-title .new-btn{margin-left:0}
+.pane-title #newSessionBtn{margin-left:auto}
+.session-filter-clear{border-color:rgba(255,210,63,.28);background:rgba(255,210,63,.07);color:#f0d98a}
+.session-filter-clear:hover{background:rgba(255,210,63,.13);border-color:rgba(255,210,63,.45)}
+.conv-kind{
+  flex:0 0 auto;font-size:9px;line-height:1.6;padding:0 6px;border-radius:99px;
+  border:1px solid rgba(143,183,232,.35);background:rgba(143,183,232,.1);color:#b4d0f5;
+  white-space:nowrap;
+}
+.group-member-bar{
+  flex:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;gap:6px;
+  padding:7px 15px;border-bottom:1px solid var(--line);
+  background:#111614;min-width:0;
+}
+.group-member{
+  display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;
+  padding:2px 8px;border:1px solid #27322c;border-radius:99px;
+  background:#0d1110;font-size:10px;line-height:1.6;color:#a9bbb1;
+}
+.group-member-dot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:#57635d}
+.group-member-dot.is-idle{background:var(--green);box-shadow:0 0 0 2px rgba(127,240,171,.12)}
+.group-member-dot.is-running{background:var(--yellow);box-shadow:0 0 0 2px rgba(255,210,63,.14);animation:pulse 1.2s ease-in-out infinite}
+.group-member-dot.is-missing{background:var(--red);box-shadow:0 0 0 2px rgba(255,138,138,.12)}
+.group-member-name{font-weight:600;color:#d6e4dc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.group-member-status{white-space:nowrap}
+.group-member-status.is-idle{color:#9fe3bb}
+.group-member-status.is-running{color:#f0d98a}
+.group-member-status.is-missing{color:#c08d8d}
+.group-member-empty{font-size:10.5px;color:#66776e}
+
+.agent-avatar{
+  width:20px;height:20px;flex:0 0 auto;display:inline-grid;place-items:center;
+  border:1px solid #2b3731;border-radius:6px;
+  font-size:10px;font-weight:700;line-height:1;
+}
+.agent-avatar-sm{width:17px;height:17px;border-radius:5px;font-size:9px}
+.msg.group-msg.agent .msg-body{border-left:2px solid var(--agent-accent,rgba(127,240,171,.35))}
+.msg-error{
+  margin-top:6px;padding:6px 8px;border:1px solid rgba(255,138,138,.3);border-radius:7px;
+  background:rgba(255,138,138,.07);color:#ffb3b3;font-size:11px;line-height:1.6;
+  overflow-wrap:anywhere;white-space:pre-wrap;
+}
+.msg-text + .msg-error{margin-top:7px}
+.group-running-status{
+  font-size:9.5px;color:#f0d98a;border:1px solid rgba(255,210,63,.28);
+  border-radius:99px;padding:1px 7px;white-space:nowrap;
+}
+.msg.group-running .msg-body{border-style:dashed;border-color:rgba(255,210,63,.24)}
+
+.group-work{margin-top:8px;padding-top:7px;border-top:1px solid #1c2420}
+.group-work-toggle{
+  width:100%;display:flex;align-items:center;gap:5px;padding:0;
+  border:0;background:transparent;color:#8ca699;font-size:10.5px;
+  text-align:left;cursor:pointer;
+}
+.group-work-toggle:hover{color:#d6e4dc}
+.group-work-caret{width:9px;flex:0 0 auto;font-size:10px;color:#7d9187}
+.group-work-label{min-width:0;overflow-wrap:anywhere}
+.group-work-empty{margin-top:5px;font-size:10px;color:#66776e;line-height:1.55}
+.group-work-steps{margin-top:6px;gap:5px}
+.group-work-steps .step{padding:0;background:#0c100f}
+.group-work-steps .step-head{padding:7px 8px;gap:7px}
+.group-work-steps .step-num{width:18px;height:18px;font-size:9px}
+.group-work-steps .step b{font-size:10.5px}
+.group-work-steps .step small{font-size:9.5px}
+.group-work-steps .step-summary{margin:0 8px 7px 33px;font-size:10px}
+
+.composer{position:relative}
+.mention-popover{
+  position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);z-index:40;
+  border:1px solid #2b3832;border-radius:9px;background:#121815;
+  box-shadow:0 10px 30px rgba(0,0,0,.45);max-height:190px;overflow:auto;
+}
+.mention-list{display:flex;flex-direction:column;padding:4px}
+.mention-item{
+  display:flex;align-items:center;gap:7px;width:100%;min-width:0;
+  padding:6px 8px;border:1px solid transparent;border-radius:7px;
+  background:transparent;color:#c8d5cd;font-size:11.5px;text-align:left;cursor:pointer;
+}
+.mention-item:hover,.mention-item.is-active{
+  background:rgba(127,240,171,.09);border-color:rgba(127,240,171,.22);color:#edf9f1;
+}
+.mention-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.group-create-modal{width:min(560px,100%)}
+.group-title-field{margin-bottom:2px}
+.group-pick-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.group-pick-title{font-size:11px;font-weight:600;color:#c9d7cf}
+.group-pick-count{font-family:var(--mono);font-size:9.5px;color:#7d9187}
+.group-member-list{
+  display:flex;flex-direction:column;gap:6px;min-width:0;
+  max-height:min(42vh,320px);overflow:auto;
+}
+.group-member-choice{
+  display:flex;align-items:center;gap:8px;min-width:0;
+  padding:8px 10px;border:1px solid #202725;border-radius:8px;
+  background:#0f1312;cursor:pointer;
+}
+.group-member-choice:hover{border-color:#2c3a33;background:#121715}
+.group-member-choice input{accent-color:#7ff0ab;margin:0;flex:0 0 auto;cursor:pointer}
+.group-member-choice-main{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;min-width:0;flex:1}
+.group-member-choice-name{font-size:12px;font-weight:600;color:#dce8e1;overflow-wrap:anywhere}
+.group-member-choice-status{font-size:10px;color:#8a9d93;white-space:nowrap}
+.group-member-choice-status.is-running{color:#f0d98a}
+.group-member-choice-status.is-missing{color:#c08d8d}
+.group-member-choice-status.is-idle{color:#9fe3bb}
+
+@media (max-width:759px){
+  .group-member-bar{padding:6px 11px;gap:5px}
+  .group-member{padding:2px 7px}
+  .mention-item{padding:9px 10px;font-size:13px}
+  .group-work-toggle{font-size:11px}
+  .group-member-choice{padding:10px}
+  .conv-kind{font-size:9.5px}
+}

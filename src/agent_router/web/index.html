@@ -66,6 +66,8 @@
           <span>会话</span>
           <span class="pane-count" id="sessionCount">0</span>
           <button type="button" class="new-btn" id="newSessionBtn">＋ 新建</button>
+          <button type="button" class="new-btn" id="newGroupBtn">＋ 群聊</button>
+          <button type="button" class="new-btn session-filter-clear" id="sessionFilterClearBtn" hidden>全部</button>
         </div>
         <label class="search">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
@@ -83,6 +85,7 @@
         <button type="button" class="conv-select" data-action="select">
           <span class="conv-line">
             <span class="conv-title"></span>
+            <span class="conv-kind" hidden></span>
             <span class="conv-time"></span>
           </span>
           <span class="conv-sum"></span>
@@ -92,6 +95,17 @@
           <button type="button" class="conv-act danger" data-action="delete">删除</button>
         </div>
       </li>
+    </template>
+    <!-- T33 群聊工作过程模板：克隆后按 textContent 填步骤，复用单聊步骤样式 -->
+    <template id="groupWorkTemplate">
+      <div class="group-work">
+        <button type="button" class="group-work-toggle">
+          <span class="group-work-caret" aria-hidden="true">▸</span>
+          <span class="group-work-label"></span>
+        </button>
+        <div class="group-work-empty"></div>
+        <ul class="steps group-work-steps"></ul>
+      </div>
     </template>
 
     <!-- 中栏：聊天区 -->
@@ -106,6 +120,7 @@
           <span class="lane-chip">本地</span>
         </div>
       </div>
+      <div class="group-member-bar" id="groupMemberBar" aria-label="群成员状态" hidden></div>
       <div class="feed-scroll" id="feedScroll">
         <div class="feed" id="messageFeed"></div>
       </div>
@@ -140,6 +155,9 @@
           </div>
         </div>
         <div class="voice-message" id="voiceMessage" hidden></div>
+        <div class="mention-popover" id="mentionPopover" hidden>
+          <div class="mention-list" id="mentionList" role="listbox" aria-label="群成员名字候选"></div>
+        </div>
         <div class="input-card">
           <button type="button" class="mic-btn" id="voiceMicBtn" title="语音输入（麦克风）" aria-pressed="false">语音</button>
           <textarea id="messageInput" rows="1" placeholder="输入消息…" aria-label="输入消息"></textarea>
@@ -1209,6 +1227,39 @@
       </div>
       <div class="agent-result" id="agentEditTestResult"></div>
       <div class="agent-form-error" id="agentEditError"></div>
+    </div>
+  </div>
+</div>
+
+<!-- T33 新建群聊弹窗：多选已添加的智能体（默认全选） -->
+<div class="modal-backdrop agent-modal-backdrop" id="groupCreateOverlay" hidden>
+  <div class="agent-modal group-create-modal" id="groupCreateModal" role="dialog" aria-modal="true" aria-labelledby="groupCreateTitle">
+    <div class="agent-modal-head">
+      <div>
+        <div class="agent-modal-kicker">GROUP CHAT</div>
+        <h2 class="agent-modal-title" id="groupCreateTitle">新建群聊</h2>
+        <div class="agent-modal-sub">选择要拉进群里的智能体（默认全选）；建好后在群里写 @名字 单独派活，不 @ 就是全员都要回。</div>
+      </div>
+      <button type="button" class="agent-modal-close" id="groupCreateCloseBtn" aria-label="关闭">×</button>
+    </div>
+    <div class="agent-modal-body">
+      <label class="agent-field group-title-field">
+        <span>群名（可不填，默认「群聊 · N 人」）</span>
+        <input id="groupTitleInput" type="text" maxlength="200" placeholder="例如：代码评审群" autocomplete="off">
+      </label>
+      <div class="group-pick-head">
+        <span class="group-pick-title">群成员</span>
+        <span class="group-pick-count" id="groupPickCount">0</span>
+      </div>
+      <div class="group-member-list" id="groupMemberList">
+        <div class="agent-empty">正在读取智能体…</div>
+      </div>
+      <div class="agent-form-hint">群成员用智能体当前的名字匹配 @；改名后群里马上用新名字。</div>
+      <div class="agent-form-error" id="groupCreateError"></div>
+      <div class="agent-form-actions">
+        <button type="button" class="task-btn" id="groupCreateCancelBtn">取消</button>
+        <button type="button" class="task-btn primary" id="groupCreateConfirmBtn">建群聊</button>
+      </div>
     </div>
   </div>
 </div>

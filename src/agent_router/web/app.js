@@ -26,6 +26,21 @@
   var sessionItemTemplate = document.getElementById("sessionItemTemplate");
   var searchInput = document.getElementById("searchInput");
   var newSessionBtn = document.getElementById("newSessionBtn");
+  // T33 群聊：新建群聊弹窗、群成员状态条、@名字联想、工作过程模板
+  var newGroupBtn = document.getElementById("newGroupBtn");
+  var sessionFilterClearBtn = document.getElementById("sessionFilterClearBtn");
+  var groupMemberBar = document.getElementById("groupMemberBar");
+  var groupWorkTemplate = document.getElementById("groupWorkTemplate");
+  var mentionPopover = document.getElementById("mentionPopover");
+  var mentionList = document.getElementById("mentionList");
+  var groupCreateOverlay = document.getElementById("groupCreateOverlay");
+  var groupCreateCloseBtn = document.getElementById("groupCreateCloseBtn");
+  var groupTitleInput = document.getElementById("groupTitleInput");
+  var groupPickCount = document.getElementById("groupPickCount");
+  var groupMemberList = document.getElementById("groupMemberList");
+  var groupCreateError = document.getElementById("groupCreateError");
+  var groupCreateCancelBtn = document.getElementById("groupCreateCancelBtn");
+  var groupCreateConfirmBtn = document.getElementById("groupCreateConfirmBtn");
   var chatTitle = document.getElementById("chatTitle");
   var chatSub = document.getElementById("chatSub");
   var panelChat = document.getElementById("panel-chat");
@@ -550,6 +565,18 @@
       loaded: false
     },
     sessionAgents: {},
+    // T33 群聊前端状态
+    agentFilter: "",
+    groupWork: {},
+    groupStepExpanded: {},
+    groupCreating: false,
+    groupMention: {
+      open: false,
+      items: [],
+      activeIndex: 0,
+      query: "",
+      start: 0
+    },
     voice: {
       level: "normal",
       levels: [],
@@ -817,6 +844,12 @@
     if (typeof session.message_count === "number") {
       existing.message_count = session.message_count;
     }
+    if (typeof session.kind === "string") {
+      existing.kind = session.kind;
+    }
+    if (Array.isArray(session.members)) {
+      existing.members = session.members.slice();
+    }
   }
 
   // ---------- 渲染 ----------
@@ -834,9 +867,22 @@
 
   function renderSessions() {
     var query = searchInput.value.trim().toLowerCase();
+    var filterId = state.agentFilter || "";
+    if (sessionFilterClearBtn) {
+      sessionFilterClearBtn.hidden = !filterId;
+    }
     sessionList.textContent = "";
 
     var visible = state.sessions.filter(function (s) {
+      if (filterId) {
+        if (s.kind === "group") {
+          if (!Array.isArray(s.members) || s.members.indexOf(filterId) === -1) {
+            return false;
+          }
+        } else if (agentForSession(s.id) !== filterId) {
+          return false;
+        }
+      }
       if (!query) {
         return true;
       }
@@ -846,21 +892,34 @@
     });
 
     if (visible.length === 0) {
-      sessionList.appendChild(makeEl(
-        "li",
-        "empty-state",
-        query ? "没有找到匹配的会话" : "还没有会话，点击「新建」开始"
-      ));
+      var emptyText = query
+        ? "没有找到匹配的会话"
+        : (filterId ? "这个智能体还没有单聊或群聊" : "还没有会话，点击「新建」开始");
+      sessionList.appendChild(makeEl("li", "empty-state", emptyText));
     }
 
     visible.forEach(function (session) {
       var frag = sessionItemTemplate.content.cloneNode(true);
       var li = frag.querySelector(".conv-item");
       li.dataset.id = session.id;
+      if (session.kind === "group") {
+        li.classList.add("is-group");
+      }
       if (session.id === state.activeId) {
         li.classList.add("active");
       }
       li.querySelector(".conv-title").textContent = session.title || "新会话";
+      var kindEl = li.querySelector(".conv-kind");
+      if (kindEl) {
+        if (session.kind === "group") {
+          var memberCount = Array.isArray(session.members) ? session.members.length : 0;
+          kindEl.hidden = false;
+          kindEl.textContent = "群 · " + memberCount + " 人";
+        } else {
+          kindEl.hidden = true;
+          kindEl.textContent = "";
+        }
+      }
       li.querySelector(".conv-time").textContent = formatTime(session.updated_at);
       var summary = session.preview || "";
       if (!summary) {
@@ -873,10 +932,379 @@
     sessionCount.textContent = String(state.sessions.length);
   }
 
+  // ---------- T33 群聊：颜色头像、成员状态、工作过程 ----------
+
+  var GROUP_AGENT_PALETTE = [
+    { bg: "rgba(127,240,171,.16)", fg: "#9fe6bb", border: "rgba(127,240,171,.35)" },
+    { bg: "rgba(143,183,232,.18)", fg: "#b4d0f5", border: "rgba(143,183,232,.42)" },
+    { bg: "rgba(255,210,63,.16)", fg: "#f0d98a", border: "rgba(255,210,63,.36)" },
+    { bg: "rgba(216,143,232,.17)", fg: "#e3b7f0", border: "rgba(216,143,232,.4)" },
+    { bg: "rgba(255,153,102,.17)", fg: "#ffc0a0", border: "rgba(255,153,102,.4)" },
+    { bg: "rgba(120,200,220,.17)", fg: "#a6dfea", border: "rgba(120,200,220,.4)" }
+  ];
+
+  function agentColorFor(key) {
+    var text = String(key || "");
+    var hash = 0;
+    for (var i = 0; i < text.length; i += 1) {
+      hash = ((hash * 31) + text.charCodeAt(i)) >>> 0;
+    }
+    return GROUP_AGENT_PALETTE[hash % GROUP_AGENT_PALETTE.length];
+  }
+
+  function agentInitial(name) {
+    var text = String(name || "").trim();
+    return text ? text.slice(0, 1) : "?";
+  }
+
+  function makeAgentAvatar(agentId, agentName, extraClass) {
+    var av = makeEl("span", "agent-avatar" + (extraClass ? " " + extraClass : ""), agentInitial(agentName));
+    var color = agentColorFor(agentId || agentName);
+    av.style.background = color.bg;
+    av.style.color = color.fg;
+    av.style.borderColor = color.border;
+    return av;
+  }
+
+  function findAgentIdByName(name) {
+    var target = String(name || "").trim();
+    if (!target) {
+      return "";
+    }
+    var items = state.agents.items || [];
+    for (var i = 0; i < items.length; i += 1) {
+      if (items[i] && String(items[i].name || "").trim() === target) {
+        return items[i].id || "";
+      }
+    }
+    return "";
+  }
+
+  function ensureGroupWork(taskId, info) {
+    var tid = String(taskId || "");
+    if (!tid) {
+      return null;
+    }
+    var entry = state.groupWork[tid];
+    if (!entry) {
+      entry = {
+        taskId: tid,
+        sessionId: "",
+        agentId: "",
+        agentName: "",
+        status: "queued",
+        steps: [],
+        active: false,
+        loaded: false,
+        loading: false,
+        expanded: false,
+        touched: false,
+        lastAt: 0,
+        startedAt: 0,
+        error: ""
+      };
+      state.groupWork[tid] = entry;
+    }
+    if (info) {
+      Object.keys(info).forEach(function (key) {
+        if (info[key] !== undefined) {
+          entry[key] = info[key];
+        }
+      });
+    }
+    return entry;
+  }
+
+  function groupWorkDisplayName(work) {
+    if (!work) {
+      return "助手";
+    }
+    var agent = work.agentId ? findAgent(work.agentId) : null;
+    if (agent && agent.name) {
+      return agent.name;
+    }
+    return work.agentName || work.agentId || "助手";
+  }
+
+  function activeGroupWorkForSession(sid) {
+    var list = [];
+    Object.keys(state.groupWork).forEach(function (tid) {
+      var work = state.groupWork[tid];
+      if (work && work.sessionId === sid && work.active) {
+        list.push(work);
+      }
+    });
+    list.sort(function (a, b) {
+      return (a.startedAt || 0) - (b.startedAt || 0);
+    });
+    return list;
+  }
+
+  function activeGroupWorkForAgent(sid, agentId) {
+    var found = null;
+    Object.keys(state.groupWork).forEach(function (tid) {
+      var work = state.groupWork[tid];
+      if (work && work.sessionId === sid && work.active && work.agentId === agentId) {
+        if (!found || (work.startedAt || 0) >= (found.startedAt || 0)) {
+          found = work;
+        }
+      }
+    });
+    return found;
+  }
+
+  function groupMemberStatus(agent, work) {
+    if (work) {
+      var stepNo = work.steps && work.steps.length ? work.steps.length : 1;
+      return { text: "工作中 · 第" + stepNo + "步", cls: "is-running" };
+    }
+    if (!agent) {
+      return { text: "找不到成员", cls: "is-missing" };
+    }
+    var st = agent.status || "";
+    if (st === "no_cli") {
+      return { text: "没装 CLI", cls: "is-missing" };
+    }
+    if (st === "no_key") {
+      return { text: "没配 Key", cls: "is-missing" };
+    }
+    if (st === "running") {
+      return { text: "工作中", cls: "is-running" };
+    }
+    return { text: "空闲", cls: "is-idle" };
+  }
+
+  function renderGroupMemberBar() {
+    if (!groupMemberBar) {
+      return;
+    }
+    var session = activeSession();
+    if (!session || session.kind !== "group") {
+      groupMemberBar.hidden = true;
+      groupMemberBar.textContent = "";
+      return;
+    }
+    groupMemberBar.hidden = false;
+    groupMemberBar.textContent = "";
+    var members = Array.isArray(session.members) ? session.members : [];
+    if (!members.length) {
+      groupMemberBar.appendChild(makeEl("span", "group-member-empty", "群里还没有成员"));
+      return;
+    }
+    members.forEach(function (mid) {
+      var agent = findAgent(mid);
+      var work = activeGroupWorkForAgent(session.id, mid);
+      var name = agent ? (agent.name || mid) : "";
+      if (!name && work) {
+        name = work.agentName || "";
+      }
+      if (!name) {
+        for (var i = state.messages.length - 1; i >= 0; i -= 1) {
+          var msg = state.messages[i];
+          var meta = msg && msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+          if (msg && msg.role === "assistant" && (meta.agent_id === mid || msg.agent_id === mid)) {
+            name = msg.agent_name || meta.agent_name || "";
+            if (name) {
+              break;
+            }
+          }
+        }
+      }
+      if (!name) {
+        name = mid || "未命名成员";
+      }
+      var info = groupMemberStatus(agent, work);
+      var pill = makeEl("span", "group-member");
+      pill.dataset.agentId = mid;
+      if (agent) {
+        pill.title = agent.model ? ("模型：" + agent.model) : "";
+      }
+      pill.appendChild(makeEl("span", "group-member-dot " + info.cls));
+      pill.appendChild(makeEl("span", "group-member-name", name));
+      pill.appendChild(makeEl("span", "group-member-status " + info.cls, info.text));
+      groupMemberBar.appendChild(pill);
+    });
+  }
+
+  function buildStepItem(step, index, stepKey, expanded) {
+    var status = step.status || "running";
+    var li = makeEl("li", "step");
+    if (status === "running") {
+      li.classList.add("is-active");
+    } else if (status === "done") {
+      li.classList.add("is-done");
+    } else if (status === "error") {
+      li.classList.add("is-error");
+    } else if (status === "stopped") {
+      li.classList.add("is-stopped");
+    }
+    if (expanded) {
+      li.classList.add("is-expanded");
+    }
+    li.dataset.stepKey = stepKey;
+
+    var head = makeEl("button", "step-head");
+    head.type = "button";
+    head.appendChild(makeEl("span", "step-num", String(index + 1)));
+
+    var content = makeEl("div", "step-content");
+    content.appendChild(makeEl("b", "", step.action || "步骤"));
+    content.appendChild(makeEl("small", "", step.detail || ""));
+    head.appendChild(content);
+    li.appendChild(head);
+
+    var summary = step.summary || "";
+    if (summary) {
+      li.appendChild(makeEl("div", "step-summary", summary));
+    } else {
+      // 没有摘要也保留节点，展开时显示占位文字
+      li.appendChild(makeEl("div", "step-summary", status === "running" ? "还在执行…" : "（没有输出摘要）"));
+    }
+    return li;
+  }
+
+  function renderGroupWorkBlock(container, work) {
+    if (!groupWorkTemplate || !work) {
+      return;
+    }
+    var frag = groupWorkTemplate.content.cloneNode(true);
+    var box = frag.querySelector(".group-work");
+    var toggle = frag.querySelector(".group-work-toggle");
+    var caret = frag.querySelector(".group-work-caret");
+    var label = frag.querySelector(".group-work-label");
+    var empty = frag.querySelector(".group-work-empty");
+    var list = frag.querySelector(".group-work-steps");
+    var expanded = !!work.expanded;
+    if (expanded) {
+      box.classList.add("is-expanded");
+    }
+    if (caret) {
+      caret.textContent = expanded ? "▾" : "▸";
+    }
+    if (toggle) {
+      toggle.dataset.taskId = work.taskId;
+      toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+    var countText = work.loaded ? ("（" + (work.steps ? work.steps.length : 0) + " 步）") : "";
+    if (label) {
+      label.textContent = (expanded ? "收起" : "展开") + "工作过程" + countText;
+    }
+    if (!expanded) {
+      if (empty) {
+        empty.hidden = true;
+      }
+      if (list) {
+        list.hidden = true;
+      }
+    } else {
+      if (list) {
+        list.hidden = false;
+      }
+      if (!work.loaded) {
+        if (empty) {
+          empty.hidden = false;
+          empty.textContent = "正在读取步骤…";
+        }
+      } else if (!work.steps || !work.steps.length) {
+        if (empty) {
+          empty.hidden = false;
+          empty.textContent = work.active ? "还没有步骤，正在等它开工…" : "（没有步骤记录）";
+        }
+      } else {
+        if (empty) {
+          empty.hidden = true;
+        }
+        work.steps.forEach(function (step, index) {
+          var stepKey = String(step.id != null ? step.id : index);
+          var storeKey = work.taskId + "|" + stepKey;
+          var stepExpanded = state.groupStepExpanded[storeKey];
+          if (typeof stepExpanded !== "boolean") {
+            // 正在跑时自动展开步骤详情，随轮询更新
+            stepExpanded = !!work.active;
+          }
+          var li = buildStepItem(step, index, stepKey, stepExpanded);
+          li.dataset.workTaskId = work.taskId;
+          li.dataset.workStepKey = storeKey;
+          if (list) {
+            list.appendChild(li);
+          }
+        });
+      }
+    }
+    container.appendChild(frag);
+  }
+
+  function renderGroupRunningBubbles(session, shownTaskIds) {
+    activeGroupWorkForSession(session.id).forEach(function (work) {
+      if (shownTaskIds && shownTaskIds[work.taskId]) {
+        return;
+      }
+      var name = groupWorkDisplayName(work);
+      var item = makeEl("div", "msg agent group-running");
+      item.dataset.taskId = work.taskId;
+      var color = agentColorFor(work.agentId || name);
+      item.style.setProperty("--agent-accent", color.border);
+      var meta = makeEl("div", "msg-meta");
+      meta.appendChild(makeAgentAvatar(work.agentId, name));
+      meta.appendChild(makeEl("span", "who", name));
+      var n = work.steps && work.steps.length ? work.steps.length : 1;
+      meta.appendChild(makeEl("span", "group-running-status", "正在干活 · 第" + n + "步"));
+      var body = makeEl("div", "msg-body");
+      renderGroupWorkBlock(body, work);
+      item.appendChild(meta);
+      item.appendChild(body);
+      messageFeed.appendChild(item);
+    });
+  }
+
+  function groupMessageError(meta) {
+    var err = meta && meta.error ? String(meta.error).trim() : "";
+    if (!err) {
+      return "";
+    }
+    return "出错了：" + err;
+  }
+
+  function reconcileGroupWork(messages, sid) {
+    (messages || []).forEach(function (msg) {
+      if (!msg || msg.role !== "assistant") {
+        return;
+      }
+      var meta = msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+      var tid = meta.task_id || msg.task_id || "";
+      if (!tid) {
+        return;
+      }
+      var entry = ensureGroupWork(tid, null);
+      if (sid) {
+        entry.sessionId = sid;
+      }
+      var aid = meta.agent_id || msg.agent_id || entry.agentId;
+      if (aid) {
+        entry.agentId = aid;
+      }
+      var aname = msg.agent_name || meta.agent_name || "";
+      if (aname) {
+        entry.agentName = aname;
+      }
+      if (meta.pending === false || (meta.status && !isTaskActive(meta.status))) {
+        entry.active = false;
+      }
+    });
+  }
+
   function renderChat() {
     var session = activeSession();
     renderChatAgentChip();
+    renderGroupMemberBar();
     messageFeed.textContent = "";
+    var isGroup = !!(session && session.kind === "group");
+    messageInput.placeholder = isGroup
+      ? "群聊里写 @名字 说话（不 @ 就是全员都要回）"
+      : "输入消息…";
+    if (!isGroup) {
+      closeMentionPopover();
+    }
 
     if (!session) {
       chatTitle.textContent = "未选择会话";
@@ -890,22 +1318,49 @@
     }
 
     chatTitle.textContent = session.title || "新会话";
-    chatSub.textContent = "共 " + state.messages.length + " 条消息 · 本地保存";
+    var memberCount = Array.isArray(session.members) ? session.members.length : 0;
+    chatSub.textContent = isGroup
+      ? ("群聊 · " + memberCount + " 位成员 · 共 " + state.messages.length + " 条消息")
+      : ("共 " + state.messages.length + " 条消息 · 本地保存");
 
-    if (state.messages.length === 0) {
-      messageFeed.appendChild(makeEl("div", "empty-state", "还没有消息，在下方输入框发一条吧。"));
+    var activeWorks = isGroup ? activeGroupWorkForSession(session.id) : [];
+    if (state.messages.length === 0 && activeWorks.length === 0) {
+      messageFeed.appendChild(makeEl(
+        "div",
+        "empty-state",
+        isGroup ? "还没有消息，写一句，或 @某个成员 单独派活吧。" : "还没有消息，在下方输入框发一条吧。"
+      ));
       return;
     }
 
     messageFeed.appendChild(makeEl("div", "date-divider", "消息记录"));
+    var shownTaskIds = {};
     state.messages.forEach(function (msg) {
       var roleClass = msg.role === "user" ? "owner" : "agent";
       var isCoord = !!(msg.meta && msg.meta.coordinator);
+      var msgMeta = msg.meta && typeof msg.meta === "object" ? msg.meta : {};
       var fromMobile = !!(msg.meta && (msg.meta.from === "mobile" || msg.meta.source === "mobile"));
       var item = makeEl("div", "msg " + roleClass);
+      var agentName = msg.agent_name || msgMeta.agent_name || "";
+      var agentId = msgMeta.agent_id || msg.agent_id || "";
+      if (isGroup && roleClass === "agent") {
+        if (!agentId && agentName) {
+          agentId = findAgentIdByName(agentName);
+        }
+        var accent = agentColorFor(agentId || agentName);
+        item.classList.add("group-msg");
+        item.style.setProperty("--agent-accent", accent.border);
+        item.dataset.agentId = agentId;
+      }
 
       var meta = makeEl("div", "msg-meta");
+      if (isGroup && roleClass === "agent") {
+        meta.appendChild(makeAgentAvatar(agentId, agentName || "助手"));
+      }
       var whoText = roleClass === "owner" ? "我" : (isCoord ? "协调者" : "助手");
+      if (isGroup && roleClass === "agent") {
+        whoText = agentName || "助手";
+      }
       if (fromMobile && roleClass === "owner") {
         whoText = "我（手机" + (msg.meta.device_name ? " · " + msg.meta.device_name : "") + "）";
       }
@@ -917,6 +1372,30 @@
         renderCoordinatorBody(body, msg.meta);
       } else if (msg.content) {
         body.appendChild(makeEl("div", "msg-text", msg.content));
+      }
+      if (isGroup && roleClass === "agent") {
+        var errText = groupMessageError(msgMeta);
+        if (errText) {
+          body.appendChild(makeEl("div", "msg-error", errText));
+        }
+        var tid = msgMeta.task_id || msg.task_id || "";
+        if (tid) {
+          shownTaskIds[tid] = true;
+          var work = ensureGroupWork(tid, null);
+          if (!work.sessionId) {
+            work.sessionId = session.id;
+          }
+          if (!work.agentId && agentId) {
+            work.agentId = agentId;
+          }
+          if (!work.agentName && agentName) {
+            work.agentName = agentName;
+          }
+          if (msgMeta.pending === false || (msgMeta.status && !isTaskActive(msgMeta.status))) {
+            work.active = false;
+          }
+          renderGroupWorkBlock(body, work);
+        }
       }
       if (Array.isArray(msg.attachments) && msg.attachments.length) {
         var attWrap = makeEl("div", "msg-attachments");
@@ -935,6 +1414,10 @@
       item.appendChild(body);
       messageFeed.appendChild(item);
     });
+
+    if (isGroup) {
+      renderGroupRunningBubbles(session, shownTaskIds);
+    }
 
     if (state.autoScroll !== false) {
       feedScroll.scrollTop = feedScroll.scrollHeight;
@@ -1564,41 +2047,9 @@
     taskPlaceholder.hidden = true;
 
     state.steps.forEach(function (step, index) {
-      var status = step.status || "running";
-      var li = makeEl("li", "step");
-      if (status === "running") {
-        li.classList.add("is-active");
-      } else if (status === "done") {
-        li.classList.add("is-done");
-      } else if (status === "error") {
-        li.classList.add("is-error");
-      } else if (status === "stopped") {
-        li.classList.add("is-stopped");
-      }
       var stepKey = String(step.id != null ? step.id : index);
-      if (state.expandedSteps[stepKey]) {
-        li.classList.add("is-expanded");
-      }
-      li.dataset.stepKey = stepKey;
-
-      var head = makeEl("button", "step-head");
-      head.type = "button";
-      head.appendChild(makeEl("span", "step-num", String(index + 1)));
-
-      var content = makeEl("div", "step-content");
-      content.appendChild(makeEl("b", "", step.action || "步骤"));
-      content.appendChild(makeEl("small", "", step.detail || ""));
-      head.appendChild(content);
-      li.appendChild(head);
-
-      var summary = step.summary || "";
-      if (summary) {
-        li.appendChild(makeEl("div", "step-summary", summary));
-      } else {
-        // 没有摘要也保留节点，展开时显示占位文字
-        li.appendChild(makeEl("div", "step-summary", status === "running" ? "还在执行…" : "（没有输出摘要）"));
-      }
-      stepList.appendChild(li);
+      // 复用 buildStepItem，群聊工作过程用同一套步骤渲染
+      stepList.appendChild(buildStepItem(step, index, stepKey, !!state.expandedSteps[stepKey]));
     });
   }
 
@@ -1954,6 +2405,345 @@
     });
   }
 
+  // ---------- T33 新建群聊弹窗 + @名字联想 ----------
+
+  function groupMemberMentionName(mid) {
+    var agent = findAgent(mid);
+    if (agent && agent.name) {
+      return agent.name;
+    }
+    var entry = null;
+    Object.keys(state.groupWork).forEach(function (tid) {
+      var work = state.groupWork[tid];
+      if (!entry && work && work.agentId === mid && work.agentName) {
+        entry = work;
+      }
+    });
+    if (entry && entry.agentName) {
+      return entry.agentName;
+    }
+    for (var i = state.messages.length - 1; i >= 0; i -= 1) {
+      var msg = state.messages[i];
+      var meta = msg && msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+      if (msg && msg.role === "assistant" && (meta.agent_id === mid || msg.agent_id === mid)) {
+        var name = msg.agent_name || meta.agent_name || "";
+        if (name) {
+          return name;
+        }
+      }
+    }
+    return mid || "";
+  }
+
+  function groupMentionMembers() {
+    var session = activeSession();
+    if (!session || session.kind !== "group") {
+      return [];
+    }
+    var members = Array.isArray(session.members) ? session.members : [];
+    var out = [];
+    members.forEach(function (mid) {
+      var name = groupMemberMentionName(mid);
+      if (mid && name) {
+        out.push({ id: mid, name: name });
+      }
+    });
+    return out;
+  }
+
+  function closeMentionPopover() {
+    state.groupMention.open = false;
+    state.groupMention.items = [];
+    state.groupMention.activeIndex = 0;
+    state.groupMention.query = "";
+    if (mentionPopover) {
+      mentionPopover.hidden = true;
+    }
+    if (mentionList) {
+      mentionList.textContent = "";
+    }
+  }
+
+  function renderMentionList() {
+    if (!mentionList) {
+      return;
+    }
+    mentionList.textContent = "";
+    var items = state.groupMention.items || [];
+    items.forEach(function (item, index) {
+      var btn = makeEl("button", "mention-item");
+      btn.type = "button";
+      btn.setAttribute("role", "option");
+      btn.dataset.index = String(index);
+      btn.dataset.agentId = item.id;
+      if (index === state.groupMention.activeIndex) {
+        btn.classList.add("is-active");
+        btn.setAttribute("aria-selected", "true");
+      } else {
+        btn.setAttribute("aria-selected", "false");
+      }
+      btn.appendChild(makeAgentAvatar(item.id, item.name, "agent-avatar-sm"));
+      btn.appendChild(makeEl("span", "mention-name", item.name));
+      mentionList.appendChild(btn);
+    });
+  }
+
+  function updateMentionPopover() {
+    var session = activeSession();
+    if (!session || session.kind !== "group") {
+      closeMentionPopover();
+      return;
+    }
+    var input = messageInput;
+    var caret = typeof input.selectionStart === "number" ? input.selectionStart : input.value.length;
+    var before = input.value.slice(0, caret);
+    var atPos = before.lastIndexOf("@");
+    if (atPos < 0) {
+      closeMentionPopover();
+      return;
+    }
+    if (atPos > 0 && !/\s/.test(before.charAt(atPos - 1))) {
+      closeMentionPopover();
+      return;
+    }
+    var query = before.slice(atPos + 1);
+    if (query.indexOf("\n") !== -1 || query.length > 40) {
+      closeMentionPopover();
+      return;
+    }
+    var q = query.toLowerCase();
+    var items = groupMentionMembers().filter(function (item) {
+      return !q || item.name.toLowerCase().indexOf(q) !== -1;
+    });
+    if (!items.length) {
+      closeMentionPopover();
+      return;
+    }
+    var changed = !state.groupMention.open || state.groupMention.query !== query;
+    state.groupMention.open = true;
+    state.groupMention.items = items;
+    state.groupMention.query = query;
+    state.groupMention.start = atPos;
+    if (changed) {
+      state.groupMention.activeIndex = 0;
+    }
+    if (state.groupMention.activeIndex >= items.length) {
+      state.groupMention.activeIndex = 0;
+    }
+    renderMentionList();
+    if (mentionPopover) {
+      mentionPopover.hidden = false;
+    }
+  }
+
+  function selectMention(index) {
+    var items = state.groupMention.items || [];
+    var item = items[index];
+    if (!item) {
+      return;
+    }
+    var input = messageInput;
+    var caret = typeof input.selectionStart === "number" ? input.selectionStart : input.value.length;
+    var start = state.groupMention.start;
+    if (start < 0 || start > caret) {
+      start = caret;
+    }
+    var insert = "@" + item.name + " ";
+    input.value = input.value.slice(0, start) + insert + input.value.slice(caret);
+    var pos = start + insert.length;
+    if (input.setSelectionRange) {
+      input.setSelectionRange(pos, pos);
+    }
+    closeMentionPopover();
+    autoResize();
+    input.focus();
+  }
+
+  function moveMentionActive(delta) {
+    var items = state.groupMention.items || [];
+    if (!items.length) {
+      return;
+    }
+    var next = state.groupMention.activeIndex + delta;
+    if (next < 0) {
+      next = items.length - 1;
+    }
+    if (next >= items.length) {
+      next = 0;
+    }
+    state.groupMention.activeIndex = next;
+    renderMentionList();
+  }
+
+  function groupChoiceBoxes() {
+    if (!groupMemberList) {
+      return [];
+    }
+    return Array.prototype.slice.call(
+      groupMemberList.querySelectorAll("input[type='checkbox']")
+    );
+  }
+
+  function updateGroupPickCount() {
+    if (!groupPickCount) {
+      return;
+    }
+    var boxes = groupChoiceBoxes();
+    var checked = 0;
+    boxes.forEach(function (box) {
+      if (box.checked) {
+        checked += 1;
+      }
+    });
+    groupPickCount.textContent = "已选 " + checked + " / " + boxes.length;
+  }
+
+  function renderGroupMemberChoices() {
+    if (!groupMemberList) {
+      return;
+    }
+    groupMemberList.textContent = "";
+    var items = Array.isArray(state.agents.items) ? state.agents.items : [];
+    if (!items.length) {
+      groupMemberList.appendChild(makeEl(
+        "div",
+        "agent-empty",
+        state.agents.loaded
+          ? "还没有智能体，先点智能体区的「＋ 添加」添加一个。"
+          : "正在读取智能体…"
+      ));
+      if (groupPickCount) {
+        groupPickCount.textContent = "0";
+      }
+      return;
+    }
+    items.forEach(function (item) {
+      var id = item && item.id ? String(item.id) : "";
+      if (!id) {
+        return;
+      }
+      var label = makeEl("label", "group-member-choice");
+      var box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = id;
+      box.checked = true;
+      box.addEventListener("change", updateGroupPickCount);
+      label.appendChild(box);
+      label.appendChild(makeAgentAvatar(id, item.name || id, "agent-avatar-sm"));
+      var main = makeEl("span", "group-member-choice-main");
+      main.appendChild(makeEl("span", "group-member-choice-name", item.name || id));
+      var info = groupMemberStatus(item, null);
+      main.appendChild(makeEl("span", "group-member-choice-status " + info.cls, info.text));
+      label.appendChild(main);
+      groupMemberList.appendChild(label);
+    });
+    updateGroupPickCount();
+  }
+
+  function openGroupCreateDialog() {
+    if (!groupCreateOverlay) {
+      return;
+    }
+    if (groupTitleInput) {
+      groupTitleInput.value = "";
+    }
+    if (groupCreateError) {
+      groupCreateError.textContent = "";
+    }
+    renderGroupMemberChoices();
+    groupCreateOverlay.hidden = false;
+    if (!state.agents.loaded) {
+      loadAgents().then(function () {
+        if (groupCreateOverlay && !groupCreateOverlay.hidden) {
+          renderGroupMemberChoices();
+        }
+      });
+    }
+    if (groupTitleInput) {
+      groupTitleInput.focus();
+    }
+  }
+
+  function closeGroupCreateDialog() {
+    if (!groupCreateOverlay) {
+      return;
+    }
+    groupCreateOverlay.hidden = true;
+    if (groupCreateError) {
+      groupCreateError.textContent = "";
+    }
+  }
+
+  function createGroupFromDialog() {
+    if (!groupCreateOverlay || state.groupCreating) {
+      return;
+    }
+    var ids = [];
+    groupChoiceBoxes().forEach(function (box) {
+      if (box.checked && box.value) {
+        ids.push(String(box.value));
+      }
+    });
+    if (!ids.length) {
+      if (groupCreateError) {
+        groupCreateError.textContent = "至少选择一个智能体才能建群聊";
+      }
+      return;
+    }
+    var title = groupTitleInput ? groupTitleInput.value.trim() : "";
+    // T33：POST /api/sessions {kind:"group", members:[agent id], title?}
+    var payload = { kind: "group", members: ids };
+    if (title) {
+      payload.title = title;
+    }
+    state.groupCreating = true;
+    if (groupCreateConfirmBtn) {
+      groupCreateConfirmBtn.disabled = true;
+    }
+    if (groupCreateError) {
+      groupCreateError.textContent = "";
+    }
+    apiJson("/api/sessions", "POST", payload).then(function (data) {
+      state.groupCreating = false;
+      if (groupCreateConfirmBtn) {
+        groupCreateConfirmBtn.disabled = false;
+      }
+      var session = data && data.session ? data.session : null;
+      if (!session) {
+        throw new Error("后端没有返回新建的群聊");
+      }
+      state.sessions.unshift(session);
+      state.activeId = session.id;
+      state.agentFilter = "";
+      saveActiveId(session.id);
+      state.messages = [];
+      state.task = null;
+      state.steps = [];
+      state.expandedSteps = {};
+      closeGroupCreateDialog();
+      renderSessions();
+      renderChat();
+      renderTask();
+      renderTaskOverview();
+      renderAgents();
+      loadSessionTasks(session.id);
+      loadMessages(session.id).catch(function () {});
+      if (state.view !== "chat") {
+        setView("chat");
+      }
+      messageInput.focus();
+      toast("已新建群聊：" + (session.title || ""));
+    }, function (err) {
+      state.groupCreating = false;
+      if (groupCreateConfirmBtn) {
+        groupCreateConfirmBtn.disabled = false;
+      }
+      if (groupCreateError) {
+        groupCreateError.textContent = "建群失败：" + (err && err.message ? err.message : "网络错误");
+      }
+    });
+  }
+
   // ---------- T31 主界面常驻「智能体」列表 + 添加/编辑弹窗 ----------
 
   function loadSessionAgents() {
@@ -2013,6 +2803,13 @@
       return;
     }
     var session = activeSession();
+    if (session && session.kind === "group") {
+      var count = Array.isArray(session.members) ? session.members.length : 0;
+      chatAgentChip.hidden = false;
+      chatAgentChip.textContent = "群聊 · " + count + " 人";
+      chatAgentChip.title = "群聊里写 @名字 单独派活，不 @ 全员都要回";
+      return;
+    }
     var aid = session ? agentForSession(session.id) : "";
     var agent = aid ? findAgent(aid) : null;
     if (!agent) {
@@ -2233,8 +3030,8 @@
     if (emptyEl && emptyEl.parentNode) {
       emptyEl.parentNode.removeChild(emptyEl);
     }
-    var currentAgentId = "";
-    if (state.activeId && activeSession()) {
+    var currentAgentId = state.agentFilter || "";
+    if (!currentAgentId && state.activeId && activeSession() && activeSession().kind !== "group") {
       currentAgentId = agentForSession(state.activeId);
     }
     var seen = {};
@@ -2280,6 +3077,8 @@
       state.agents.defaultId = data.default_id ||
         (state.agents.items.length ? (state.agents.items[0].id || "") : "");
       renderAgents();
+      // T33：群成员状态条跟着 /api/agents 的 3 秒轮询更新（名字用改过的新名字）
+      renderGroupMemberBar();
       return data;
     }, function (err) {
       state.agents.busy = false;
@@ -2304,27 +3103,16 @@
     if (!agent) {
       return;
     }
-    var session = activeSession();
-    if (!session) {
-      createSessionRemote(agentId).then(function () {
-        toast("已新建会话，使用智能体：" + (agent.name || ""));
-        if (state.view !== "chat") {
-          setView("chat");
-        }
-        messageInput.focus();
-      }).catch(function (err) {
-        toast("新建会话失败：" + (err && err.message ? err.message : "网络错误"));
-      });
-      return;
+    // T33：点智能体筛选下面的会话列表（它的单聊 + 它参加的群聊），再点一次取消
+    if (state.agentFilter === agentId) {
+      state.agentFilter = "";
+      toast("已显示全部会话");
+    } else {
+      state.agentFilter = agentId;
+      toast("只看「" + (agent.name || "") + "」的单聊和群聊（再点一次取消）");
     }
-    state.sessionAgents[session.id] = agentId;
-    saveSessionAgents();
+    renderSessions();
     renderAgents();
-    renderChat();
-    toast("当前会话改用智能体：" + (agent.name || ""));
-    if (state.view !== "chat") {
-      setView("chat");
-    }
   }
 
   function copyInstallHint(text) {
@@ -3167,8 +3955,157 @@
       if (data.session) {
         updateSessionLocal(data.session);
       }
+      var loadedSession = findSession(id);
+      if (loadedSession && loadedSession.kind === "group") {
+        reconcileGroupWork(state.messages, id);
+      }
       renderSessions();
       renderChat();
+    });
+  }
+
+  // ---------- T33 群聊：任务步骤轮询与工作过程 ----------
+
+  function registerGroupSendTasks(sid, data) {
+    var tasks = data && Array.isArray(data.tasks) ? data.tasks : [];
+    tasks.forEach(function (item) {
+      if (!item || !item.task_id) {
+        return;
+      }
+      var agent = item.agent_id ? findAgent(item.agent_id) : null;
+      var entry = ensureGroupWork(item.task_id, {
+        sessionId: sid,
+        agentId: item.agent_id || "",
+        agentName: agent ? (agent.name || "") : "",
+        status: "running",
+        active: true,
+        lastAt: 0,
+        startedAt: Date.now()
+      });
+      if (!entry.touched) {
+        entry.expanded = true;
+      }
+      // 立刻显示「正在干活」，随后轮询每一步
+      refreshGroupWork(item.task_id);
+    });
+    renderGroupMemberBar();
+  }
+
+  function refreshGroupWork(tid) {
+    var entry = state.groupWork[tid];
+    if (!entry || entry.loading) {
+      return Promise.resolve();
+    }
+    entry.loading = true;
+    entry.lastAt = Date.now();
+    var wasActive = !!entry.active;
+    return api("/api/tasks/" + encodeURIComponent(tid)).then(function (data) {
+      entry.loading = false;
+      var task = data && data.task ? data.task : {};
+      var meta = task.meta && typeof task.meta === "object" ? task.meta : {};
+      entry.task = task;
+      if (task.status) {
+        entry.status = task.status;
+      }
+      entry.steps = Array.isArray(data && data.steps) ? data.steps : [];
+      entry.loaded = true;
+      if (task.agent_id && !entry.agentId) {
+        entry.agentId = task.agent_id;
+      }
+      var agent = entry.agentId ? findAgent(entry.agentId) : null;
+      if (agent && agent.name) {
+        entry.agentName = agent.name;
+      } else if (meta.agent_name && !entry.agentName) {
+        entry.agentName = meta.agent_name;
+      }
+      if (task.error && !entry.error) {
+        entry.error = String(task.error);
+      }
+      if (!isTaskActive(entry.status)) {
+        entry.active = false;
+        var sid = entry.sessionId;
+        if (sid && wasActive) {
+          loadSessions().catch(function () {});
+          loadTaskOverview();
+          if (state.activeId === sid) {
+            loadMessages(sid).catch(function () {});
+          }
+        }
+      }
+      if (state.activeId === entry.sessionId) {
+        renderChat();
+      }
+      renderGroupMemberBar();
+      return data;
+    }, function () {
+      entry.loading = false;
+    });
+  }
+
+  function pollGroupWorkTick() {
+    var now = Date.now();
+    Object.keys(state.groupWork).forEach(function (tid) {
+      var work = state.groupWork[tid];
+      if (!work || !work.active || work.loading) {
+        return;
+      }
+      if (now - (work.lastAt || 0) < 700) {
+        return;
+      }
+      refreshGroupWork(tid);
+    });
+  }
+
+  function toggleGroupWork(tid) {
+    var work = state.groupWork[tid];
+    if (!work) {
+      return;
+    }
+    work.expanded = !work.expanded;
+    work.touched = true;
+    if (work.expanded && !work.loaded) {
+      refreshGroupWork(tid);
+    }
+    renderChat();
+  }
+
+  function loadGroupSessionTasks(sid) {
+    return api("/api/sessions/" + encodeURIComponent(sid) + "/tasks").then(function (data) {
+      if (state.activeId !== sid) {
+        return;
+      }
+      var tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      tasks.forEach(function (task) {
+        if (!task || !task.id) {
+          return;
+        }
+        var meta = task.meta && typeof task.meta === "object" ? task.meta : {};
+        var entry = ensureGroupWork(task.id, null);
+        entry.sessionId = sid;
+        if (task.agent_id) {
+          entry.agentId = task.agent_id;
+        }
+        var agent = entry.agentId ? findAgent(entry.agentId) : null;
+        entry.agentName = (agent && agent.name) || meta.agent_name || entry.agentName;
+        entry.status = task.status || entry.status;
+        if (task.created_at) {
+          entry.startedAt = task.created_at;
+        }
+        entry.active = isTaskActive(entry.status);
+        if (entry.active && !entry.touched) {
+          entry.expanded = true;
+        }
+      });
+      tasks.forEach(function (task) {
+        var work = task && task.id ? state.groupWork[task.id] : null;
+        if (work && work.sessionId === sid && work.active) {
+          refreshGroupWork(work.taskId);
+        }
+      });
+      renderChat();
+      renderGroupMemberBar();
+    }).catch(function () {
+      /* 任务列表加载失败不影响群聊窗口 */
     });
   }
 
@@ -3277,6 +4214,13 @@
       renderTask();
       return Promise.resolve();
     }
+    var session = findSession(sid);
+    if (session && session.kind === "group") {
+      state.task = null;
+      state.steps = [];
+      renderTask();
+      return loadGroupSessionTasks(sid);
+    }
     return api("/api/sessions/" + encodeURIComponent(sid) + "/tasks").then(function (data) {
       if (state.activeId !== sid) {
         return;
@@ -3321,6 +4265,8 @@
     if (!state.agents.busy && Date.now() - state.agents.lastAt >= 3000) {
       loadAgents();
     }
+    // T33：群聊里正在跑的成员任务轮询步骤，直到各自完成
+    pollGroupWorkTick();
     if (state.view === "settings" || state.view === "mobile") {
       updateMobileCountdown();
       if (Date.now() - state.lastMobilePollAt >= 3000) {
@@ -3390,6 +4336,7 @@
   }
 
   function selectSession(id) {
+    closeMentionPopover();
     state.activeId = id;
     state.taskPinnedId = null;
     saveActiveId(id);
@@ -3468,13 +4415,21 @@
 
     setSending(true);
     var targetId = null;
+    var isGroupRequest = false;
+    closeMentionPopover();
 
     ensureActiveSession().then(function (session) {
       targetId = session.id;
+      isGroupRequest = session.kind === "group";
       var payload = { content: text, attachments: attachments };
-      var agentId = agentForSession(session.id);
-      if (agentId) {
-        payload.agent_id = agentId;
+      if (!isGroupRequest) {
+        var agentId = agentForSession(session.id);
+        if (agentId) {
+          payload.agent_id = agentId;
+        }
+      } else if (!attachments.length) {
+        // T33 群聊：只传 content、不传 agent_id，让后端按 @名字 解析派活
+        payload = { content: text };
       }
       return apiJson(
         "/api/sessions/" + encodeURIComponent(session.id) + "/messages",
@@ -3490,11 +4445,16 @@
       if (data.session) {
         updateSessionLocal(data.session);
       }
+      if (isGroupRequest) {
+        registerGroupSendTasks(targetId, data);
+      }
       if (state.activeId === targetId) {
         state.messages = state.messages.concat(Array.isArray(data.messages) ? data.messages : []);
         renderChat();
       }
-      if (data.task) {
+      if (isGroupRequest) {
+        loadTaskOverview();
+      } else if (data.task) {
         state.taskPinnedId = null;
         state.task = data.task;
         state.steps = [];
@@ -10579,6 +11539,93 @@
 
   // ---------- 事件绑定 ----------
 
+  // ---------- T33 群聊事件：建群、筛选、@联想、工作过程展开 ----------
+
+  if (newGroupBtn) {
+    newGroupBtn.addEventListener("click", openGroupCreateDialog);
+  }
+  if (sessionFilterClearBtn) {
+    sessionFilterClearBtn.addEventListener("click", function () {
+      state.agentFilter = "";
+      renderSessions();
+      renderAgents();
+    });
+  }
+  if (groupCreateOverlay) {
+    groupCreateOverlay.addEventListener("click", function (event) {
+      if (event.target === groupCreateOverlay) {
+        closeGroupCreateDialog();
+      }
+    });
+  }
+  if (groupCreateCloseBtn) {
+    groupCreateCloseBtn.addEventListener("click", closeGroupCreateDialog);
+  }
+  if (groupCreateCancelBtn) {
+    groupCreateCancelBtn.addEventListener("click", closeGroupCreateDialog);
+  }
+  if (groupCreateConfirmBtn) {
+    groupCreateConfirmBtn.addEventListener("click", createGroupFromDialog);
+  }
+  if (mentionList) {
+    mentionList.addEventListener("click", function (event) {
+      var btn = event.target.closest(".mention-item");
+      if (!btn) {
+        return;
+      }
+      selectMention(Number(btn.dataset.index));
+    });
+  }
+  if (mentionPopover) {
+    mentionPopover.addEventListener("mousedown", function (event) {
+      // 点候选时别让输入框失焦
+      event.preventDefault();
+    });
+  }
+  document.addEventListener("mousedown", function (event) {
+    if (!state.groupMention.open) {
+      return;
+    }
+    if (mentionPopover && mentionPopover.contains(event.target)) {
+      return;
+    }
+    if (event.target === messageInput) {
+      return;
+    }
+    closeMentionPopover();
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") {
+      return;
+    }
+    if (state.groupMention.open) {
+      closeMentionPopover();
+      return;
+    }
+    if (groupCreateOverlay && !groupCreateOverlay.hidden) {
+      closeGroupCreateDialog();
+    }
+  });
+  if (messageFeed) {
+    messageFeed.addEventListener("click", function (event) {
+      var toggle = event.target.closest(".group-work-toggle");
+      if (toggle) {
+        toggleGroupWork(toggle.dataset.taskId);
+        return;
+      }
+      var head = event.target.closest(".step-head");
+      if (!head) {
+        return;
+      }
+      var li = head.closest(".step");
+      if (!li || !li.dataset.workStepKey) {
+        return;
+      }
+      var expanded = li.classList.toggle("is-expanded");
+      state.groupStepExpanded[li.dataset.workStepKey] = expanded;
+    });
+  }
+
   newSessionBtn.addEventListener("click", function () {
     createSessionRemote().then(function () {
       toast("已新建会话");
@@ -11069,8 +12116,39 @@
     sendMessage();
   });
 
-  messageInput.addEventListener("input", autoResize);
+  messageInput.addEventListener("input", function () {
+    autoResize();
+    updateMentionPopover();
+  });
   messageInput.addEventListener("keydown", function (event) {
+    var mentionOpen = state.groupMention.open && state.groupMention.items.length > 0;
+    if (mentionOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        moveMentionActive(1);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        moveMentionActive(-1);
+        return;
+      }
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        selectMention(state.groupMention.activeIndex);
+        return;
+      }
+      if (event.key === "Tab" && !event.isComposing) {
+        event.preventDefault();
+        selectMention(state.groupMention.activeIndex);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMentionPopover();
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       sendMessage();
