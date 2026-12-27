@@ -1265,6 +1265,10 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         finally:
             conn.close()
 
+        # 状态已经落库，句柄先放掉：下面的通知/自动化回调可能慢（要发网络请求），
+        # 别让「停止/重试」在这一刻看到任务还在跑而回 409。
+        _unregister_handle(handle)
+
         # T14a：任务结束事件（完成/失败等）通知；没配机器人时内部直接跳过
         if final_task is not None:
             try:
