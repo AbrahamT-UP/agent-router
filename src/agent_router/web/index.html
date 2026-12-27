@@ -116,7 +116,7 @@
       <div class="pane-head">
         <div class="pane-title">
           <span>任务面板</span>
-          <span class="pane-count" id="taskCount">占位</span>
+          <span class="pane-count" id="taskCount">0</span>
         </div>
       </div>
       <div class="task-body">
@@ -126,27 +126,18 @@
             <span id="taskStatus">当前任务：暂无进行中的任务</span>
           </div>
           <p class="task-desc" id="taskDesc">在聊天区发送消息后，这里会显示任务状态和步骤进度。</p>
+          <div class="task-meta" id="taskMeta" hidden>
+            <span id="taskElapsed">用时 0 秒</span>
+            <span id="taskTokens">Token 0</span>
+          </div>
+          <div class="task-actions" id="taskActions" hidden>
+            <button type="button" class="task-btn danger" id="stopTaskBtn">停止</button>
+            <button type="button" class="task-btn" id="retryTaskBtn">重试</button>
+          </div>
         </div>
         <div class="task-section-title">步骤条</div>
-        <ol class="steps" id="stepList">
-          <li class="step is-active">
-            <span class="step-num">1</span>
-            <div><b>理解需求</b><small>等待开始</small></div>
-          </li>
-          <li class="step">
-            <span class="step-num">2</span>
-            <div><b>拆解计划</b><small>占位</small></div>
-          </li>
-          <li class="step">
-            <span class="step-num">3</span>
-            <div><b>执行任务</b><small>占位</small></div>
-          </li>
-          <li class="step">
-            <span class="step-num">4</span>
-            <div><b>检查结果</b><small>占位</small></div>
-          </li>
-        </ol>
-        <div class="task-placeholder">更多任务能力将在后续版本接入。</div>
+        <ol class="steps" id="stepList"></ol>
+        <div class="task-placeholder" id="taskPlaceholder">在聊天区发送消息后，这里会一步步显示执行步骤。</div>
       </div>
     </aside>
   </main>

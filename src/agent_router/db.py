@@ -15,7 +15,10 @@ from pathlib import Path
 
 from . import config as cfgmod
 
-TASK_STATUSES = ("queued", "running", "needs_input", "done", "failed", "cancelled", "interrupted")
+TASK_STATUSES = (
+    "queued", "running", "needs_input", "done", "failed",
+    "cancelled", "interrupted", "timeout",
+)
 
 MIGRATIONS: list[tuple[int, str]] = [
     (
@@ -106,6 +109,36 @@ MIGRATIONS: list[tuple[int, str]] = [
         """
         -- T6：消息增加附件字段（JSON 数组，记录上传附件的 id、文件名、大小等）
         ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+        """,
+    ),
+    (
+        3,
+        """
+        -- T7：任务执行器需要的字段与步骤表
+        ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'readonly';
+        ALTER TABLE tasks ADD COLUMN final_answer TEXT NOT NULL DEFAULT '';
+        ALTER TABLE tasks ADD COLUMN exit_code INTEGER;
+        ALTER TABLE tasks ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN tokens_in INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN num_turns INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN assistant_message_id TEXT NOT NULL DEFAULT '';
+
+        CREATE TABLE IF NOT EXISTS steps (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            idx         INTEGER NOT NULL DEFAULT 0,
+            kind        TEXT NOT NULL DEFAULT 'tool',
+            tool        TEXT NOT NULL DEFAULT '',
+            action      TEXT NOT NULL DEFAULT '',
+            detail      TEXT NOT NULL DEFAULT '',
+            summary     TEXT NOT NULL DEFAULT '',
+            status      TEXT NOT NULL DEFAULT 'running',
+            ts          INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_steps_task ON steps(task_id, idx, id);
         """,
     ),
 ]
@@ -252,6 +285,33 @@ def add_message(
     return mid
 
 
+def update_message(
+    conn: sqlite3.Connection,
+    message_id: str,
+    *,
+    content: str | None = None,
+    tokens_in: int | None = None,
+    tokens_out: int | None = None,
+    meta: dict | None = None,
+) -> bool:
+    """更新一条消息（T7：任务完成后回填占位答复）。"""
+    fields: dict = {}
+    if content is not None:
+        fields["content"] = content
+    if tokens_in is not None:
+        fields["tokens_in"] = int(tokens_in)
+    if tokens_out is not None:
+        fields["tokens_out"] = int(tokens_out)
+    if meta is not None:
+        fields["meta"] = json.dumps(meta, ensure_ascii=False)
+    if not fields:
+        return False
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn:
+        cur = conn.execute(f"UPDATE messages SET {cols} WHERE id=?", (*fields.values(), message_id))
+    return cur.rowcount > 0
+
+
 def list_messages(conn: sqlite3.Connection, session_id: str) -> list[dict]:
     rows = conn.execute(
         "SELECT id, role, content, attachments, created_at, tokens_in, tokens_out, meta FROM messages"
@@ -283,15 +343,16 @@ def create_task(
     model: str = "",
     branch: str = "",
     meta: dict | None = None,
+    mode: str = "readonly",
 ) -> str:
     tid = new_id("t_")
     ts = now_ms()
     with conn:
         conn.execute(
-            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, created_at, meta)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                tid, session_id, title, prompt, "queued", workdir, branch, cli, model,
+                tid, session_id, title, prompt, "queued", workdir, branch, cli, model, mode,
                 ts, json.dumps(meta or {}, ensure_ascii=False),
             ),
         )
@@ -303,6 +364,9 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
     allowed = {
         "title", "status", "workdir", "branch", "cli", "model",
         "started_at", "finished_at", "error", "meta", "session_id",
+        "mode", "final_answer", "exit_code", "duration_ms",
+        "tokens_in", "tokens_out", "cached_tokens", "cost_usd", "num_turns",
+        "assistant_message_id",
     }
     bad = set(fields) - allowed
     if bad:
@@ -361,6 +425,63 @@ def list_task_events(conn: sqlite3.Connection, task_id: str) -> list[dict]:
         "SELECT id, ts, kind, data FROM task_events WHERE task_id=? ORDER BY id", (task_id,)
     )
     return [{**dict(r), "data": json.loads(r["data"] or "{}")} for r in rows]
+
+
+# ---------- 任务步骤（T7 执行器） ----------
+
+def add_step(
+    conn: sqlite3.Connection,
+    task_id: str,
+    action: str,
+    detail: str = "",
+    *,
+    kind: str = "tool",
+    tool: str = "",
+    summary: str = "",
+    status: str = "running",
+) -> int:
+    """给任务加一条步骤，返回自增编号。"""
+    ts = now_ms()
+    with conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(idx), -1) + 1 AS n FROM steps WHERE task_id=?",
+            (task_id,),
+        ).fetchone()
+        idx = int(row["n"])
+        cur = conn.execute(
+            "INSERT INTO steps(task_id, idx, kind, tool, action, detail, summary, status, ts)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (task_id, idx, kind, tool, action, detail, summary, status, ts),
+        )
+    return int(cur.lastrowid)
+
+
+def update_step(
+    conn: sqlite3.Connection,
+    step_id: int,
+    *,
+    status: str | None = None,
+    summary: str | None = None,
+) -> None:
+    fields: dict = {}
+    if status is not None:
+        fields["status"] = status
+    if summary is not None:
+        fields["summary"] = summary
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn:
+        conn.execute(f"UPDATE steps SET {cols} WHERE id=?", (*fields.values(), step_id))
+
+
+def list_steps(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, task_id, idx, kind, tool, action, detail, summary, status, ts"
+        " FROM steps WHERE task_id=? ORDER BY idx, id",
+        (task_id,),
+    )
+    return [dict(r) for r in rows]
 
 
 # ---------- 用量 ----------

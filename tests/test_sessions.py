@@ -5,10 +5,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shlex
 import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -16,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from agent_router import db, web  # noqa: E402
+from agent_router import db, executor, web  # noqa: E402
 
 
 class SessionsApiTest(unittest.TestCase):
@@ -24,13 +26,46 @@ class SessionsApiTest(unittest.TestCase):
 
     def setUp(self):
         self._old_home = os.environ.get("AGENT_ROUTER_HOME")
+        self._old_path = os.environ.get("PATH", "")
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
         os.environ["AGENT_ROUTER_HOME"] = str(self.home)
+        self._install_fake_claude()
         self._start_server()
+
+    def _install_fake_claude(self):
+        """T7 后发消息会真的起默认 claude，这里在临时 PATH 里放一个假 claude，避免真调模型。"""
+        script = self.home / "fake_claude.py"
+        script.write_text(
+            "import json\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': '测试完成',"
+            " 'total_cost_usd': 0, 'num_turns': 1, 'duration_ms': 5,"
+            " 'usage': {'input_tokens': 1, 'output_tokens': 1}}, ensure_ascii=False), flush=True)\n",
+            encoding="utf-8",
+        )
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        if os.name == "nt":
+            cmd = bin_dir / "claude.cmd"
+            cmd.write_text(
+                f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8"
+            )
+        else:
+            wrapper = bin_dir / "claude"
+            wrapper.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + self._old_path
 
     def tearDown(self):
         self._stop_server()
+        # 等后台任务线程收尾，避免临时目录删掉后还在写库
+        deadline = time.monotonic() + 3
+        while executor.active_task_ids() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.environ["PATH"] = self._old_path
         if self._old_home is None:
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:

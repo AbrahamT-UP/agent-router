@@ -1,0 +1,817 @@
+"""T7 任务执行器：起命令行智能体（CLI），把 stream-json 事件翻译成中文步骤。
+
+要点：
+- 只用标准库；不经过 shell，统一走 runner.run_process（独立进程组、逐行回调）
+- Claude Code：用 shutil.which 找完整路径，`-p <任务> --output-format stream-json --verbose`，
+  只读模式不给写权限，完全放开才加 --dangerously-skip-permissions
+- 其它 CLI：纯文本输出兜底，整段输出当最终答复，不解析步骤也不报错
+- 任务/步骤落 SQLite，重启后还能看到；支持停止（整组终止）、超时、重试
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import config as cfgmod
+from . import db, runner
+
+# 权限模式：对外接受中文或英文，内部统一成这两个值
+MODE_READONLY = "readonly"
+MODE_FULL = "full"
+MODE_LABELS = {MODE_READONLY: "只读", MODE_FULL: "完全放开"}
+_MODE_ALIASES = {
+    "readonly": MODE_READONLY,
+    "read": MODE_READONLY,
+    "只读": MODE_READONLY,
+    "只读模式": MODE_READONLY,
+    "full": MODE_FULL,
+    "open": MODE_FULL,
+    "放开": MODE_FULL,
+    "完全放开": MODE_FULL,
+    "完全放开模式": MODE_FULL,
+}
+
+# 任务状态用库里的英文值，界面显示中文
+STATUS_LABELS = {
+    "queued": "排队中",
+    "running": "跑着",
+    "needs_input": "等待输入",
+    "done": "完成",
+    "failed": "失败",
+    "cancelled": "已停止",
+    "interrupted": "已中断",
+    "timeout": "超时",
+}
+
+# 默认超时（秒），配置读取失败时兜底用
+DEFAULT_TIMEOUT_SECONDS = 1800.0
+# 参数要点最多显示多少字、工具输出摘要最多显示多少字
+PARAM_LIMIT = 80
+SUMMARY_LIMIT = 200
+
+# 工具名 -> 中文动作
+TOOL_ACTIONS = {
+    "Read": "读文件",
+    "Write": "改文件",
+    "Edit": "改文件",
+    "MultiEdit": "改文件",
+    "Bash": "跑命令",
+    "Grep": "搜内容",
+    "Glob": "找文件",
+    "TodoWrite": "列计划",
+    "Task": "子任务",
+    "WebFetch": "抓网页",
+    "WebSearch": "搜索",
+}
+
+# 只读模式允许的工具：只给读/查，不给写文件/改文件
+READONLY_ALLOWED_TOOLS = "Read,Glob,Grep"
+
+_CLAUDE_NAMES = ("claude", "claude.exe", "claude.cmd", "claude.bat")
+
+
+class ExecutorError(Exception):
+    """执行器相关错误，消息是给用户看的中文。"""
+
+
+# ---------------------------------------------------------------------------
+# 运行中的任务登记表
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class TaskHandle:
+    """一个正在跑的任务的句柄；停止时用。"""
+
+    task_id: str
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    proc: subprocess.Popen | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    thread: threading.Thread | None = None
+
+
+_active: dict[str, TaskHandle] = {}
+_active_lock = threading.Lock()
+
+
+def _register_handle(handle: TaskHandle) -> None:
+    with _active_lock:
+        _active[handle.task_id] = handle
+
+
+def _unregister_handle(handle: TaskHandle) -> None:
+    with _active_lock:
+        if _active.get(handle.task_id) is handle:
+            _active.pop(handle.task_id, None)
+
+
+def get_handle(task_id: str) -> TaskHandle | None:
+    with _active_lock:
+        return _active.get(task_id)
+
+
+def active_task_ids() -> list[str]:
+    with _active_lock:
+        return list(_active.keys())
+
+
+# ---------------------------------------------------------------------------
+# 命令与解析
+# ---------------------------------------------------------------------------
+
+
+def normalize_mode(value) -> str:
+    """把「只读 / 完全放开」等写法统一成 readonly / full。"""
+    if value is None:
+        return MODE_READONLY
+    key = str(value).strip().lower()
+    if not key:
+        return MODE_READONLY
+    if key in _MODE_ALIASES:
+        return _MODE_ALIASES[key]
+    raise ValueError(f"不认识的权限模式：{value}（只支持「只读」或「完全放开」）")
+
+
+def status_label(status: str) -> str:
+    return STATUS_LABELS.get(status, status)
+
+
+def _preview(text, limit: int) -> str:
+    """把任意值整理成单行摘要，最多保留 limit 个字。"""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        try:
+            text = json.dumps(text, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = str(text)
+    flat = re.sub(r"\s+", " ", text).strip()
+    return flat[:limit]
+
+
+def resolve_cli(cli: str) -> str:
+    """用 shutil.which（带路径时直接找文件）找到可执行文件完整路径。"""
+    name = (cli or "").strip() or "claude"
+    path = runner.resolve_cli(name)
+    if not path:
+        raise ExecutorError(
+            f"没找到命令行工具「{name}」。请先装好它（可用 agent-router cli install 安装），或检查 PATH。"
+        )
+    return path
+
+
+def is_claude_cli(cli: str, resolved_path: str) -> bool:
+    """判断是不是 Claude Code（按命令名或脚本名 claude）。"""
+    raw = (cli or "").strip().lower()
+    if raw in _CLAUDE_NAMES:
+        return True
+    p = Path(resolved_path)
+    name = p.name.lower()
+    stem = p.stem.lower()
+    return name in _CLAUDE_NAMES or stem in ("claude", "claude-code")
+
+
+def _executable_prefix(resolved_path: str) -> list[str]:
+    """Windows 上 .py 脚本不能直接 CreateProcess，需要借 Python 解释器跑。"""
+    if resolved_path.lower().endswith(".py"):
+        return [sys.executable, resolved_path]
+    return [resolved_path]
+
+
+def build_command(cli: str, prompt: str, mode: str = MODE_READONLY) -> tuple[list[str], bool]:
+    """拼出要跑的 argv 和「是否按 stream-json 解析」。
+
+    Claude Code 固定带 stream-json 参数；只读和放开通过权限参数区分。
+    其它 CLI 只给 `-p <任务>`，当纯文本兜底。
+    """
+    normalized = normalize_mode(mode)
+    resolved = resolve_cli(cli)
+    prefix = _executable_prefix(resolved)
+    if is_claude_cli(cli, resolved):
+        argv = prefix + ["-p", prompt, "--output-format", "stream-json", "--verbose"]
+        if normalized == MODE_FULL:
+            argv.append("--dangerously-skip-permissions")
+        else:
+            # 只读：plan 模式 + 只放行读/查工具，不给写权限
+            argv += ["--permission-mode", "plan", "--allowedTools", READONLY_ALLOWED_TOOLS]
+        return argv, True
+    # 其它 CLI：纯文本输出兜底
+    return prefix + ["-p", prompt], False
+
+
+def translate_tool(name: str, tool_input) -> tuple[str, str]:
+    """把一个 tool_use 翻成（中文动作, 参数要点 ≤80 字）。"""
+    raw_name = str(name or "未知工具")
+    action = TOOL_ACTIONS.get(raw_name, "调工具")
+    data = tool_input if isinstance(tool_input, dict) else {}
+
+    if raw_name in ("Read", "Write", "Edit", "MultiEdit"):
+        detail = data.get("file_path") or data.get("path") or ""
+    elif raw_name == "Bash":
+        detail = data.get("command") or ""
+    elif raw_name == "Grep":
+        pattern = data.get("pattern") or ""
+        path = data.get("path") or ""
+        detail = f"{pattern} @ {path}" if pattern and path else (pattern or path)
+    elif raw_name == "Glob":
+        detail = data.get("pattern") or ""
+        path = data.get("path") or ""
+        if detail and path:
+            detail = f"{detail} @ {path}"
+    elif raw_name == "TodoWrite":
+        todos = data.get("todos")
+        if isinstance(todos, list):
+            items = []
+            for item in todos[:5]:
+                if isinstance(item, dict):
+                    text = item.get("content") or item.get("activeForm") or ""
+                else:
+                    text = str(item)
+                if text:
+                    items.append(str(text))
+            detail = f"共 {len(todos)} 项" + ("：" + "；".join(items) if items else "")
+        else:
+            detail = todos or ""
+    elif raw_name == "Task":
+        detail = data.get("description") or data.get("prompt") or ""
+    elif raw_name == "WebFetch":
+        detail = data.get("url") or ""
+    elif raw_name == "WebSearch":
+        detail = data.get("query") or ""
+    else:
+        # 不认识的工具：动作统一「调工具」，要点带上工具名和第一个像样的参数
+        action = "调工具"
+        detail = raw_name
+        for key in ("file_path", "path", "command", "pattern", "query", "url", "description", "prompt"):
+            if data.get(key):
+                detail = f"{raw_name} {data[key]}"
+                break
+    return action, _preview(detail, PARAM_LIMIT)
+
+
+def extract_tool_result(content) -> str:
+    """把 tool_result 的 content（字符串或内容块数组）压成一段文字。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") == "text" or "text" in item:
+                    parts.append(str(item.get("text") or ""))
+                else:
+                    try:
+                        parts.append(json.dumps(item, ensure_ascii=False))
+                    except (TypeError, ValueError):
+                        parts.append(str(item))
+            else:
+                parts.append(str(item))
+        return " ".join(p for p in parts if p)
+    if isinstance(content, dict):
+        try:
+            return json.dumps(content, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(content)
+    return str(content)
+
+
+def _to_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_float(value, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class StreamParser:
+    """逐行解析 Claude Code 的 stream-json，翻译成中文步骤并收集最终结果。
+
+    回调：
+      on_step(action, detail, tool, kind) -> step_id（读文件/跑命令/回复 等）
+      on_step_update(step_id, status, summary)
+    """
+
+    def __init__(self, on_step=None, on_step_update=None):
+        self.on_step = on_step
+        self.on_step_update = on_step_update
+        # tool_use_id -> step_id
+        self.pending_tools: dict[str, int] = {}
+        self.assistant_texts: list[str] = []
+        self.raw_lines: list[str] = []
+        self.saw_event = False
+        self.final_result: str | None = None
+        self.result_seen = False
+        self.is_error = False
+        self.cost_usd = 0.0
+        self.tokens_in = 0
+        self.tokens_out = 0
+        self.cached_tokens = 0
+        self.num_turns = 0
+        self.duration_ms = 0
+        self._usage_from_result = False
+        self._inflight: set[int] = set()
+
+    # ---- 小工具 ----
+
+    def _add_step(self, action: str, detail: str, tool: str = "", kind: str = "tool") -> int | None:
+        step_id = None
+        if self.on_step:
+            try:
+                step_id = self.on_step(action, detail, tool, kind)
+            except Exception:
+                step_id = None
+        if step_id is not None:
+            self._inflight.add(int(step_id))
+        return step_id
+
+    def _finish_step(self, step_id, status: str, summary: str) -> None:
+        if step_id is None:
+            return
+        self._inflight.discard(int(step_id))
+        if self.on_step_update:
+            try:
+                self.on_step_update(int(step_id), status, summary)
+            except Exception:
+                pass
+
+    # ---- 单行入口 ----
+
+    def feed(self, line: str) -> bool:
+        """吃进一行；是合法 JSON 事件返回 True，否则记到 raw_lines 返回 False。"""
+        text = (line or "").strip()
+        if not text:
+            return False
+        try:
+            obj = json.loads(text)
+        except (ValueError, TypeError):
+            self.raw_lines.append(text)
+            return False
+        if not isinstance(obj, dict):
+            self.raw_lines.append(text)
+            return False
+        self.saw_event = True
+        self._handle_event(obj)
+        return True
+
+    def finish_open_steps(self, status: str = "done") -> None:
+        """任务结束时，把还在 running 的步骤收尾。"""
+        for step_id in list(self._inflight):
+            self._finish_step(step_id, status, "")
+
+    # ---- 事件分类 ----
+
+    def _handle_event(self, obj: dict) -> None:
+        kind = obj.get("type")
+        if kind == "assistant":
+            self._handle_assistant(obj)
+        elif kind == "user":
+            self._handle_user(obj)
+        elif kind == "result":
+            self._handle_result(obj)
+        # system、stream_event 等其它类型忽略即可
+
+    def _handle_assistant(self, obj: dict) -> None:
+        message = obj.get("message")
+        if not isinstance(message, dict):
+            message = obj
+        content = message.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            return
+
+        has_tool = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content)
+        # 带工具调用时消息里的文字算「思考」，纯文字消息算「回复」
+        text_action = "思考" if has_tool else "回复"
+
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                text = str(block.get("text") or "").strip()
+                if not text:
+                    continue
+                self.assistant_texts.append(text)
+                step_id = self._add_step(text_action, _preview(text, PARAM_LIMIT), "", "text")
+                self._finish_step(step_id, "done", _preview(text, SUMMARY_LIMIT))
+            elif btype == "tool_use":
+                name = str(block.get("name") or "")
+                tool_input = block.get("input")
+                action, detail = translate_tool(name, tool_input)
+                step_id = self._add_step(action, detail, name, "tool")
+                tool_id = str(block.get("id") or "")
+                if tool_id and step_id is not None:
+                    self.pending_tools[tool_id] = step_id
+
+    def _handle_user(self, obj: dict) -> None:
+        message = obj.get("message")
+        if not isinstance(message, dict):
+            message = obj
+        content = message.get("content")
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            tool_id = str(block.get("tool_use_id") or "")
+            step_id = self.pending_tools.pop(tool_id, None)
+            if step_id is None:
+                continue
+            summary = _preview(extract_tool_result(block.get("content")), SUMMARY_LIMIT)
+            status = "error" if block.get("is_error") else "done"
+            self._finish_step(step_id, status, summary)
+
+    def _handle_result(self, obj: dict) -> None:
+        self.result_seen = True
+        if obj.get("is_error"):
+            self.is_error = True
+        result = obj.get("result")
+        if isinstance(result, str):
+            self.final_result = result
+        elif result is not None:
+            self.final_result = str(result)
+        self.cost_usd = _to_float(obj.get("total_cost_usd"), self.cost_usd)
+        self.num_turns = _to_int(obj.get("num_turns"), self.num_turns)
+        self.duration_ms = _to_int(obj.get("duration_ms"), self.duration_ms)
+        usage = obj.get("usage")
+        if isinstance(usage, dict):
+            self._usage_from_result = True
+            self.tokens_in = _to_int(usage.get("input_tokens"), self.tokens_in)
+            self.tokens_out = _to_int(usage.get("output_tokens"), self.tokens_out)
+            cache_read = _to_int(usage.get("cache_read_input_tokens"), 0)
+            cache_create = _to_int(usage.get("cache_creation_input_tokens"), 0)
+            if cache_read or cache_create:
+                self.cached_tokens = cache_read + cache_create
+            else:
+                self.cached_tokens = _to_int(usage.get("cached_tokens"), self.cached_tokens)
+
+    # ---- 汇总 ----
+
+    def final_answer(self) -> str:
+        if self.final_result:
+            return self.final_result
+        if self.assistant_texts:
+            return "\n".join(self.assistant_texts)
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# 执行任务
+# ---------------------------------------------------------------------------
+
+
+def _open(db_path):
+    return db.connect(db_path)
+
+
+def _load_timeout(timeout) -> float:
+    """超时秒数：调用方指定优先，否则读配置 tasks.timeout_seconds（默认 30 分钟）。"""
+    if timeout is not None:
+        try:
+            value = float(timeout)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    try:
+        cfg = cfgmod.load_config()
+        value = float(cfg.get("tasks", {}).get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
+        if value > 0:
+            return value
+    except Exception:
+        pass
+    return DEFAULT_TIMEOUT_SECONDS
+
+
+def _task_env() -> dict | None:
+    """默认供应商填了 Key 就按它组装环境变量，否则沿用当前环境（官方登录态）。"""
+    try:
+        cfg = cfgmod.load_config()
+        provider_id = cfg.get("provider", {}).get("default", "")
+        info = cfg.get("provider", {}).get("providers", {}).get(provider_id)
+        if isinstance(info, dict) and (info.get("api_key") or "").strip():
+            return runner.build_env(info)
+    except Exception:
+        pass
+    return None
+
+
+def prepare_task(
+    db_path,
+    prompt: str,
+    *,
+    session_id: str | None = None,
+    cli: str = "claude",
+    mode: str = "readonly",
+    title: str = "",
+    workdir: str = "",
+    meta: dict | None = None,
+    model: str = "",
+) -> str:
+    """只建任务记录（queued），不启动线程；返回新任务 id。"""
+    normalized = normalize_mode(mode)
+    effective_cli = (cli or "claude").strip() or "claude"
+    task_title = title or _preview(prompt, 40)
+    conn = _open(db_path)
+    try:
+        return db.create_task(
+            conn,
+            prompt,
+            title=task_title,
+            session_id=session_id,
+            workdir=workdir or "",
+            cli=effective_cli,
+            model=model or "",
+            meta=meta or {},
+            mode=normalized,
+        )
+    finally:
+        conn.close()
+
+
+def _make_parser_callbacks(db_path, task_id):
+    def on_step(action, detail, tool, kind):
+        conn = _open(db_path)
+        try:
+            return db.add_step(
+                conn, task_id, action, detail, kind=kind, tool=tool, status="running"
+            )
+        finally:
+            conn.close()
+
+    def on_step_update(step_id, status, summary):
+        conn = _open(db_path)
+        try:
+            db.update_step(conn, step_id, status=status, summary=summary)
+        finally:
+            conn.close()
+
+    return on_step, on_step_update
+
+
+def launch_task(db_path, task_id: str, *, timeout=None, on_finish=None) -> TaskHandle:
+    """起后台线程跑一个已建好的任务。"""
+    handle = TaskHandle(task_id=task_id)
+    _register_handle(handle)
+    thread = threading.Thread(
+        target=_run_task,
+        args=(db_path, task_id, handle, timeout, on_finish),
+        name=f"task-{task_id}",
+        daemon=True,
+    )
+    handle.thread = thread
+    thread.start()
+    return handle
+
+
+def start_task(
+    db_path,
+    prompt: str,
+    *,
+    session_id: str | None = None,
+    cli: str = "claude",
+    mode: str = "readonly",
+    title: str = "",
+    workdir: str = "",
+    meta: dict | None = None,
+    timeout=None,
+    on_finish=None,
+) -> str:
+    """建任务并起后台线程，返回任务 id。"""
+    tid = prepare_task(
+        db_path,
+        prompt,
+        session_id=session_id,
+        cli=cli,
+        mode=mode,
+        title=title,
+        workdir=workdir,
+        meta=meta,
+    )
+    launch_task(db_path, tid, timeout=timeout, on_finish=on_finish)
+    return tid
+
+
+def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> None:
+    """任务线程主体：起子进程、解析流、落库、回调。"""
+    try:
+        conn = _open(db_path)
+        try:
+            task = db.get_task(conn, task_id)
+            if not task:
+                return
+            db.update_task(conn, task_id, status="running", started_at=db.now_ms(), error="")
+        finally:
+            conn.close()
+
+        prompt = task["prompt"]
+        cli = task.get("cli") or "claude"
+        mode = task.get("mode") or MODE_READONLY
+        workdir = task.get("workdir") or None
+
+        timeout_seconds = _load_timeout(timeout)
+
+        status = "failed"
+        error = ""
+        answer = ""
+        exit_code = None
+        duration_ms = 0
+        tokens_in = tokens_out = cached_tokens = num_turns = 0
+        cost_usd = 0.0
+
+        parser: StreamParser | None = None
+        is_stream = False
+        try:
+            argv, is_stream = build_command(cli, prompt, mode)
+        except Exception as exc:
+            status = "failed"
+            error = str(exc)
+            argv = None
+
+        if argv is not None:
+            if is_stream:
+                on_step, on_step_update = _make_parser_callbacks(db_path, task_id)
+                parser = StreamParser(on_step=on_step, on_step_update=on_step_update)
+
+            def on_line(line: str) -> None:
+                if parser is not None:
+                    parser.feed(line)
+
+            def on_proc(proc: subprocess.Popen) -> None:
+                with handle.lock:
+                    handle.proc = proc
+                    stopping = handle.stop_event.is_set()
+                if stopping:
+                    runner.terminate(proc)
+
+            res = None
+            try:
+                res = runner.run_process(
+                    argv,
+                    cwd=workdir,
+                    env=_task_env(),
+                    timeout=timeout_seconds,
+                    on_line=on_line,
+                    on_proc=on_proc,
+                )
+            except Exception as exc:
+                status = "failed"
+                error = f"启动或执行失败：{exc}"
+
+            if res is None:
+                if parser is not None:
+                    parser.finish_open_steps("error")
+            else:
+                exit_code = res.returncode
+                duration_ms = res.duration_ms
+
+                if handle.stop_event.is_set():
+                    status = "cancelled"
+                    error = "任务已停止"
+                elif res.timed_out:
+                    status = "timeout"
+                    shown = int(timeout_seconds) if float(timeout_seconds).is_integer() else timeout_seconds
+                    error = f"任务超时（超过 {shown} 秒），已终止"
+                elif res.returncode == 0 and not (parser is not None and parser.is_error):
+                    status = "done"
+                else:
+                    status = "failed"
+                    if parser is not None and parser.is_error:
+                        error = _preview(parser.final_answer(), 300) or f"任务执行出错（退出码 {res.returncode}）"
+                    else:
+                        tail = _preview(res.output, 300)
+                        error = f"命令退出码 {res.returncode}" + (f"：{tail}" if tail else "")
+
+                if parser is not None:
+                    if status == "done":
+                        parser.finish_open_steps("done")
+                    elif status == "cancelled":
+                        parser.finish_open_steps("stopped")
+                    else:
+                        parser.finish_open_steps("error")
+
+                    answer = parser.final_answer()
+                    if not answer:
+                        answer = "\n".join(parser.raw_lines).strip()
+                    if not answer and not parser.saw_event:
+                        answer = res.output.strip()
+                    tokens_in = parser.tokens_in
+                    tokens_out = parser.tokens_out
+                    cached_tokens = parser.cached_tokens
+                    cost_usd = parser.cost_usd
+                    num_turns = parser.num_turns
+                    if parser.duration_ms:
+                        duration_ms = parser.duration_ms
+                else:
+                    # 非 stream-json 的 CLI：整段输出当最终答复
+                    answer = res.output.strip()
+
+        conn = _open(db_path)
+        try:
+            db.update_task(
+                conn,
+                task_id,
+                status=status,
+                finished_at=db.now_ms(),
+                error=error,
+                final_answer=answer,
+                exit_code=exit_code,
+                duration_ms=duration_ms,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cached_tokens=cached_tokens,
+                cost_usd=cost_usd,
+                num_turns=num_turns,
+            )
+            final_task = db.get_task(conn, task_id)
+        finally:
+            conn.close()
+
+        if on_finish is not None and final_task is not None:
+            try:
+                on_finish(final_task)
+            except Exception:
+                pass
+    finally:
+        _unregister_handle(handle)
+
+
+def stop_task(task_id: str, db_path=None, wait: float = 10.0) -> dict | None:
+    """停止任务：整组终止子进程；已停止但没登记的运行中任务也会标成已停止。"""
+    handle = get_handle(task_id)
+    if handle is not None:
+        handle.stop_event.set()
+        with handle.lock:
+            proc = handle.proc
+        if proc is not None:
+            try:
+                runner.terminate(proc, timeout=5.0)
+            except Exception:
+                pass
+        thread = handle.thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=wait)
+    if db_path is None:
+        return None
+    conn = _open(db_path)
+    try:
+        task = db.get_task(conn, task_id)
+        if task and handle is None and task.get("status") in ("queued", "running"):
+            db.update_task(
+                conn,
+                task_id,
+                status="cancelled",
+                finished_at=db.now_ms(),
+                error="任务已停止",
+            )
+            task = db.get_task(conn, task_id)
+        return task
+    finally:
+        conn.close()
+
+
+def retry_task(
+    db_path,
+    task_id: str,
+    *,
+    timeout=None,
+    on_finish=None,
+) -> str | None:
+    """用同一个任务文本再跑一次：新建任务 id（保留旧记录），返回新 id。"""
+    conn = _open(db_path)
+    try:
+        old = db.get_task(conn, task_id)
+        if not old:
+            return None
+        meta = dict(old.get("meta") or {})
+        meta["retry_of"] = task_id
+        new_id = db.create_task(
+            conn,
+            old.get("prompt") or "",
+            title=old.get("title") or "",
+            session_id=old.get("session_id"),
+            workdir=old.get("workdir") or "",
+            cli=old.get("cli") or "claude",
+            model=old.get("model") or "",
+            meta=meta,
+            mode=old.get("mode") or MODE_READONLY,
+        )
+    finally:
+        conn.close()
+    launch_task(db_path, new_id, timeout=timeout, on_finish=on_finish)
+    return new_id

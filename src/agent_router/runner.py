@@ -213,8 +213,13 @@ def run_process(
     env: dict | None = None,
     timeout: float | None = None,
     on_line=None,
+    on_proc=None,
 ) -> RunResult:
-    """跑一条命令，收全文；可选逐行回调、超时。"""
+    """跑一条命令，收全文；可选逐行回调、拿到进程对象、超时。
+
+    on_proc(proc) 在进程刚启动后调用，调用方可以借此保存 Popen，
+    之后从别的线程用 runner.terminate(proc) 整组停止。
+    """
     started = time.monotonic()
     proc = spawn_process(
         argv,
@@ -224,6 +229,11 @@ def run_process(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+    if on_proc is not None:
+        try:
+            on_proc(proc)
+        except Exception:
+            pass  # 回调出问题不能把任务带崩
 
     lines: list[str] = []
     timed_out = False

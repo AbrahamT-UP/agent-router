@@ -31,9 +31,18 @@
   var taskDot = document.getElementById("taskDot");
   var taskStatus = document.getElementById("taskStatus");
   var taskDesc = document.getElementById("taskDesc");
+  var taskCount = document.getElementById("taskCount");
+  var taskMeta = document.getElementById("taskMeta");
+  var taskElapsed = document.getElementById("taskElapsed");
+  var taskTokens = document.getElementById("taskTokens");
+  var taskActions = document.getElementById("taskActions");
+  var taskPlaceholder = document.getElementById("taskPlaceholder");
+  var stopTaskBtn = document.getElementById("stopTaskBtn");
+  var retryTaskBtn = document.getElementById("retryTaskBtn");
   var stepList = document.getElementById("stepList");
 
   var toastTimer = null;
+  var taskPollBusy = false;
 
   var state = {
     sessions: [],
@@ -42,13 +51,9 @@
     pending: [],
     sending: false,
     view: "chat",
-    task: {
-      status: "当前任务：暂无进行中的任务",
-      desc: "在聊天区发送消息后，这里会显示任务状态和步骤进度。",
-      dot: "",
-      activeStep: 0,
-      done: 0
-    }
+    task: null,
+    steps: [],
+    expandedSteps: {}
   };
 
   // ---------- 小工具 ----------
@@ -325,21 +330,159 @@
     });
   }
 
-  function renderTask() {
-    taskStatus.textContent = state.task.status;
-    taskDesc.textContent = state.task.desc;
-    taskDot.className = "task-dot" + (state.task.dot ? " " + state.task.dot : "");
+  var TASK_STATUS_TEXT = {
+    queued: "排队中",
+    running: "跑着",
+    needs_input: "等待输入",
+    done: "完成",
+    failed: "失败",
+    cancelled: "已停止",
+    interrupted: "已中断",
+    timeout: "超时"
+  };
 
-    var steps = stepList.children;
-    for (var i = 0; i < steps.length; i += 1) {
-      var step = steps[i];
-      step.classList.remove("is-active", "is-done");
-      if (i < state.task.done) {
-        step.classList.add("is-done");
-      } else if (i === state.task.activeStep) {
-        step.classList.add("is-active");
-      }
+  function taskStatusText(status) {
+    return TASK_STATUS_TEXT[status] || status || "未知";
+  }
+
+  function isTaskActive(status) {
+    return status === "queued" || status === "running";
+  }
+
+  function taskElapsedMs() {
+    var task = state.task;
+    if (!task) {
+      return 0;
     }
+    if (isTaskActive(task.status)) {
+      var start = task.started_at || task.created_at || Date.now();
+      return Math.max(0, Date.now() - start);
+    }
+    if (typeof task.duration_ms === "number" && task.duration_ms > 0) {
+      return task.duration_ms;
+    }
+    if (task.started_at && task.finished_at) {
+      return Math.max(0, task.finished_at - task.started_at);
+    }
+    return 0;
+  }
+
+  function formatElapsed(ms) {
+    var sec = Math.floor((Number(ms) || 0) / 1000);
+    if (sec < 60) {
+      return sec + " 秒";
+    }
+    var min = Math.floor(sec / 60);
+    var rest = sec % 60;
+    if (min < 60) {
+      return min + " 分 " + pad2(rest) + " 秒";
+    }
+    var hour = Math.floor(min / 60);
+    return hour + " 小时 " + pad2(min % 60) + " 分";
+  }
+
+  function renderSteps() {
+    stepList.textContent = "";
+    if (!state.steps.length) {
+      taskPlaceholder.hidden = false;
+      if (state.task && isTaskActive(state.task.status)) {
+        taskPlaceholder.textContent = "任务已开始，等待步骤…";
+      } else {
+        taskPlaceholder.textContent = "在聊天区发送消息后，这里会一步步显示执行步骤。";
+      }
+      return;
+    }
+    taskPlaceholder.hidden = true;
+
+    state.steps.forEach(function (step, index) {
+      var status = step.status || "running";
+      var li = makeEl("li", "step");
+      if (status === "running") {
+        li.classList.add("is-active");
+      } else if (status === "done") {
+        li.classList.add("is-done");
+      } else if (status === "error") {
+        li.classList.add("is-error");
+      } else if (status === "stopped") {
+        li.classList.add("is-stopped");
+      }
+      var stepKey = String(step.id != null ? step.id : index);
+      if (state.expandedSteps[stepKey]) {
+        li.classList.add("is-expanded");
+      }
+      li.dataset.stepKey = stepKey;
+
+      var head = makeEl("button", "step-head");
+      head.type = "button";
+      head.appendChild(makeEl("span", "step-num", String(index + 1)));
+
+      var content = makeEl("div", "step-content");
+      content.appendChild(makeEl("b", "", step.action || "步骤"));
+      content.appendChild(makeEl("small", "", step.detail || ""));
+      head.appendChild(content);
+      li.appendChild(head);
+
+      var summary = step.summary || "";
+      if (summary) {
+        li.appendChild(makeEl("div", "step-summary", summary));
+      } else {
+        // 没有摘要也保留节点，展开时显示占位文字
+        li.appendChild(makeEl("div", "step-summary", status === "running" ? "还在执行…" : "（没有输出摘要）"));
+      }
+      stepList.appendChild(li);
+    });
+  }
+
+  function renderTask() {
+    var task = state.task;
+    if (!task) {
+      taskCount.textContent = "0";
+      taskStatus.textContent = "当前任务：暂无进行中的任务";
+      taskDesc.textContent = "在聊天区发送消息后，这里会显示任务状态和步骤进度。";
+      taskDot.className = "task-dot";
+      taskMeta.hidden = true;
+      taskActions.hidden = true;
+      state.steps = [];
+      renderSteps();
+      return;
+    }
+
+    var label = task.status_label || taskStatusText(task.status);
+    taskCount.textContent = label;
+    taskStatus.textContent = "当前任务：" + label +
+      (task.cli ? " · " + task.cli : "") +
+      (task.mode_label ? " · " + task.mode_label : "");
+
+    var desc = task.title || task.prompt || "";
+    if (task.error) {
+      desc = desc ? (desc + "｜" + task.error) : task.error;
+    } else if (task.final_answer && !isTaskActive(task.status)) {
+      desc = task.final_answer;
+    }
+    taskDesc.textContent = desc || "等待任务输出…";
+
+    taskDot.className = "task-dot";
+    if (isTaskActive(task.status)) {
+      taskDot.classList.add("is-running");
+    } else if (task.status === "done") {
+      taskDot.classList.add("is-done");
+    } else if (task.status === "failed" || task.status === "timeout") {
+      taskDot.classList.add("is-error");
+    } else if (task.status === "cancelled" || task.status === "interrupted") {
+      taskDot.classList.add("is-stopped");
+    }
+
+    taskMeta.hidden = false;
+    taskElapsed.textContent = "用时 " + formatElapsed(taskElapsedMs());
+    taskTokens.textContent = "Token 输入 " + (task.tokens_in || 0) +
+      " · 输出 " + (task.tokens_out || 0) +
+      " · 缓存 " + (task.cached_tokens || 0);
+
+    taskActions.hidden = false;
+    stopTaskBtn.disabled = !isTaskActive(task.status);
+    retryTaskBtn.disabled = isTaskActive(task.status);
+
+    renderSteps();
   }
 
   function renderAll() {
@@ -380,15 +523,145 @@
     });
   }
 
+  function refreshTask(tid) {
+    if (!tid || taskPollBusy) {
+      return Promise.resolve();
+    }
+    taskPollBusy = true;
+    return api("/api/tasks/" + encodeURIComponent(tid)).then(function (data) {
+      taskPollBusy = false;
+      if (!data || !data.task) {
+        return;
+      }
+      // 防止切会话后旧任务的结果盖到当前会话面板
+      if (state.activeId && data.task.session_id && data.task.session_id !== state.activeId) {
+        return;
+      }
+      var prev = state.task;
+      var wasActive = !!(prev && prev.id === data.task.id && isTaskActive(prev.status));
+      state.task = data.task;
+      state.steps = Array.isArray(data.steps) ? data.steps : [];
+      renderTask();
+      if (wasActive && !isTaskActive(data.task.status)) {
+        // 任务刚结束：刷新聊天记录，让回填的最终答复显示出来
+        if (state.activeId) {
+          loadMessages(state.activeId).catch(function () {});
+          loadSessions().catch(function () {});
+        }
+      }
+    }, function () {
+      taskPollBusy = false;
+    });
+  }
+
+  function loadSessionTasks(sid) {
+    if (!sid) {
+      state.task = null;
+      state.steps = [];
+      renderTask();
+      return Promise.resolve();
+    }
+    return api("/api/sessions/" + encodeURIComponent(sid) + "/tasks").then(function (data) {
+      if (state.activeId !== sid) {
+        return;
+      }
+      var tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      if (!tasks.length) {
+        state.task = null;
+        state.steps = [];
+        renderTask();
+        return;
+      }
+      state.task = tasks[0];
+      state.steps = [];
+      state.expandedSteps = {};
+      renderTask();
+      return refreshTask(tasks[0].id);
+    }).catch(function () {
+      /* 任务列表加载失败不影响聊天 */
+    });
+  }
+
+  function pollTick() {
+    if (document.hidden) {
+      return;
+    }
+    if (state.task) {
+      taskElapsed.textContent = "用时 " + formatElapsed(taskElapsedMs());
+      if (isTaskActive(state.task.status)) {
+        refreshTask(state.task.id);
+      }
+    }
+  }
+
+  function stopCurrentTask() {
+    var task = state.task;
+    if (!task || !isTaskActive(task.status)) {
+      return;
+    }
+    stopTaskBtn.disabled = true;
+    apiJson("/api/tasks/" + encodeURIComponent(task.id) + "/stop", "POST", {})
+      .then(function (data) {
+        if (data.task) {
+          state.task = data.task;
+          renderTask();
+        }
+        toast("已停止任务");
+        if (state.activeId) {
+          loadMessages(state.activeId).catch(function () {});
+        }
+        return refreshTask(task.id);
+      })
+      .catch(function (err) {
+        renderTask();
+        toast("停止失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function retryCurrentTask() {
+    var task = state.task;
+    if (!task) {
+      return;
+    }
+    retryTaskBtn.disabled = true;
+    apiJson("/api/tasks/" + encodeURIComponent(task.id) + "/retry", "POST", {})
+      .then(function (data) {
+        if (data.task) {
+          state.task = data.task;
+          state.steps = [];
+          state.expandedSteps = {};
+          renderTask();
+        }
+        toast("已重新开始任务");
+        if (state.activeId) {
+          loadMessages(state.activeId).catch(function () {});
+          loadSessions().catch(function () {});
+        }
+        if (data.task) {
+          return refreshTask(data.task.id);
+        }
+        return null;
+      })
+      .catch(function (err) {
+        renderTask();
+        toast("重试失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
   function selectSession(id) {
     state.activeId = id;
     saveActiveId(id);
     state.messages = [];
+    state.task = null;
+    state.steps = [];
+    state.expandedSteps = {};
     renderSessions();
     renderChat();
+    renderTask();
     loadMessages(id).catch(function (err) {
       toast("加载消息失败：" + err.message);
     });
+    loadSessionTasks(id);
   }
 
   function createSessionRemote() {
@@ -398,8 +671,12 @@
       state.activeId = session.id;
       saveActiveId(session.id);
       state.messages = [];
+      state.task = null;
+      state.steps = [];
+      state.expandedSteps = {};
       renderSessions();
       renderChat();
+      renderTask();
       return session;
     });
   }
@@ -450,12 +727,13 @@
         state.messages = state.messages.concat(Array.isArray(data.messages) ? data.messages : []);
         renderChat();
       }
-      state.task.status = "当前任务：消息已保存";
-      state.task.desc = "消息已写入本地数据库，自动回复将在后续版本接入模型后生成。";
-      state.task.dot = "is-done";
-      state.task.activeStep = -1;
-      state.task.done = 1;
-      renderTask();
+      if (data.task) {
+        state.task = data.task;
+        state.steps = [];
+        state.expandedSteps = {};
+        renderTask();
+        refreshTask(data.task.id);
+      }
       return loadSessions();
     }).then(function () {
       setSending(false);
@@ -616,13 +894,18 @@
           if (state.activeId === session.id) {
             state.activeId = null;
             state.messages = [];
+            state.task = null;
+            state.steps = [];
+            state.expandedSteps = {};
           }
           state.activeId = pickActiveId();
           saveActiveId(state.activeId);
           renderSessions();
           renderChat();
+          renderTask();
           toast("已删除会话");
           if (state.activeId) {
+            loadSessionTasks(state.activeId);
             return loadMessages(state.activeId);
           }
           return null;
@@ -630,6 +913,29 @@
         .catch(function (err) {
           toast("删除失败：" + err.message);
         });
+    }
+  });
+
+  stopTaskBtn.addEventListener("click", stopCurrentTask);
+  retryTaskBtn.addEventListener("click", retryCurrentTask);
+
+  stepList.addEventListener("click", function (event) {
+    var head = event.target.closest(".step-head");
+    var li = event.target.closest(".step");
+    if (!head || !li) {
+      return;
+    }
+    var key = li.dataset.stepKey;
+    if (!key) {
+      return;
+    }
+    var expanded = li.classList.toggle("is-expanded");
+    state.expandedSteps[key] = expanded;
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      pollTick();
     }
   });
 
@@ -767,6 +1073,7 @@
     loadSessions()
       .then(function (id) {
         if (id) {
+          loadSessionTasks(id);
           return loadMessages(id);
         }
         return null;
@@ -774,6 +1081,7 @@
       .catch(function (err) {
         toast("加载会话失败：" + (err && err.message ? err.message : "网络错误"));
       });
+    window.setInterval(pollTick, 1000);
   }
 
   boot();

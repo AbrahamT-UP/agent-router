@@ -47,6 +47,10 @@ DEFAULTS: dict = {
         "auto_model": False,   # 按任务自动挑模型
     },
     "ui": {"language": "zh", "theme": "dark"},
+    # 任务执行器：单个任务最长运行时间（秒），默认 30 分钟，超时整组终止
+    "tasks": {
+        "timeout_seconds": 1800,
+    },
     # 日志：数据目录 logs/ 下，按大小滚动（默认 5MB x 3 份）
     "log": {
         "max_bytes": 5 * 1024 * 1024,

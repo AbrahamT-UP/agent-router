@@ -13,6 +13,13 @@ T6 会话接口（全部 JSON，只监听本机 127.0.0.1）：
   GET    /api/sessions/<id>/messages         取消息
   POST   /api/sessions/<id>/messages         发消息（存用户消息 + 占位回复）
   POST   /api/sessions/<id>/attachments      上传附件（base64 JSON，单文件上限 20MB）
+
+T7 任务执行接口：
+  POST   /api/sessions/<id>/messages         发消息并真的起任务（cli 默认 claude，mode 默认只读）
+  GET    /api/tasks/<id>                     任务状态、步骤与用量
+  GET    /api/sessions/<id>/tasks            会话的任务列表
+  POST   /api/tasks/<id>/stop                停止任务（整组终止子进程）
+  POST   /api/tasks/<id>/retry               用同一任务文本重试（新任务 id）
 """
 
 from __future__ import annotations
@@ -29,7 +36,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import __version__
 from . import config as cfgmod
-from . import db
+from . import db, executor
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -41,13 +48,18 @@ ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 # 超过这个大小的请求体不读直接拒绝，防止恶意超大 Content-Length 占满内存
 MAX_DRAIN_BYTES = 64 * 1024 * 1024
 
-# T9 接入真实模型前的占位回复
+# T9 接入真实模型前的占位回复（旧接口兼容保留）
 PLACEHOLDER_REPLY = "（占位回复：真正的 AI 自动回复将在后续版本接入模型后生成。）"
+# T7：任务运行期间会话里的临时 assistant 消息；任务结束后回填最终答复
+TASK_PENDING_TEXT = "（任务进行中，完成后这里会显示最终答复。）"
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SESSION_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})$")
 _MESSAGES_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/messages$")
 _ATTACHMENTS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/attachments$")
+_SESSION_TASKS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/tasks$")
+_TASK_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})$")
+_TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retry)$")
 _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
 
 _MIME_TYPES = {
@@ -102,6 +114,32 @@ def clean_attachment_name(name: str) -> str:
         else:
             cleaned = cleaned[:120]
     return cleaned
+
+
+def task_public(task: dict) -> dict:
+    """给前端/接口用的任务视图：补上中文状态和模式文字。"""
+    d = dict(task)
+    status = d.get("status") or ""
+    d["status_label"] = executor.status_label(status)
+    mode = d.get("mode") or executor.MODE_READONLY
+    d["mode_label"] = executor.MODE_LABELS.get(mode, mode)
+    return d
+
+
+def _task_finished_text(task: dict) -> str:
+    """任务结束后要写进会话的 assistant 正文。"""
+    answer = (task.get("final_answer") or "").strip()
+    if answer:
+        return answer
+    status = task.get("status") or ""
+    error = (task.get("error") or "").strip()
+    if status == "cancelled":
+        return "任务已停止。"
+    if status == "timeout":
+        return "任务超时，已终止。" + (f"（{error}）" if error else "")
+    if status == "failed":
+        return "任务失败：" + (error or "未知错误")
+    return "（任务没有返回答复）"
 
 
 class UIRequestHandler(BaseHTTPRequestHandler):
@@ -206,10 +244,41 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
     # ---------- 会话接口 ----------
 
+    def _db_path(self):
+        path = getattr(self.server, "db_path", None)
+        return Path(path) if path else db.default_db_path()
+
     def _connect(self):
         path = getattr(self.server, "db_path", None)
         conn = db.connect(path) if path else db.connect()
         return conn
+
+    def _message_finalizer(self, message_id: str):
+        """生成 on_finish 回调：任务结束时把最终答复回填到占位消息。"""
+        def _finish(task: dict) -> None:
+            if not message_id:
+                return
+            content = _task_finished_text(task)
+            meta = {
+                "task_id": task.get("id", ""),
+                "status": task.get("status", ""),
+                "pending": False,
+                "cost_usd": task.get("cost_usd", 0),
+                "num_turns": task.get("num_turns", 0),
+            }
+            conn = db.connect(self._db_path())
+            try:
+                db.update_message(
+                    conn,
+                    message_id,
+                    content=content,
+                    tokens_in=int(task.get("tokens_in") or 0),
+                    tokens_out=int(task.get("tokens_out") or 0),
+                    meta=meta,
+                )
+            finally:
+                conn.close()
+        return _finish
 
     def _attachments_root(self) -> Path:
         configured = getattr(self.server, "attachments_dir", None)
@@ -250,6 +319,35 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"session": session, "messages": messages})
             return
 
+        m = _SESSION_TASKS_PATH_RE.match(path)
+        if m:
+            sid = m.group(1)
+            conn = self._connect()
+            try:
+                if not db.get_session(conn, sid):
+                    self._api_error(404, "会话不存在")
+                    return
+                tasks = [task_public(t) for t in db.list_tasks(conn, session_id=sid)]
+            finally:
+                conn.close()
+            self._send_json({"tasks": tasks})
+            return
+
+        m = _TASK_PATH_RE.match(path)
+        if m:
+            tid = m.group(1)
+            conn = self._connect()
+            try:
+                task = db.get_task(conn, tid)
+                if not task:
+                    self._api_error(404, "任务不存在")
+                    return
+                steps = db.list_steps(conn, tid)
+            finally:
+                conn.close()
+            self._send_json({"task": task_public(task), "steps": steps})
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -273,6 +371,15 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         m = _ATTACHMENTS_PATH_RE.match(path)
         if m and method == "POST":
             self._upload_attachment(m.group(1))
+            return
+
+        m = _TASK_ACTION_PATH_RE.match(path)
+        if m and method == "POST":
+            tid, action = m.group(1), m.group(2)
+            if action == "stop":
+                self._stop_task(tid)
+            else:
+                self._retry_task(tid)
             return
 
         m = _SESSION_PATH_RE.match(path)
@@ -358,6 +465,23 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         content = content.strip()
 
+        # T7：cli 默认 claude，mode 默认只读（也接受「只读 / 完全放开」中文写法）
+        cli = data.get("cli", "claude")
+        if cli is None:
+            cli = "claude"
+        if not isinstance(cli, str):
+            self._api_error(400, "cli 必须是字符串")
+            return
+        cli = cli.strip() or "claude"
+        if len(cli) > 200 or "\x00" in cli:
+            self._api_error(400, "cli 不合法")
+            return
+        try:
+            mode = executor.normalize_mode(data.get("mode", "readonly"))
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+
         raw_atts = data.get("attachments", [])
         if raw_atts is None:
             raw_atts = []
@@ -396,6 +520,11 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._api_error(400, "消息内容不能为空")
             return
 
+        prompt = content
+        if not prompt and attachments:
+            prompt = "请处理附件：" + "、".join(a["name"] for a in attachments)
+
+        db_path = self._db_path()
         conn = self._connect()
         try:
             session = db.get_session(conn, sid)
@@ -410,15 +539,102 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 auto_title = " ".join(source.split())[:20].strip()
                 if auto_title:
                     db.rename_session(conn, sid, auto_title)
-            assistant_mid = db.add_message(
-                conn, sid, "assistant", PLACEHOLDER_REPLY, meta={"placeholder": True}
+            tid = db.create_task(
+                conn,
+                prompt,
+                title=" ".join(prompt.split())[:40],
+                session_id=sid,
+                cli=cli,
+                meta={"from_message": user_mid},
+                mode=mode,
             )
+            assistant_mid = db.add_message(
+                conn,
+                sid,
+                "assistant",
+                TASK_PENDING_TEXT,
+                meta={"placeholder": True, "pending": True, "task_id": tid},
+            )
+            db.update_task(conn, tid, assistant_message_id=assistant_mid)
             new_ids = {user_mid, assistant_mid}
             messages = [m for m in db.list_messages(conn, sid) if m["id"] in new_ids]
             session = db.get_session(conn, sid)
+            task = db.get_task(conn, tid)
         finally:
             conn.close()
-        self._send_json({"messages": messages, "session": session}, status=201)
+
+        # 后台线程真的把任务跑起来；完成后把最终答复回填到这条 assistant 消息
+        executor.launch_task(
+            db_path,
+            tid,
+            on_finish=self._message_finalizer(assistant_mid),
+        )
+        self._send_json(
+            {"messages": messages, "session": session, "task": task_public(task)},
+            status=201,
+        )
+
+    def _stop_task(self, tid: str) -> None:
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, tid)
+        finally:
+            conn.close()
+        if not task:
+            self._api_error(404, "任务不存在")
+            return
+        handle = executor.get_handle(tid)
+        if handle is None and task.get("status") not in ("queued", "running"):
+            self._api_error(409, "任务已经结束，不用停止")
+            return
+        updated = executor.stop_task(tid, db_path=self._db_path())
+        if not updated:
+            updated = task
+        self._send_json({"ok": True, "task": task_public(updated)})
+
+    def _retry_task(self, tid: str) -> None:
+        conn = self._connect()
+        try:
+            old = db.get_task(conn, tid)
+            if not old:
+                self._api_error(404, "任务不存在")
+                return
+            if executor.get_handle(tid) is not None:
+                self._api_error(409, "任务还在运行，先停止再重试")
+                return
+            meta = dict(old.get("meta") or {})
+            meta["retry_of"] = tid
+            new_tid = db.create_task(
+                conn,
+                old.get("prompt") or "",
+                title=old.get("title") or "",
+                session_id=old.get("session_id"),
+                workdir=old.get("workdir") or "",
+                cli=old.get("cli") or "claude",
+                model=old.get("model") or "",
+                meta=meta,
+                mode=old.get("mode") or executor.MODE_READONLY,
+            )
+            assistant_mid = ""
+            sid = old.get("session_id")
+            if sid and db.get_session(conn, sid):
+                assistant_mid = db.add_message(
+                    conn,
+                    sid,
+                    "assistant",
+                    TASK_PENDING_TEXT,
+                    meta={"placeholder": True, "pending": True, "task_id": new_tid},
+                )
+                db.update_task(conn, new_tid, assistant_message_id=assistant_mid)
+            new_task = db.get_task(conn, new_tid)
+        finally:
+            conn.close()
+        executor.launch_task(
+            self._db_path(),
+            new_tid,
+            on_finish=self._message_finalizer(assistant_mid),
+        )
+        self._send_json({"task": task_public(new_task)}, status=201)
 
     def _upload_attachment(self, sid: str) -> None:
         conn = self._connect()
