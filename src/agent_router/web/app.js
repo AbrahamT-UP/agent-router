@@ -85,6 +85,30 @@
   var gitPrCancelBtn = document.getElementById("gitPrCancelBtn");
   var gitCiBox = document.getElementById("gitCiBox");
 
+  // T14a 手机接入与通知
+  var mobileOpenBtn = document.getElementById("mobileOpenBtn");
+  var settingsOpenBtn = document.getElementById("settingsOpenBtn");
+  var panelSettings = document.getElementById("panel-settings");
+  var settingsBackBtn = document.getElementById("settingsBackBtn");
+  var mobileState = document.getElementById("mobileState");
+  var mobileEnableBtn = document.getElementById("mobileEnableBtn");
+  var mobileDisableBtn = document.getElementById("mobileDisableBtn");
+  var mobileNewCodeBtn = document.getElementById("mobileNewCodeBtn");
+  var mobileBox = document.getElementById("mobileBox");
+  var mobileAddresses = document.getElementById("mobileAddresses");
+  var mobileQr = document.getElementById("mobileQr");
+  var mobileCode = document.getElementById("mobileCode");
+  var mobileCountdown = document.getElementById("mobileCountdown");
+  var mobileDevices = document.getElementById("mobileDevices");
+  var notifyBuiltin = document.getElementById("notifyBuiltin");
+  var notifyCustomForm = document.getElementById("notifyCustomForm");
+  var notifyCustomName = document.getElementById("notifyCustomName");
+  var notifyCustomFormat = document.getElementById("notifyCustomFormat");
+  var notifyCustomUrl = document.getElementById("notifyCustomUrl");
+  var notifyCustomList = document.getElementById("notifyCustomList");
+  var notifyTestBtn = document.getElementById("notifyTestBtn");
+  var notifyRecords = document.getElementById("notifyRecords");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -119,7 +143,26 @@
     gitTaskId: null,
     gitPrOpen: false,
     gitCi: null,
-    gitBusy: false
+    gitBusy: false,
+    lastMessagesPollAt: 0,
+    mobile: {
+      enabled: false,
+      port: null,
+      addresses: [],
+      urls: [],
+      url: "",
+      pairing_code: "",
+      expires_at: 0,
+      ttl_seconds: 300,
+      pairing_expired: false,
+      qr_svg: "",
+      devices: []
+    },
+    notifyTargets: [],
+    notifyRecords: [],
+    notifyBusy: false,
+    mobileBusy: false,
+    lastMobilePollAt: 0
   };
 
   // ---------- 小工具 ----------
@@ -346,10 +389,14 @@
     state.messages.forEach(function (msg) {
       var roleClass = msg.role === "user" ? "owner" : "agent";
       var isCoord = !!(msg.meta && msg.meta.coordinator);
+      var fromMobile = !!(msg.meta && (msg.meta.from === "mobile" || msg.meta.source === "mobile"));
       var item = makeEl("div", "msg " + roleClass);
 
       var meta = makeEl("div", "msg-meta");
       var whoText = roleClass === "owner" ? "我" : (isCoord ? "协调者" : "助手");
+      if (fromMobile && roleClass === "owner") {
+        whoText = "我（手机" + (msg.meta.device_name ? " · " + msg.meta.device_name : "") + "）";
+      }
       meta.appendChild(makeEl("span", "who", whoText));
       meta.appendChild(makeEl("span", "time", formatTime(msg.created_at)));
 
@@ -1333,6 +1380,19 @@
     if (!overviewBusy && Date.now() - state.lastOverviewAt >= 1500) {
       loadTaskOverview();
     }
+    // 手机回的话会写进当前会话，这里定时刷新聊天窗口让它自动出现
+    if (state.view === "chat" && state.activeId && !state.sending &&
+        Date.now() - state.lastMessagesPollAt >= 2000) {
+      state.lastMessagesPollAt = Date.now();
+      loadMessages(state.activeId).catch(function () {});
+    }
+    if (state.view === "settings") {
+      updateMobileCountdown();
+      if (Date.now() - state.lastMobilePollAt >= 3000) {
+        state.lastMobilePollAt = Date.now();
+        loadMobileStatus(true);
+      }
+    }
   }
 
   function stopCurrentTask() {
@@ -2076,10 +2136,408 @@
     });
   }
 
+  // ---------- T14a 手机接入与通知 ----------
+
+  function applyMobileData(data) {
+    var m = state.mobile;
+    m.enabled = !!data.enabled;
+    m.port = data.port || null;
+    m.addresses = Array.isArray(data.addresses) ? data.addresses : [];
+    m.urls = Array.isArray(data.urls) ? data.urls : [];
+    m.url = data.url || "";
+    m.pairing_code = data.pairing_code || "";
+    m.expires_at = data.expires_at || 0;
+    m.ttl_seconds = data.ttl_seconds || 300;
+    m.pairing_expired = !!data.pairing_expired;
+    m.qr_svg = data.qr_svg || "";
+    m.devices = Array.isArray(data.devices) ? data.devices : [];
+    renderMobile();
+  }
+
+  function loadMobileStatus(silent) {
+    return api("/api/mobile/status").then(function (data) {
+      applyMobileData(data);
+    }, function (err) {
+      if (!silent) {
+        toast("读取手机接入状态失败：" + (err && err.message ? err.message : "网络错误"));
+      }
+    });
+  }
+
+  function updateMobileCountdown() {
+    var m = state.mobile;
+    if (!m.enabled) {
+      return;
+    }
+    if (!m.pairing_code || !m.expires_at) {
+      mobileCountdown.textContent = m.pairing_expired ? "已过期，请重新生成" : "还没有配对码";
+      mobileCountdown.classList.add("is-expired");
+      return;
+    }
+    var remain = m.expires_at - Date.now();
+    if (remain <= 0) {
+      mobileCountdown.textContent = "已过期，请重新生成";
+      mobileCountdown.classList.add("is-expired");
+      return;
+    }
+    var sec = Math.ceil(remain / 1000);
+    mobileCountdown.textContent = "剩余 " + pad2(Math.floor(sec / 60)) + ":" + pad2(sec % 60);
+    mobileCountdown.classList.remove("is-expired");
+  }
+
+  function renderMobile() {
+    var m = state.mobile;
+    mobileState.textContent = m.enabled
+      ? ("已开启" + (m.port ? " · 端口 " + m.port : ""))
+      : "未开启";
+    mobileState.classList.toggle("is-on", m.enabled);
+    mobileEnableBtn.hidden = m.enabled;
+    mobileDisableBtn.hidden = !m.enabled;
+    mobileNewCodeBtn.hidden = !m.enabled;
+    mobileEnableBtn.disabled = m.enabled || state.mobileBusy;
+    mobileDisableBtn.disabled = state.mobileBusy;
+    mobileNewCodeBtn.disabled = state.mobileBusy;
+    mobileBox.hidden = !m.enabled;
+
+    mobileAddresses.textContent = "";
+    if (m.enabled) {
+      var urls = m.urls && m.urls.length ? m.urls : [];
+      if (!urls.length) {
+        mobileAddresses.appendChild(makeEl("div", "settings-hint", "没有找到局域网地址，请检查网络连接"));
+      } else {
+        urls.forEach(function (url) {
+          mobileAddresses.appendChild(makeEl("div", "mobile-address", url));
+        });
+      }
+    }
+
+    if (state.mobileQrRendered !== m.qr_svg) {
+      state.mobileQrRendered = m.qr_svg;
+      // 二维码是本地生成的 SVG 字符串，按 DOM 解析后插入节点（不拼字符串）
+      mobileQr.textContent = "";
+      if (m.qr_svg && typeof window.DOMParser === "function") {
+        var qrDoc = new window.DOMParser().parseFromString(m.qr_svg, "image/svg+xml");
+        var qrEl = qrDoc && qrDoc.documentElement;
+        if (qrEl && qrEl.nodeName.toLowerCase() === "svg") {
+          mobileQr.appendChild(document.importNode(qrEl, true));
+        }
+      }
+    }
+    mobileQr.hidden = !m.enabled || !m.qr_svg;
+
+    if (m.enabled) {
+      mobileCode.textContent = m.pairing_code || "------";
+      updateMobileCountdown();
+    } else {
+      mobileCode.textContent = "";
+      mobileCountdown.textContent = "";
+      mobileCountdown.classList.remove("is-expired");
+    }
+
+    mobileDevices.textContent = "";
+    var devices = m.devices || [];
+    if (!devices.length) {
+      mobileDevices.appendChild(makeEl("li", "settings-hint", "还没有配对设备"));
+    } else {
+      devices.forEach(function (device) {
+        var li = makeEl("li", "mobile-device");
+        li.dataset.id = device.id || "";
+        var main = makeEl("div", "mobile-device-main");
+        main.appendChild(makeEl("span", "mobile-device-name", device.device_name || "手机"));
+        main.appendChild(makeEl("span", "mobile-device-sub",
+          "配对时间 " + (formatIssueTime(device.paired_at) || "未知") +
+          " · 最后在线 " + (formatIssueTime(device.last_seen) || "从未")));
+        li.appendChild(main);
+        var btn = makeEl("button", "task-btn danger", "删除");
+        btn.type = "button";
+        btn.dataset.action = "delete-device";
+        btn.dataset.id = device.id || "";
+        li.appendChild(btn);
+        mobileDevices.appendChild(li);
+      });
+    }
+  }
+
+  function enableMobile() {
+    if (state.mobileBusy) {
+      return;
+    }
+    state.mobileBusy = true;
+    renderMobile();
+    apiJson("/api/mobile/enable", "POST", {}).then(function (data) {
+      state.mobileBusy = false;
+      applyMobileData(data);
+      toast("已允许手机接入");
+    }, function (err) {
+      state.mobileBusy = false;
+      renderMobile();
+      toast("开启失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function disableMobile() {
+    if (state.mobileBusy) {
+      return;
+    }
+    state.mobileBusy = true;
+    renderMobile();
+    apiJson("/api/mobile/disable", "POST", {}).then(function (data) {
+      state.mobileBusy = false;
+      applyMobileData(data);
+      toast("已关闭手机接入");
+    }, function (err) {
+      state.mobileBusy = false;
+      renderMobile();
+      toast("关闭失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function newPairingCode() {
+    if (state.mobileBusy) {
+      return;
+    }
+    state.mobileBusy = true;
+    renderMobile();
+    apiJson("/api/mobile/pairing-code", "POST", {}).then(function (data) {
+      state.mobileBusy = false;
+      applyMobileData(data);
+      toast("已生成新配对码");
+    }, function (err) {
+      state.mobileBusy = false;
+      renderMobile();
+      toast("生成失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function revokeDevice(id, name) {
+    if (!id) {
+      return;
+    }
+    if (!window.confirm("确定删除已配对设备「" + (name || "手机") + "」吗？它的令牌会立刻失效。")) {
+      return;
+    }
+    api("/api/mobile/devices?id=" + encodeURIComponent(id), { method: "DELETE" }).then(function (data) {
+      state.mobile.devices = Array.isArray(data.devices) ? data.devices : [];
+      renderMobile();
+      toast("已删除设备");
+    }).catch(function (err) {
+      toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function findNotifyTarget(id) {
+    for (var i = 0; i < state.notifyTargets.length; i += 1) {
+      if (state.notifyTargets[i].id === id) {
+        return state.notifyTargets[i];
+      }
+    }
+    return null;
+  }
+
+  function notifyEventLabel(event) {
+    if (event === "done") { return "任务完成"; }
+    if (event === "failed") { return "任务失败"; }
+    if (event === "needs_human") { return "需要人工确认"; }
+    if (event === "stuck") { return "看起来卡住"; }
+    if (event === "test") { return "测试通知"; }
+    return event || "通知";
+  }
+
+  function renderNotifications() {
+    var rows = notifyBuiltin.querySelectorAll(".notify-row");
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = rows[i];
+      var kind = row.dataset.kind;
+      var target = findNotifyTarget(kind);
+      var configured = !!(target && target.configured);
+      var stateEl = row.querySelector('[data-role="state"]');
+      if (stateEl) {
+        stateEl.textContent = configured ? "已配置" : "未配置";
+        stateEl.classList.toggle("is-on", configured);
+      }
+      var input = row.querySelector('[data-role="url"]');
+      if (input) {
+        input.placeholder = configured
+          ? "已配置（只保存在本机，粘贴新地址可替换）"
+          : "粘贴 webhook 地址（只保存在本机）";
+      }
+    }
+
+    notifyCustomList.textContent = "";
+    var customs = (state.notifyTargets || []).filter(function (t) {
+      return t.kind === "custom";
+    });
+    if (!customs.length) {
+      notifyCustomList.appendChild(makeEl("li", "settings-hint", "还没有自定义 webhook"));
+    } else {
+      customs.forEach(function (target) {
+        var li = makeEl("li", "notify-custom-item");
+        li.dataset.id = target.id || "";
+        var main = makeEl("div", "notify-custom-main");
+        main.appendChild(makeEl("span", "notify-custom-name", target.name || "自定义 webhook"));
+        main.appendChild(makeEl("span", "notify-custom-sub",
+          (target.format_label || target.format || "通用文本") + " · " +
+          (target.configured ? "已配置" : "未配置")));
+        li.appendChild(main);
+        var btn = makeEl("button", "task-btn danger", "删除");
+        btn.type = "button";
+        btn.dataset.action = "delete-custom";
+        btn.dataset.id = target.id || "";
+        li.appendChild(btn);
+        notifyCustomList.appendChild(li);
+      });
+    }
+
+    notifyRecords.textContent = "";
+    var records = state.notifyRecords || [];
+    if (!records.length) {
+      notifyRecords.appendChild(makeEl("li", "settings-hint", "还没有发送记录"));
+      return;
+    }
+    records.forEach(function (rec) {
+      var li = makeEl("li", "notify-record");
+      var head = makeEl("div", "notify-record-head");
+      head.appendChild(makeEl("span", "notify-record-target", rec.target_name || rec.kind || "通知"));
+      head.appendChild(makeEl("span", "notify-record-result " + (rec.ok ? "is-ok" : "is-fail"),
+        (rec.ok ? "成功" : "失败") + "（" + (rec.attempts || 0) + " 次）"));
+      head.appendChild(makeEl("span", "notify-record-time", formatIssueTime(rec.ts)));
+      li.appendChild(head);
+      var line = makeEl("div", "notify-custom-sub",
+        "[" + notifyEventLabel(rec.event) + "]" + (rec.title ? " " + rec.title : ""));
+      li.appendChild(line);
+      if (rec.error) {
+        li.appendChild(makeEl("div", "notify-record-error", "失败原因：" + rec.error));
+      }
+      notifyRecords.appendChild(li);
+    });
+  }
+
+  function applyNotifyData(data) {
+    state.notifyTargets = Array.isArray(data.targets) ? data.targets : [];
+    state.notifyRecords = Array.isArray(data.records) ? data.records : [];
+    renderNotifications();
+  }
+
+  function loadNotifications() {
+    return api("/api/notifications").then(function (data) {
+      applyNotifyData(data);
+    }, function (err) {
+      toast("加载通知设置失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function saveBuiltinNotify(kind, action, row) {
+    var input = row.querySelector('[data-role="url"]');
+    var url = input ? input.value.trim() : "";
+    if (action === "save" && !url) {
+      toast("请先粘贴 webhook 地址");
+      if (input) { input.focus(); }
+      return;
+    }
+    var payload = { kind: kind };
+    if (action === "clear") {
+      payload.clear = true;
+    } else {
+      payload.url = url;
+    }
+    apiJson("/api/notifications/targets", "POST", payload).then(function (data) {
+      if (Array.isArray(data.targets)) {
+        state.notifyTargets = data.targets;
+        renderNotifications();
+      }
+      if (input) { input.value = ""; }
+      toast(action === "clear" ? "已清除 webhook" : "已保存 webhook");
+    }, function (err) {
+      toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function addCustomNotify(event) {
+    if (event) {
+      event.preventDefault();
+    }
+    var name = notifyCustomName.value.trim();
+    var url = notifyCustomUrl.value.trim();
+    var format = notifyCustomFormat.value || "text";
+    if (!name) {
+      toast("请填写自定义 webhook 的名字");
+      notifyCustomName.focus();
+      return;
+    }
+    if (!url) {
+      toast("请填写 webhook 地址");
+      notifyCustomUrl.focus();
+      return;
+    }
+    apiJson("/api/notifications/targets", "POST", {
+      kind: "custom",
+      name: name,
+      format: format,
+      url: url
+    }).then(function (data) {
+      if (Array.isArray(data.targets)) {
+        state.notifyTargets = data.targets;
+        renderNotifications();
+      }
+      notifyCustomName.value = "";
+      notifyCustomUrl.value = "";
+      toast("已添加自定义 webhook");
+    }, function (err) {
+      toast("添加失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function deleteCustomNotify(id, name) {
+    if (!id) {
+      return;
+    }
+    if (!window.confirm("确定删除自定义 webhook「" + (name || "") + "」吗？")) {
+      return;
+    }
+    api("/api/notifications/targets?id=" + encodeURIComponent(id), { method: "DELETE" }).then(function (data) {
+      if (Array.isArray(data.targets)) {
+        state.notifyTargets = data.targets;
+        renderNotifications();
+      }
+      toast("已删除");
+    }).catch(function (err) {
+      toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function testNotification() {
+    if (state.notifyBusy) {
+      return;
+    }
+    state.notifyBusy = true;
+    notifyTestBtn.disabled = true;
+    apiJson("/api/notifications/test", "POST", {}).then(function (data) {
+      state.notifyBusy = false;
+      notifyTestBtn.disabled = false;
+      if (Array.isArray(data.records)) {
+        state.notifyRecords = data.records;
+        renderNotifications();
+      }
+      if (data.ok) {
+        toast("测试通知已发送");
+      } else {
+        var failed = null;
+        (data.results || []).forEach(function (r) {
+          if (!r.ok && !failed) { failed = r; }
+        });
+        toast("测试通知发送失败：" + (failed && failed.error ? failed.error : "请查看最近发送记录"));
+      }
+    }, function (err) {
+      state.notifyBusy = false;
+      notifyTestBtn.disabled = false;
+      toast("发送失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
   // ---------- 视图切换与输入框 ----------
 
   function setView(view) {
-    if (["sessions", "chat", "task", "git"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "git", "settings"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -2091,8 +2549,17 @@
       tabs[i].setAttribute("aria-pressed", active ? "true" : "false");
     }
     var onGit = view === "git";
+    var onSettings = view === "settings";
     gitOpenBtn.classList.toggle("is-active", onGit);
     gitOpenBtn.setAttribute("aria-pressed", onGit ? "true" : "false");
+    if (mobileOpenBtn) {
+      mobileOpenBtn.classList.toggle("is-active", onSettings);
+      mobileOpenBtn.setAttribute("aria-pressed", onSettings ? "true" : "false");
+    }
+    if (settingsOpenBtn) {
+      settingsOpenBtn.classList.toggle("is-active", onSettings);
+      settingsOpenBtn.setAttribute("aria-pressed", onSettings ? "true" : "false");
+    }
     if (onGit) {
       if (!state.gitRemotes.length) {
         loadGitRemotes().catch(function (err) {
@@ -2105,6 +2572,13 @@
         renderGitRemotes();
         renderGitIssues();
       }
+    }
+    if (onSettings) {
+      renderMobile();
+      renderNotifications();
+      state.lastMobilePollAt = Date.now();
+      loadMobileStatus(true);
+      loadNotifications();
     }
     if (view === "chat") {
       messageInput.focus();
@@ -2228,6 +2702,82 @@
     renderReview();
   });
   copyDraftBtn.addEventListener("click", copyDraft);
+
+  // ---------- T14a 手机与通知事件 ----------
+
+  if (mobileOpenBtn) {
+    mobileOpenBtn.addEventListener("click", function () {
+      if (state.view === "settings") {
+        setView("chat");
+      } else {
+        setView("settings");
+      }
+    });
+  }
+  if (settingsOpenBtn) {
+    settingsOpenBtn.addEventListener("click", function () {
+      if (state.view === "settings") {
+        setView("chat");
+      } else {
+        setView("settings");
+      }
+    });
+  }
+  if (settingsBackBtn) {
+    settingsBackBtn.addEventListener("click", function () {
+      setView("chat");
+    });
+  }
+  if (mobileEnableBtn) {
+    mobileEnableBtn.addEventListener("click", enableMobile);
+  }
+  if (mobileDisableBtn) {
+    mobileDisableBtn.addEventListener("click", disableMobile);
+  }
+  if (mobileNewCodeBtn) {
+    mobileNewCodeBtn.addEventListener("click", newPairingCode);
+  }
+  if (mobileDevices) {
+    mobileDevices.addEventListener("click", function (event) {
+      var btn = event.target.closest('[data-action="delete-device"]');
+      if (!btn) {
+        return;
+      }
+      var row = event.target.closest(".mobile-device");
+      var nameEl = row ? row.querySelector(".mobile-device-name") : null;
+      revokeDevice(btn.dataset.id, nameEl ? nameEl.textContent : "");
+    });
+  }
+  if (notifyBuiltin) {
+    notifyBuiltin.addEventListener("click", function (event) {
+      var btn = event.target.closest("[data-action]");
+      var row = event.target.closest(".notify-row");
+      if (!btn || !row) {
+        return;
+      }
+      var action = btn.dataset.action;
+      if (action === "save" || action === "clear") {
+        saveBuiltinNotify(row.dataset.kind, action, row);
+      }
+    });
+  }
+  if (notifyCustomForm) {
+    notifyCustomForm.addEventListener("submit", addCustomNotify);
+  }
+  if (notifyCustomList) {
+    notifyCustomList.addEventListener("click", function (event) {
+      var btn = event.target.closest('[data-action="delete-custom"]');
+      if (!btn) {
+        return;
+      }
+      var row = event.target.closest(".notify-custom-item");
+      var nameEl = row ? row.querySelector(".notify-custom-name") : null;
+      deleteCustomNotify(btn.dataset.id, nameEl ? nameEl.textContent : "");
+    });
+  }
+  if (notifyTestBtn) {
+    notifyTestBtn.addEventListener("click", testNotification);
+  }
 
   // ---------- T11 Git 事件 ----------
 

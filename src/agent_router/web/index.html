@@ -24,6 +24,8 @@
     </div>
     <div class="top-right">
       <button type="button" class="top-git-btn" id="gitOpenBtn" aria-pressed="false">Git</button>
+      <button type="button" class="top-git-btn" id="mobileOpenBtn" aria-pressed="false">手机接入</button>
+      <button type="button" class="top-git-btn" id="settingsOpenBtn" aria-pressed="false">设置</button>
       <span class="status-chip" id="serviceChip">
         <span class="dot" aria-hidden="true"></span>
         <span id="serviceText">本地服务</span>
@@ -268,6 +270,109 @@
         </div>
       </div>
     </section>
+
+    <!-- 设置页签：手机接入 + 通知 -->
+    <section class="panel settings-panel" id="panel-settings" aria-label="设置">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">设置</div>
+          <div class="lane-sub">手机接入与消息通知</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="settingsBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="settings-scroll">
+        <div class="settings-layout">
+          <div class="settings-card" id="mobilePanel">
+            <div class="settings-head">
+              <span class="task-section-title">手机</span>
+              <span class="settings-state" id="mobileState">未开启</span>
+            </div>
+            <p class="settings-hint">手机和电脑在同一局域网时，扫码或打开下面的地址，就能看任务进度、回话和停止任务。</p>
+            <div class="settings-actions">
+              <button type="button" class="task-btn primary" id="mobileEnableBtn">允许手机接入</button>
+              <button type="button" class="task-btn danger" id="mobileDisableBtn" hidden>关闭手机接入</button>
+              <button type="button" class="task-btn" id="mobileNewCodeBtn" hidden>重新生成配对码</button>
+            </div>
+            <div class="mobile-box" id="mobileBox" hidden>
+              <div class="mobile-addresses" id="mobileAddresses"></div>
+              <div class="mobile-pair-row">
+                <div class="mobile-qr" id="mobileQr"></div>
+                <div class="mobile-pair-info">
+                  <div class="mobile-code-label">配对码</div>
+                  <div class="mobile-code" id="mobileCode"></div>
+                  <div class="mobile-countdown" id="mobileCountdown"></div>
+                  <div class="settings-hint">5 分钟内有效，用一次就失效。</div>
+                </div>
+              </div>
+            </div>
+            <div class="settings-subtitle">已配对设备</div>
+            <ul class="mobile-devices" id="mobileDevices"></ul>
+          </div>
+
+          <div class="settings-card" id="notifyPanel">
+            <div class="settings-head">
+              <span class="task-section-title">通知</span>
+            </div>
+            <p class="settings-hint">任务完成、失败、需要人工确认或看起来卡住时，自动发一条中文短消息到机器人。webhook 地址只保存在本机，界面上只显示是否已配置。</p>
+            <div class="notify-builtin" id="notifyBuiltin">
+              <div class="notify-row" data-kind="wecom">
+                <div class="notify-label">
+                  <span>&#20225;&#19994;&#24494;&#20449;&#26426;&#22120;&#20154;</span>
+                  <span class="notify-state" data-role="state">未配置</span>
+                </div>
+                <div class="notify-input-row">
+                  <input type="password" data-role="url" placeholder="粘贴 webhook 地址（只保存在本机）" autocomplete="new-password" aria-label="企微机器人 webhook">
+                  <button type="button" class="task-btn" data-action="save">保存</button>
+                  <button type="button" class="task-btn danger" data-action="clear">清除</button>
+                </div>
+              </div>
+              <div class="notify-row" data-kind="dingtalk">
+                <div class="notify-label">
+                  <span>钉钉机器人</span>
+                  <span class="notify-state" data-role="state">未配置</span>
+                </div>
+                <div class="notify-input-row">
+                  <input type="password" data-role="url" placeholder="粘贴 webhook 地址（只保存在本机）" autocomplete="new-password" aria-label="钉钉机器人 webhook">
+                  <button type="button" class="task-btn" data-action="save">保存</button>
+                  <button type="button" class="task-btn danger" data-action="clear">清除</button>
+                </div>
+              </div>
+              <div class="notify-row" data-kind="feishu">
+                <div class="notify-label">
+                  <span>飞书机器人</span>
+                  <span class="notify-state" data-role="state">未配置</span>
+                </div>
+                <div class="notify-input-row">
+                  <input type="password" data-role="url" placeholder="粘贴 webhook 地址（只保存在本机）" autocomplete="new-password" aria-label="飞书机器人 webhook">
+                  <button type="button" class="task-btn" data-action="save">保存</button>
+                  <button type="button" class="task-btn danger" data-action="clear">清除</button>
+                </div>
+              </div>
+            </div>
+            <div class="settings-subtitle">自定义 webhook</div>
+            <form class="notify-custom-form" id="notifyCustomForm">
+              <input id="notifyCustomName" type="text" maxlength="60" placeholder="名字，例如 家庭群" aria-label="自定义 webhook 名字" autocomplete="off">
+              <select id="notifyCustomFormat" aria-label="自定义 webhook 格式">
+                <option value="text">通用文本</option>
+                <option value="wecom">&#20225;&#19994;&#24494;&#20449;</option>
+                <option value="dingtalk">钉钉</option>
+                <option value="feishu">飞书</option>
+              </select>
+              <input id="notifyCustomUrl" type="password" placeholder="webhook 地址（只保存在本机）" aria-label="自定义 webhook 地址" autocomplete="new-password">
+              <button type="submit" class="task-btn">添加自定义</button>
+            </form>
+            <ul class="notify-custom-list" id="notifyCustomList"></ul>
+            <div class="settings-actions">
+              <button type="button" class="task-btn primary" id="notifyTestBtn">发一条测试通知</button>
+            </div>
+            <div class="settings-subtitle">最近发送记录</div>
+            <ul class="notify-records" id="notifyRecords"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <nav class="tabbar" id="tabbar" aria-label="视图切换">
@@ -275,6 +380,7 @@
     <button type="button" class="tab-btn is-active" data-view="chat" aria-pressed="true">聊天</button>
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
     <button type="button" class="tab-btn" data-view="git" aria-pressed="false">Git</button>
+    <button type="button" class="tab-btn" data-view="settings" aria-pressed="false">设置</button>
   </nav>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

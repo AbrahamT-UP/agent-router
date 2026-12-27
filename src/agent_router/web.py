@@ -45,6 +45,18 @@ T11 Git 集成接口：
   POST   /api/git/pr                         创建 PR（必须带 confirm=true）
   GET    /api/git/ci?task_id=                查任务分支 CI 状态
   POST   /api/git/ci/send                    把 CI 失败摘要发回原 CLI 会话续跑
+
+T14a 手机接入与通知接口（主服务仍只听 127.0.0.1）：
+  GET    /api/mobile/status                  手机入口状态、地址、二维码、配对码、设备
+  POST   /api/mobile/enable                  允许手机接入（线程级开启，生成配对码）
+  POST   /api/mobile/disable                 关闭手机接入（线程级关闭）
+  POST   /api/mobile/pairing-code            重新生成 6 位配对码（5 分钟有效）
+  GET    /api/mobile/devices                 已配对设备列表
+  DELETE /api/mobile/devices?id=<id>         删设备（令牌随之失效）
+  GET    /api/notifications                  通知机器人与最近发送记录
+  POST   /api/notifications/targets          保存机器人配置（webhook 单独存）
+  DELETE /api/notifications/targets?id=<id>  删除自定义机器人
+  POST   /api/notifications/test             发一条测试通知
 """
 
 from __future__ import annotations
@@ -61,7 +73,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from . import config as cfgmod
-from . import coordinator, db, executor, git_hosts, review
+from . import coordinator, db, executor, git_hosts, mobile, notifications, review
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -333,6 +345,127 @@ def _task_finished_text(task: dict) -> str:
     return "（任务没有返回答复）"
 
 
+class ChatFlowError(Exception):
+    """桌面/手机共用发消息流程的错误（带 HTTP 状态码，消息为中文）。"""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def make_message_finalizer(db_path, message_id: str):
+    """生成 on_finish 回调：任务结束时把最终答复回填到占位消息。"""
+    def _finish(task: dict) -> None:
+        if not message_id:
+            return
+        content = _task_finished_text(task)
+        meta = {
+            "task_id": task.get("id", ""),
+            "status": task.get("status", ""),
+            "pending": False,
+            "cost_usd": task.get("cost_usd", 0),
+            "num_turns": task.get("num_turns", 0),
+        }
+        conn = db.connect(db_path)
+        try:
+            db.update_message(
+                conn,
+                message_id,
+                content=content,
+                tokens_in=int(task.get("tokens_in") or 0),
+                tokens_out=int(task.get("tokens_out") or 0),
+                meta=meta,
+            )
+        finally:
+            conn.close()
+    return _finish
+
+
+def post_chat_message_flow(
+    db_path,
+    session_id: str,
+    content: str,
+    *,
+    attachments: list[dict] | None = None,
+    cli: str = "claude",
+    mode: str = "readonly",
+    workdir: str = "",
+    user_meta: dict | None = None,
+    task_meta: dict | None = None,
+) -> dict:
+    """桌面和手机共用的发消息流程：写用户消息 → 建任务 → 占位回复 → 后台起 CLI。
+
+    会话不存在抛 ChatFlowError(404)。返回 messages（仅新增的两条）、session、task。
+    """
+    attachments = list(attachments or [])
+    prompt = content
+    if not prompt and attachments:
+        prompt = "请处理附件：" + "、".join(a.get("name", "") for a in attachments)
+    base_dir = executor.resolve_base_dir(workdir or "")
+    conn = db.connect(db_path)
+    try:
+        session = db.get_session(conn, session_id)
+        if not session:
+            raise ChatFlowError(404, "会话不存在")
+        is_first = db.count_messages(conn, session_id) == 0
+        user_mid = db.add_message(
+            conn,
+            session_id,
+            "user",
+            content,
+            meta=user_meta if user_meta else None,
+            attachments=attachments,
+        )
+        if is_first and not (session.get("title") or "").strip():
+            source = content if content else (attachments[0].get("name", "") if attachments else "")
+            auto_title = " ".join(source.split())[:20].strip()
+            if auto_title:
+                db.rename_session(conn, session_id, auto_title)
+        merged_meta = dict(task_meta or {})
+        if user_meta:
+            merged_meta.update(user_meta)
+        merged_meta["from_message"] = user_mid
+        tid = db.create_task(
+            conn,
+            prompt,
+            title=" ".join(prompt.split())[:40],
+            session_id=session_id,
+            workdir=base_dir,
+            base_dir=base_dir,
+            cli=cli,
+            meta=merged_meta,
+            mode=mode,
+        )
+        assistant_mid = db.add_message(
+            conn,
+            session_id,
+            "assistant",
+            TASK_PENDING_TEXT,
+            meta={"placeholder": True, "pending": True, "task_id": tid},
+        )
+        db.update_task(conn, tid, assistant_message_id=assistant_mid)
+        new_ids = {user_mid, assistant_mid}
+        messages = [m for m in db.list_messages(conn, session_id) if m["id"] in new_ids]
+        session = db.get_session(conn, session_id)
+        task = db.get_task(conn, tid)
+    finally:
+        conn.close()
+
+    executor.launch_task(
+        db_path,
+        tid,
+        on_finish=make_message_finalizer(db_path, assistant_mid),
+    )
+    return {
+        "messages": messages,
+        "session": session,
+        "task": task,
+        "task_id": tid,
+        "user_message_id": user_mid,
+        "assistant_message_id": assistant_mid,
+    }
+
+
 class UIRequestHandler(BaseHTTPRequestHandler):
     """处理界面静态资源、健康检查与会话接口。"""
 
@@ -506,6 +639,14 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 tasks = _overview_tasks(conn, status_filter=status_filter)
             finally:
                 conn.close()
+            # 顺手扫一遍任务事件（完成/失败/等待确认/卡住），去重表保证不刷屏
+            try:
+                notifications.scan_and_notify(
+                    self._db_path(),
+                    transport=getattr(self.server, "notification_transport", None),
+                )
+            except Exception:
+                pass
             self._send_json({"tasks": tasks})
             return
 
@@ -620,6 +761,19 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"task": current or {}, "steps": steps})
             return
 
+        if path == "/api/mobile/status":
+            self._mobile_status()
+            return
+
+        if path == "/api/mobile/devices":
+            manager = self.server.mobile_manager
+            self._send_json({"ok": True, "devices": manager.public_devices()})
+            return
+
+        if path in ("/api/notifications", "/api/notifications/targets"):
+            self._notifications_list()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -714,6 +868,55 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             if method == "DELETE":
                 self._delete_session(m.group(1))
                 return
+
+        # ---------- T14a 手机接入 ----------
+        if path in ("/api/mobile/enable", "/api/mobile/start") and method == "POST":
+            self._mobile_enable()
+            return
+        if path in ("/api/mobile/disable", "/api/mobile/stop") and method == "POST":
+            self._mobile_disable()
+            return
+        if path == "/api/mobile/pairing-code" and method == "POST":
+            self._mobile_pairing_code()
+            return
+        if path == "/api/mobile/devices" and method == "DELETE":
+            self._mobile_delete_device()
+            return
+        if method == "DELETE" and path.startswith("/api/mobile/devices/"):
+            did = path[len("/api/mobile/devices/"):]
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", did or ""):
+                manager = self.server.mobile_manager
+                if not manager.revoke_device(did):
+                    self._api_error(404, "设备不存在")
+                    return
+                self._send_json({"ok": True, "devices": manager.public_devices()})
+                return
+        if path == "/api/mobile/devices/revoke" and method == "POST":
+            data = self._read_json(self._json_body_limit(), allow_empty=True)
+            if data is None:
+                return
+            did = data.get("id")
+            if not isinstance(did, str) or not did.strip():
+                self._api_error(400, "缺少设备编号 id")
+                return
+            manager = self.server.mobile_manager
+            if not manager.revoke_device(did.strip()):
+                self._api_error(404, "设备不存在")
+                return
+            self._send_json({"ok": True, "devices": manager.public_devices()})
+            return
+
+        # ---------- T14a 通知 ----------
+        if path in ("/api/notifications/targets", "/api/notifications/target"):
+            if method == "POST":
+                self._notifications_save_target()
+                return
+            if method == "DELETE":
+                self._notifications_delete_target()
+                return
+        if path == "/api/notifications/test" and method == "POST":
+            self._notifications_test()
+            return
 
         self._api_error(404, "接口不存在")
 
@@ -895,61 +1098,27 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if len(raw_workdir) > 1000 or "\x00" in raw_workdir:
             self._api_error(400, "工作目录不合法")
             return
-        base_dir = executor.resolve_base_dir(raw_workdir)
-
-        prompt = content
-        if not prompt and attachments:
-            prompt = "请处理附件：" + "、".join(a["name"] for a in attachments)
-
         db_path = self._db_path()
-        conn = self._connect()
         try:
-            session = db.get_session(conn, sid)
-            if not session:
-                self._api_error(404, "会话不存在")
-                return
-            is_first = db.count_messages(conn, sid) == 0
-            user_mid = db.add_message(conn, sid, "user", content, attachments=attachments)
-            # 会话名跟着首条消息自动起：取首条消息前 20 字
-            if is_first and not session["title"].strip():
-                source = content if content else attachments[0]["name"]
-                auto_title = " ".join(source.split())[:20].strip()
-                if auto_title:
-                    db.rename_session(conn, sid, auto_title)
-            tid = db.create_task(
-                conn,
-                prompt,
-                title=" ".join(prompt.split())[:40],
-                session_id=sid,
-                workdir=base_dir,
-                base_dir=base_dir,
-                cli=cli,
-                meta={"from_message": user_mid},
-                mode=mode,
-            )
-            assistant_mid = db.add_message(
-                conn,
+            result = post_chat_message_flow(
+                db_path,
                 sid,
-                "assistant",
-                TASK_PENDING_TEXT,
-                meta={"placeholder": True, "pending": True, "task_id": tid},
+                content,
+                attachments=attachments,
+                cli=cli,
+                mode=mode,
+                workdir=raw_workdir,
             )
-            db.update_task(conn, tid, assistant_message_id=assistant_mid)
-            new_ids = {user_mid, assistant_mid}
-            messages = [m for m in db.list_messages(conn, sid) if m["id"] in new_ids]
-            session = db.get_session(conn, sid)
-            task = db.get_task(conn, tid)
-        finally:
-            conn.close()
-
-        # 后台线程真的把任务跑起来；完成后把最终答复回填到这条 assistant 消息
-        executor.launch_task(
-            db_path,
-            tid,
-            on_finish=self._message_finalizer(assistant_mid),
-        )
+        except ChatFlowError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        task = result["task"]
         self._send_json(
-            {"messages": messages, "session": session, "task": task_public(task)},
+            {
+                "messages": result["messages"],
+                "session": result["session"],
+                "task": task_public(task),
+            },
             status=201,
         )
 
@@ -1934,6 +2103,177 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             status=201,
         )
 
+    # ---------- T14a 手机接入与通知接口 ----------
+
+    def _mobile_status(self) -> None:
+        manager: mobile.MobileManager = self.server.mobile_manager
+        self._send_json(manager.status())
+
+    def _mobile_enable(self) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        port = None
+        if data.get("port") is not None:
+            raw_port = data.get("port")
+            if isinstance(raw_port, bool):
+                self._api_error(400, "手机入口端口必须是数字")
+                return
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                self._api_error(400, "手机入口端口必须是数字")
+                return
+            if not (0 <= port <= 65535):
+                self._api_error(400, "手机入口端口不对（应该在 0~65535 之间）")
+                return
+        manager: mobile.MobileManager = self.server.mobile_manager
+        try:
+            payload = manager.start(port)
+        except mobile.MobileError as exc:
+            self._api_error(400, str(exc))
+            return
+        _logger.info("已允许手机接入（端口 %s）", payload.get("port"))
+        self._send_json(payload)
+
+    def _mobile_disable(self) -> None:
+        manager: mobile.MobileManager = self.server.mobile_manager
+        payload = manager.stop()
+        _logger.info("已关闭手机接入")
+        self._send_json(payload)
+
+    def _mobile_pairing_code(self) -> None:
+        manager: mobile.MobileManager = self.server.mobile_manager
+        try:
+            payload = manager.regenerate_pairing_code()
+        except mobile.MobileError as exc:
+            self._api_error(400, str(exc))
+            return
+        self._send_json(payload)
+
+    def _mobile_delete_device(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        did = ((query.get("id") or [""])[0] or "").strip()
+        if not did:
+            self._api_error(400, "缺少设备编号 id")
+            return
+        if len(did) > 64 or "\x00" in did:
+            self._api_error(400, "设备编号不合法")
+            return
+        manager: mobile.MobileManager = self.server.mobile_manager
+        if not manager.revoke_device(did):
+            self._api_error(404, "设备不存在")
+            return
+        _logger.info("已撤销手机设备 %s", did)
+        self._send_json({"ok": True, "devices": manager.public_devices()})
+
+    def _notifications_list(self) -> None:
+        cfg = cfgmod.load_config()
+        targets = notifications.list_targets_public(cfg)
+        conn = self._connect()
+        try:
+            records = db.list_notification_records(conn, limit=20)
+        finally:
+            conn.close()
+        self._send_json(
+            {
+                "ok": True,
+                "targets": targets,
+                "records": records,
+                "stuck_seconds": notifications.stuck_seconds(cfg),
+            }
+        )
+
+    def _notifications_save_target(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        kind = data.get("kind")
+        if kind is None:
+            self._api_error(400, "缺少通知类型 kind")
+            return
+        clear = _truthy_flag(data.get("clear"))
+        url_value = data.get("url")
+        if url_value is None:
+            url_value = data.get("webhook", data.get("address"))
+        try:
+            target = notifications.save_target(
+                kind=kind,
+                name=data.get("name"),
+                url=url_value,
+                format=data.get("format"),
+                target_id=data.get("id"),
+                clear=clear,
+            )
+            cfg = cfgmod.load_config()
+        except notifications.NotificationError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        _logger.info(
+            "已保存通知机器人 %s（%s，%s）",
+            target["id"],
+            target["name"],
+            target["status"],
+        )
+        self._send_json(
+            {
+                "ok": True,
+                "target": target,
+                "targets": notifications.list_targets_public(cfg),
+            }
+        )
+
+    def _notifications_delete_target(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        tid = ((query.get("id") or [""])[0] or "").strip()
+        if not tid:
+            self._api_error(400, "缺少机器人编号 id")
+            return
+        if len(tid) > 64 or "\x00" in tid:
+            self._api_error(400, "机器人编号不合法")
+            return
+        try:
+            removed = notifications.delete_target(tid)
+            cfg = cfgmod.load_config()
+        except notifications.NotificationError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        if not removed:
+            self._api_error(404, "通知机器人不存在")
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "targets": notifications.list_targets_public(cfg),
+            }
+        )
+
+    def _notifications_test(self) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        try:
+            result = notifications.send_test_notification(
+                transport=getattr(self.server, "notification_transport", None),
+                db_path=self._db_path(),
+            )
+        except notifications.NotificationError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        conn = self._connect()
+        try:
+            records = db.list_notification_records(conn, limit=20)
+        finally:
+            conn.close()
+        self._send_json(
+            {
+                "ok": result["ok"],
+                "message": result["message"],
+                "results": result["results"],
+                "records": records,
+            }
+        )
+
     def _upload_attachment(self, sid: str) -> None:
         conn = self._connect()
         try:
@@ -2144,6 +2484,7 @@ class UIServer(ThreadingHTTPServer):
         web_root: Path | str = WEB_DIR,
         db_path: Path | str | None = None,
         attachments_dir: Path | str | None = None,
+        mobile_port: int | None = None,
     ) -> None:
         root = Path(web_root)
         if not root.is_dir():
@@ -2153,7 +2494,35 @@ class UIServer(ThreadingHTTPServer):
         self.attachments_dir = Path(attachments_dir) if attachments_dir else None
         self.max_json_body = MAX_JSON_BODY
         self.max_attachment_bytes = ATTACHMENT_MAX_BYTES
+        # T14a：手机入口默认关闭，点界面开关才起线程；测试可传 mobile_port=0
+        self._notification_transport = None
+        self.mobile_manager = mobile.MobileManager(
+            db_path=self.db_path,
+            port=mobile_port,
+        )
         super().__init__(server_address, handler_cls)
+
+    @property
+    def notification_transport(self):
+        return self._notification_transport
+
+    @notification_transport.setter
+    def notification_transport(self, value) -> None:
+        self._notification_transport = value
+        if value is not None:
+            notifications.set_transport(value)
+
+    def server_close(self) -> None:
+        # 主服务关闭时顺手把手机入口停掉（线程级，不重启进程）
+        manager = getattr(self, "mobile_manager", None)
+        if manager is not None and manager.is_running():
+            try:
+                manager.stop()
+            except Exception:
+                pass
+        if self._notification_transport is not None:
+            notifications.clear_transport_if(self._notification_transport)
+        super().server_close()
 
 
 def create_server(
@@ -2162,6 +2531,7 @@ def create_server(
     web_root: Path | str | None = None,
     db_path: Path | str | None = None,
     attachments_dir: Path | str | None = None,
+    mobile_port: int | None = None,
 ) -> UIServer:
     """创建界面服务；port 传 0 时由系统随机分配端口（测试用）。"""
     # 安全要求：只监听本机回环地址
@@ -2174,4 +2544,5 @@ def create_server(
         root,
         db_path=db_path,
         attachments_dir=attachments_dir,
+        mobile_port=mobile_port,
     )

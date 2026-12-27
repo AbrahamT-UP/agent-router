@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config as cfgmod
-from . import db, runner, workspace
+from . import db, notifications, runner, workspace
 
 # 权限模式：对外接受中文或英文，内部统一成这两个值
 MODE_READONLY = "readonly"
@@ -959,6 +959,13 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
             final_task = db.get_task(conn, task_id)
         finally:
             conn.close()
+
+        # T14a：任务结束事件（完成/失败等）通知；没配机器人时内部直接跳过
+        if final_task is not None:
+            try:
+                notifications.notify_task_finished(db_path, final_task)
+            except Exception:
+                pass
 
         if on_finish is not None and final_task is not None:
             try:

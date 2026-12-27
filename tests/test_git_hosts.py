@@ -1381,7 +1381,7 @@ class GitWebApiTest(unittest.TestCase):
 
         upgraded = db.connect(old_path)
         try:
-            self.assertEqual(db.schema_version(upgraded), 7)
+            self.assertEqual(db.schema_version(upgraded), db.MIGRATIONS[-1][0])
             self.assertEqual(db.get_task(upgraded, "t_old")["title"], "老任务")
             self.assertEqual(db.get_session(upgraded, "s_old")["title"], "老会话")
             self.assertEqual(db.list_messages(upgraded, "s_old")[0]["content"], "老消息")

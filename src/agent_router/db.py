@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import time
 import uuid
@@ -200,6 +201,44 @@ MIGRATIONS: list[tuple[int, str]] = [
             created_at     INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_git_remotes_created ON git_remotes(created_at);
+        """,
+    ),
+    (
+        8,
+        """
+        -- T14a 手机接入：已配对设备（令牌、设备名、配对时间、最后在线）
+        CREATE TABLE IF NOT EXISTS mobile_devices (
+            id          TEXT PRIMARY KEY,
+            token       TEXT NOT NULL UNIQUE,
+            device_name TEXT NOT NULL DEFAULT '',
+            paired_at   INTEGER NOT NULL,
+            last_seen   INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_mobile_devices_token ON mobile_devices(token);
+
+        -- T14a 通知发送记录（含失败原因）与去重表（同一任务同一事件只发一次）
+        CREATE TABLE IF NOT EXISTS notifications (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts          INTEGER NOT NULL,
+            event       TEXT NOT NULL DEFAULT '',
+            task_id     TEXT NOT NULL DEFAULT '',
+            title       TEXT NOT NULL DEFAULT '',
+            target_id   TEXT NOT NULL DEFAULT '',
+            target_name TEXT NOT NULL DEFAULT '',
+            kind        TEXT NOT NULL DEFAULT '',
+            message     TEXT NOT NULL DEFAULT '',
+            ok          INTEGER NOT NULL DEFAULT 0,
+            attempts    INTEGER NOT NULL DEFAULT 0,
+            error       TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_notifications_ts ON notifications(ts);
+
+        CREATE TABLE IF NOT EXISTS notification_sent (
+            task_id    TEXT NOT NULL,
+            event      TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (task_id, event)
+        );
         """,
     ),
 ]
@@ -884,3 +923,150 @@ def delete_git_remote(conn: sqlite3.Connection, remote_id: str) -> bool:
     with conn:
         cur = conn.execute("DELETE FROM git_remotes WHERE id=?", (remote_id,))
     return cur.rowcount > 0
+
+
+# ---------- 手机接入设备（T14a） ----------
+
+def create_mobile_device(
+    conn: sqlite3.Connection,
+    device_name: str = "",
+    *,
+    device_id: str | None = None,
+    token: str | None = None,
+    paired_at: int | None = None,
+) -> dict:
+    """新增一台已配对手机，返回含 token 的设备字典（token 只在配对时返回）。"""
+    did = device_id or new_id("d_")
+    tok = token or secrets.token_urlsafe(32)
+    ts = paired_at if paired_at is not None else now_ms()
+    with conn:
+        conn.execute(
+            "INSERT INTO mobile_devices(id, token, device_name, paired_at, last_seen)"
+            " VALUES(?,?,?,?,?)",
+            (did, tok, (device_name or "").strip()[:80], ts, ts),
+        )
+    return {
+        "id": did,
+        "token": tok,
+        "device_name": (device_name or "").strip()[:80],
+        "paired_at": ts,
+        "last_seen": ts,
+    }
+
+
+def get_mobile_device(conn: sqlite3.Connection, device_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM mobile_devices WHERE id=?", (device_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_mobile_device_by_token(conn: sqlite3.Connection, token: str) -> dict | None:
+    if not token:
+        return None
+    row = conn.execute("SELECT * FROM mobile_devices WHERE token=?", (token,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_mobile_devices(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM mobile_devices ORDER BY paired_at DESC, rowid DESC"
+    )
+    return [dict(r) for r in rows]
+
+
+def touch_mobile_device(conn: sqlite3.Connection, device_id: str, ts: int | None = None) -> bool:
+    with conn:
+        cur = conn.execute(
+            "UPDATE mobile_devices SET last_seen=? WHERE id=?",
+            (ts if ts is not None else now_ms(), device_id),
+        )
+    return cur.rowcount > 0
+
+
+def delete_mobile_device(conn: sqlite3.Connection, device_id: str) -> bool:
+    with conn:
+        cur = conn.execute("DELETE FROM mobile_devices WHERE id=?", (device_id,))
+    return cur.rowcount > 0
+
+
+def delete_mobile_device_by_token(conn: sqlite3.Connection, token: str) -> bool:
+    with conn:
+        cur = conn.execute("DELETE FROM mobile_devices WHERE token=?", (token,))
+    return cur.rowcount > 0
+
+
+# ---------- 通知记录（T14a） ----------
+
+def add_notification_record(
+    conn: sqlite3.Connection,
+    *,
+    event: str,
+    task_id: str = "",
+    title: str = "",
+    target_id: str = "",
+    target_name: str = "",
+    kind: str = "",
+    message: str = "",
+    ok: bool = False,
+    attempts: int = 0,
+    error: str = "",
+    ts: int | None = None,
+) -> int:
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO notifications(ts, event, task_id, title, target_id, target_name,"
+            " kind, message, ok, attempts, error) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                ts if ts is not None else now_ms(),
+                event,
+                task_id,
+                title,
+                target_id,
+                target_name,
+                kind,
+                message,
+                1 if ok else 0,
+                int(attempts),
+                error,
+            ),
+        )
+    return int(cur.lastrowid)
+
+
+def list_notification_records(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    """最近的通知发送记录（新的在前）。"""
+    lim = max(1, min(int(limit), 200))
+    rows = conn.execute(
+        "SELECT id, ts, event, task_id, title, target_id, target_name, kind, message,"
+        " ok, attempts, error FROM notifications ORDER BY ts DESC, id DESC LIMIT ?",
+        (lim,),
+    )
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["ok"] = bool(d.get("ok"))
+        out.append(d)
+    return out
+
+
+def claim_notification_event(
+    conn: sqlite3.Connection, task_id: str, event: str, ts: int | None = None
+) -> bool:
+    """认领「某任务某事件」的发送资格；已认领过返回 False（防重复通知）。"""
+    if not task_id or not event:
+        return True
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO notification_sent(task_id, event, created_at) VALUES(?,?,?)",
+                (task_id, event, ts if ts is not None else now_ms()),
+            )
+    except sqlite3.IntegrityError:
+        return False
+    return True
+
+
+def has_notification_event(conn: sqlite3.Connection, task_id: str, event: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM notification_sent WHERE task_id=? AND event=?", (task_id, event)
+    ).fetchone()
+    return row is not None

@@ -67,6 +67,16 @@ DEFAULTS: dict = {
         "backup_count": 3,
         "level": "INFO",
     },
+    # T14a 手机接入：默认关闭，界面点「允许手机接入」才临时起手机入口
+    "mobile": {
+        "port": 8788,
+    },
+    # T14a 通知：机器人元数据放这里，webhook 地址（含密钥）单独存在数据目录的
+    # notification_webhooks.json（0600），界面只显示「已配置 / 未配置」
+    "notifications": {
+        "targets": [],
+        "stuck_seconds": 300,
+    },
 }
 
 
