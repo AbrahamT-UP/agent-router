@@ -1,7 +1,7 @@
 """agent router 的配置读写。
 
 配置文件是用户目录下的 config.json：
-  Windows : %APPDATA%\\agent-router\\config.json
+  Windows : %LOCALAPPDATA%\\agent-router\\config.json
   macOS   : ~/Library/Application Support/agent-router/config.json
   Linux   : ~/.config/agent-router/config.json
 设置环境变量 AGENT_ROUTER_HOME 可以指到别的目录（测试和绿色版用）。
@@ -96,6 +96,18 @@ DEFAULTS: dict = {
         "targets": [],
         "stuck_seconds": 300,
     },
+    # T20 首次向导：没走完时打开首页自动显示向导；走完点「开始用」置 true
+    "wizard_done": False,
+    "wizard": {
+        "step": 1,          # 下一步要完成的步骤（1~4）
+        "cli": "",          # 第 2 步选中的 CLI，留空表示稍后配置
+        "cli_later": False,
+        "provider": "deepseek",
+    },
+    # T20 升级检查：更新地址默认空，界面「关于」里可以填 latest.json 的地址
+    "update": {
+        "url": "",
+    },
 }
 
 
@@ -109,7 +121,12 @@ def app_dir() -> Path:
     if env:
         return Path(env).expanduser()
     if sys.platform.startswith("win"):
-        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        # T20：打包成 exe 后写 LocalAppData，不需要管理员权限，也不写 exe 同目录
+        base = (
+            os.environ.get("LOCALAPPDATA")
+            or os.environ.get("APPDATA")
+            or str(Path.home() / "AppData" / "Local")
+        )
         return Path(base) / "agent-router"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "agent-router"

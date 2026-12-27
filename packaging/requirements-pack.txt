@@ -1,0 +1,14 @@
+# agent router T20 打包依赖清单（只在打包时安装，运行时代码都会 try import）
+# 必装：PyInstaller 打包工具本身
+pyinstaller>=6.0
+
+# 可选：桌面窗口。装了就用 pywebview 开窗口（标题 agent router，1200×800，可关到托盘）；
+# 没装也不影响，launcher 会自动退化成用系统浏览器打开。
+pywebview>=5.0
+# 可选：系统托盘（关窗口到托盘、托盘菜单退出）；没装就跳过托盘，窗口关闭直接退出。
+pystray>=0.19
+pillow>=10.0
+
+# 可选：T17 代码地图的 tree-sitter 解析；没装时自动用正则兜底。
+tree-sitter>=0.21
+tree-sitter-language-pack==0.7.0

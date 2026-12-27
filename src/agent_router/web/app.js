@@ -30,6 +30,45 @@
   var versionText = document.getElementById("versionText");
   var serviceChip = document.getElementById("serviceChip");
   var serviceText = document.getElementById("serviceText");
+
+  // T20 首次向导与关于
+  var wizardOverlay = document.getElementById("wizardOverlay");
+  var wizardProgress = document.getElementById("wizardProgress");
+  var wizardPrevBtn = document.getElementById("wizardPrevBtn");
+  var wizardNextBtn = document.getElementById("wizardNextBtn");
+  var wizardStepText = document.getElementById("wizardStepText");
+  var wizardDirInput = document.getElementById("wizardDirInput");
+  var wizardDirTestBtn = document.getElementById("wizardDirTestBtn");
+  var wizardDirResult = document.getElementById("wizardDirResult");
+  var wizardBrowseBtn = document.getElementById("wizardBrowseBtn");
+  var wizardBrowsePanel = document.getElementById("wizardBrowsePanel");
+  var wizardBrowseUpBtn = document.getElementById("wizardBrowseUpBtn");
+  var wizardBrowsePath = document.getElementById("wizardBrowsePath");
+  var wizardBrowsePickBtn = document.getElementById("wizardBrowsePickBtn");
+  var wizardBrowseList = document.getElementById("wizardBrowseList");
+  var wizardCliList = document.getElementById("wizardCliList");
+  var wizardCliLater = document.getElementById("wizardCliLater");
+  var wizardCliTestBtn = document.getElementById("wizardCliTestBtn");
+  var wizardCliResult = document.getElementById("wizardCliResult");
+  var wizardProviderSelect = document.getElementById("wizardProviderSelect");
+  var wizardBaseUrl = document.getElementById("wizardBaseUrl");
+  var wizardModel = document.getElementById("wizardModel");
+  var wizardApiKey = document.getElementById("wizardApiKey");
+  var wizardKeyMasked = document.getElementById("wizardKeyMasked");
+  var wizardKeyTestBtn = document.getElementById("wizardKeyTestBtn");
+  var wizardKeyResult = document.getElementById("wizardKeyResult");
+  var wizardSummaryDir = document.getElementById("wizardSummaryDir");
+  var wizardSummaryCli = document.getElementById("wizardSummaryCli");
+  var wizardSummaryProvider = document.getElementById("wizardSummaryProvider");
+  var wizardSummaryRefreshBtn = document.getElementById("wizardSummaryRefreshBtn");
+  var wizardFinishResult = document.getElementById("wizardFinishResult");
+  var aboutVersion = document.getElementById("aboutVersion");
+  var aboutVersionState = document.getElementById("aboutVersionState");
+  var updateUrlInput = document.getElementById("updateUrlInput");
+  var saveUpdateUrlBtn = document.getElementById("saveUpdateUrlBtn");
+  var checkUpdateBtn = document.getElementById("checkUpdateBtn");
+  var updateResult = document.getElementById("updateResult");
+  var updateDownloadLink = document.getElementById("updateDownloadLink");
   var taskDot = document.getElementById("taskDot");
   var taskStatus = document.getElementById("taskStatus");
   var taskDesc = document.getElementById("taskDesc");
@@ -7563,6 +7602,579 @@
     document.addEventListener("keydown", desktopShortcutKeydown);
   }
 
+  // ---------- T20 首次向导 ----------
+
+  var WIZARD_PROVIDER_DEFAULTS = {
+    deepseek: { base_url: "https://api.deepseek.com/anthropic", model: "deepseek-v4-flash" },
+    kimi: { base_url: "https://api.moonshot.cn/v1", model: "kimi-latest" },
+    qwen: { base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-max" },
+    custom: { base_url: "", model: "" }
+  };
+  var wizardState = {
+    data: null,
+    step: 1,
+    detected: null,
+    selectedCli: "",
+    providerFilled: false,
+    browsePath: "",
+    browseParent: ""
+  };
+
+  function setWizardResult(el, text, kind) {
+    if (!el) {
+      return;
+    }
+    el.textContent = text || "";
+    el.className = "wizard-result";
+    if (kind === "ok") {
+      el.classList.add("is-ok");
+    } else if (kind === "error") {
+      el.classList.add("is-error");
+    }
+  }
+
+  function renderWizardProgress() {
+    if (!wizardProgress) {
+      return;
+    }
+    wizardProgress.textContent = "";
+    for (var i = 1; i <= 4; i += 1) {
+      var dot = makeEl("span", "wizard-dot", String(i));
+      if (i === wizardState.step) {
+        dot.classList.add("is-current");
+      } else if (i < wizardState.step) {
+        dot.classList.add("is-done");
+      }
+      wizardProgress.appendChild(dot);
+    }
+  }
+
+  function wizardApplyProviderDefaults(pid) {
+    var preset = WIZARD_PROVIDER_DEFAULTS[pid] || WIZARD_PROVIDER_DEFAULTS.custom;
+    if (wizardBaseUrl) {
+      wizardBaseUrl.value = preset.base_url;
+    }
+    if (wizardModel) {
+      wizardModel.value = preset.model;
+    }
+  }
+
+  function wizardFillProvider(refresh) {
+    var data = wizardState.data || {};
+    if (!refresh && wizardState.providerFilled) {
+      return;
+    }
+    var pid = String(data.provider || "deepseek").toLowerCase();
+    if (!WIZARD_PROVIDER_DEFAULTS[pid]) {
+      pid = "deepseek";
+    }
+    if (wizardProviderSelect) {
+      wizardProviderSelect.value = pid;
+    }
+    if (wizardBaseUrl) {
+      wizardBaseUrl.value = data.base_url || (WIZARD_PROVIDER_DEFAULTS[pid] || {}).base_url || "";
+    }
+    if (wizardModel) {
+      wizardModel.value = data.model || (WIZARD_PROVIDER_DEFAULTS[pid] || {}).model || "";
+    }
+    if (wizardKeyMasked) {
+      wizardKeyMasked.textContent = data.has_key
+        ? ("已保存的 Key：" + (data.key_masked || "（已设置）") + "（重新输入会覆盖）")
+        : "还没有保存 Key";
+    }
+    wizardState.providerFilled = true;
+  }
+
+  function renderWizardSummary() {
+    var data = wizardState.data || {};
+    var summary = data.summary || {};
+    if (wizardSummaryDir) {
+      wizardSummaryDir.textContent = summary.work_dir || data.work_dir || "（未填）";
+    }
+    if (wizardSummaryCli) {
+      var cliText = "稍后配置";
+      if (summary.cli) {
+        cliText = summary.cli;
+      } else if (data.cli) {
+        cliText = data.cli;
+      }
+      wizardSummaryCli.textContent = cliText;
+    }
+    if (wizardSummaryProvider) {
+      var providerLabel = summary.provider_label || data.provider_label || summary.provider || "deepseek";
+      var modelText = summary.model || data.model || "";
+      var keyText = summary.key_masked || data.key_masked || "（未设置）";
+      wizardSummaryProvider.textContent = providerLabel + (modelText ? (" · " + modelText) : "") + " · Key " + keyText;
+    }
+  }
+
+  function wizardShowStep(step) {
+    var next = Math.min(4, Math.max(1, Number(step) || 1));
+    wizardState.step = next;
+    if (!wizardOverlay) {
+      return;
+    }
+    var sections = wizardOverlay.querySelectorAll(".wizard-step");
+    for (var i = 0; i < sections.length; i += 1) {
+      sections[i].hidden = sections[i].dataset.wizardStep !== String(next);
+    }
+    renderWizardProgress();
+    if (wizardPrevBtn) {
+      wizardPrevBtn.disabled = next <= 1;
+    }
+    if (wizardNextBtn) {
+      wizardNextBtn.textContent = next === 4 ? "开始用" : "下一步";
+    }
+    if (wizardStepText) {
+      wizardStepText.textContent = "第 " + next + " 步 / 共 4 步";
+    }
+    if (next === 2) {
+      loadWizardClis();
+    }
+    if (next === 3) {
+      wizardFillProvider(false);
+    }
+    if (next === 4) {
+      renderWizardSummary();
+    }
+  }
+
+  function showWizard(data) {
+    wizardState.data = data || {};
+    wizardState.step = Math.min(4, Math.max(1, Number(data && data.step) || 1));
+    wizardState.providerFilled = false;
+    if (wizardDirInput && data && data.work_dir) {
+      wizardDirInput.value = data.work_dir;
+    }
+    if (wizardOverlay) {
+      wizardOverlay.hidden = false;
+    }
+    wizardShowStep(wizardState.step);
+  }
+
+  function loadWizardState() {
+    if (!wizardOverlay) {
+      return Promise.resolve(null);
+    }
+    return api("/api/wizard/state").then(function (data) {
+      if (!data.done) {
+        showWizard(data);
+      } else {
+        wizardOverlay.hidden = true;
+      }
+      return data;
+    }, function () {
+      return null;
+    });
+  }
+
+  function renderWizardClis(items) {
+    if (!wizardCliList) {
+      return;
+    }
+    wizardCliList.textContent = "";
+    var foundAny = false;
+    (items || []).forEach(function (item) {
+      var li = makeEl("li", "wizard-cli-item " + (item.found ? "is-found" : "is-missing"));
+      var check = makeEl("span", "wizard-cli-check", item.found ? "✓" : "✗");
+      li.appendChild(check);
+      var main = makeEl("div", "wizard-cli-main");
+      var head = makeEl("div", "wizard-cli-head");
+      head.appendChild(makeEl("span", "wizard-cli-name", item.name + "（" + item.id + "）"));
+      head.appendChild(makeEl("span", "wizard-cli-state", item.found ? ("绿色打勾 · 已找到 " + (item.path || "")) : "没找到"));
+      main.appendChild(head);
+      if (item.found) {
+        foundAny = true;
+        var pathLine = makeEl("div", "wizard-cli-hint", "可以直接用它来干活。");
+        main.appendChild(pathLine);
+      } else {
+        var hintLine = makeEl("div", "wizard-cli-hint", (item.hint || "还没装。") + " 去哪装：");
+        if (item.url) {
+          var link = makeEl("a", "", item.url);
+          link.href = item.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          hintLine.appendChild(link);
+        }
+        main.appendChild(hintLine);
+      }
+      var pick = makeEl("label", "wizard-cli-pick");
+      var radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "wizardCliPick";
+      radio.value = item.id;
+      radio.disabled = !item.found;
+      radio.checked = !!item.found && wizardState.selectedCli === item.id;
+      radio.addEventListener("change", function () {
+        if (radio.checked) {
+          wizardState.selectedCli = item.id;
+          if (wizardCliLater) {
+            wizardCliLater.checked = false;
+          }
+          setWizardResult(wizardCliResult, "已选择：" + item.name, "ok");
+        }
+      });
+      pick.appendChild(radio);
+      pick.appendChild(makeEl("span", "", item.found ? "选它" : "不可选"));
+      main.appendChild(pick);
+      li.appendChild(main);
+      wizardCliList.appendChild(li);
+    });
+    if (!foundAny) {
+      var empty = makeEl("li", "wizard-cli-item is-missing");
+      empty.appendChild(makeEl("div", "wizard-cli-hint", "本机还没检测到可用工具，可以按上面的提示安装，或者勾选「稍后配置」。"));
+      wizardCliList.appendChild(empty);
+    }
+    if (wizardState.selectedCli) {
+      var radios = wizardCliList.querySelectorAll('input[name="wizardCliPick"]');
+      for (var i = 0; i < radios.length; i += 1) {
+        if (radios[i].value === wizardState.selectedCli && !radios[i].disabled) {
+          radios[i].checked = true;
+          if (wizardCliLater) {
+            wizardCliLater.checked = false;
+          }
+        }
+      }
+    }
+  }
+
+  function loadWizardClis() {
+    if (wizardCliResult) {
+      setWizardResult(wizardCliResult, "正在检测本机工具…", "");
+    }
+    return apiJson("/api/wizard/detect-clis", "POST", {}).then(function (data) {
+      wizardState.detected = data;
+      renderWizardClis(data.items || data.clis || []);
+      setWizardResult(wizardCliResult, data.message || "检测完成", "ok");
+      return data;
+    }, function (err) {
+      setWizardResult(wizardCliResult, "检测失败：" + (err && err.message ? err.message : "网络错误"), "error");
+    });
+  }
+
+  function loadWizardBrowse(path) {
+    return apiJson("/api/wizard/browse", "POST", { path: path || "" }).then(function (data) {
+      wizardState.browsePath = data.path || "";
+      wizardState.browseParent = data.parent || "";
+      if (wizardBrowsePath) {
+        wizardBrowsePath.textContent = wizardState.browsePath;
+      }
+      if (wizardBrowseList) {
+        wizardBrowseList.textContent = "";
+        (data.dirs || []).forEach(function (dir) {
+          var li = document.createElement("li");
+          var btn = makeEl("button", "", "📁 " + dir.name);
+          btn.type = "button";
+          btn.addEventListener("click", function () {
+            loadWizardBrowse(dir.path);
+          });
+          li.appendChild(btn);
+          wizardBrowseList.appendChild(li);
+        });
+        if (!(data.dirs || []).length) {
+          var empty = document.createElement("li");
+          empty.appendChild(makeEl("div", "wizard-cli-hint", "这个目录下没有子文件夹，可以直接点「选这个目录」。"));
+          wizardBrowseList.appendChild(empty);
+        }
+      }
+      if (wizardBrowseUpBtn) {
+        wizardBrowseUpBtn.disabled = !wizardState.browseParent;
+      }
+      return data;
+    }, function (err) {
+      setWizardResult(wizardDirResult, "读取目录失败：" + (err && err.message ? err.message : "网络错误"), "error");
+    });
+  }
+
+  function wizardStep1Next() {
+    var dir = wizardDirInput ? wizardDirInput.value.trim() : "";
+    if (!dir) {
+      setWizardResult(wizardDirResult, "请先填写项目目录", "error");
+      return Promise.resolve();
+    }
+    return apiJson("/api/wizard/step", "POST", { step: 1, work_dir: dir }).then(function (data) {
+      wizardState.data = data;
+      setWizardResult(wizardDirResult, data.message || "工作目录已保存", "ok");
+      toast("工作目录已保存");
+      wizardShowStep(2);
+    }, function (err) {
+      setWizardResult(wizardDirResult, (err && err.message) || "保存失败", "error");
+    });
+  }
+
+  function wizardStep2Next() {
+    var payload = { step: 2 };
+    if (wizardCliLater && wizardCliLater.checked) {
+      payload.later = true;
+    } else {
+      var picked = wizardCliList ? wizardCliList.querySelector('input[name="wizardCliPick"]:checked') : null;
+      if (!picked) {
+        setWizardResult(wizardCliResult, "请选一个已装好的工具，或者勾选「稍后配置」", "error");
+        return Promise.resolve();
+      }
+      payload.cli = picked.value;
+    }
+    return apiJson("/api/wizard/step", "POST", payload).then(function (data) {
+      wizardState.data = data;
+      setWizardResult(wizardCliResult, data.message || "已保存", "ok");
+      wizardShowStep(3);
+    }, function (err) {
+      setWizardResult(wizardCliResult, (err && err.message) || "保存失败", "error");
+    });
+  }
+
+  function wizardStep3Next() {
+    var payload = {
+      step: 3,
+      provider: wizardProviderSelect ? wizardProviderSelect.value : "deepseek",
+      base_url: wizardBaseUrl ? wizardBaseUrl.value.trim() : "",
+      model: wizardModel ? wizardModel.value.trim() : "",
+      api_key: wizardApiKey ? wizardApiKey.value.trim() : ""
+    };
+    return apiJson("/api/wizard/step", "POST", payload).then(function (data) {
+      wizardState.data = data;
+      wizardState.providerFilled = false;
+      if (wizardApiKey) {
+        wizardApiKey.value = "";
+      }
+      if (wizardKeyMasked) {
+        wizardKeyMasked.textContent = data.has_key
+          ? ("已保存的 Key：" + (data.key_masked || "（已设置）"))
+          : "还没有保存 Key";
+      }
+      setWizardResult(wizardKeyResult, data.message || "已保存", "ok");
+      wizardShowStep(4);
+    }, function (err) {
+      setWizardResult(wizardKeyResult, (err && err.message) || "保存失败", "error");
+    });
+  }
+
+  function wizardStep4Finish() {
+    return apiJson("/api/wizard/finish", "POST", {}).then(function (data) {
+      wizardState.data = data;
+      if (wizardOverlay) {
+        wizardOverlay.hidden = true;
+      }
+      if (window.location && window.location.pathname === "/wizard" && window.history && window.history.replaceState) {
+        window.history.replaceState(null, "", "/");
+      }
+      toast("全部就绪，开始使用");
+      setView("chat");
+    }, function (err) {
+      setWizardResult(wizardFinishResult, (err && err.message) || "完成失败", "error");
+    });
+  }
+
+  function wizardTestDir() {
+    var dir = wizardDirInput ? wizardDirInput.value.trim() : "";
+    setWizardResult(wizardDirResult, "正在测试目录…", "");
+    return apiJson("/api/wizard/step", "POST", { step: 1, work_dir: dir, test: true }).then(function (data) {
+      setWizardResult(wizardDirResult, data.message || "目录可用", "ok");
+    }, function (err) {
+      setWizardResult(wizardDirResult, (err && err.message) || "目录不可用", "error");
+    });
+  }
+
+  function wizardTestKey() {
+    var payload = {
+      provider: wizardProviderSelect ? wizardProviderSelect.value : "deepseek",
+      base_url: wizardBaseUrl ? wizardBaseUrl.value.trim() : "",
+      model: wizardModel ? wizardModel.value.trim() : "",
+      api_key: wizardApiKey ? wizardApiKey.value.trim() : ""
+    };
+    setWizardResult(wizardKeyResult, "正在发一个很小的请求测试连通…", "");
+    return apiJson("/api/wizard/test-key", "POST", payload).then(function (data) {
+      setWizardResult(wizardKeyResult, data.message || (data.ok ? "通了" : "不通"), data.ok ? "ok" : "error");
+      if (data.ok && wizardKeyMasked) {
+        wizardKeyMasked.textContent = "测试通过，下一步保存后会显示打码的 Key";
+      }
+    }, function (err) {
+      setWizardResult(wizardKeyResult, (err && err.message) || "测试失败", "error");
+    });
+  }
+
+  function refreshWizardSummary() {
+    return api("/api/wizard/state").then(function (data) {
+      wizardState.data = data;
+      renderWizardSummary();
+      setWizardResult(wizardFinishResult, "汇总已刷新", "ok");
+    }, function (err) {
+      setWizardResult(wizardFinishResult, "刷新失败：" + (err && err.message ? err.message : "网络错误"), "error");
+    });
+  }
+
+  function bindWizardEvents() {
+    if (wizardNextBtn) {
+      wizardNextBtn.addEventListener("click", function () {
+        if (wizardState.step === 1) {
+          wizardStep1Next();
+        } else if (wizardState.step === 2) {
+          wizardStep2Next();
+        } else if (wizardState.step === 3) {
+          wizardStep3Next();
+        } else {
+          wizardStep4Finish();
+        }
+      });
+    }
+    if (wizardPrevBtn) {
+      wizardPrevBtn.addEventListener("click", function () {
+        if (wizardState.step > 1) {
+          wizardShowStep(wizardState.step - 1);
+        }
+      });
+    }
+    if (wizardDirTestBtn) {
+      wizardDirTestBtn.addEventListener("click", wizardTestDir);
+    }
+    if (wizardCliTestBtn) {
+      wizardCliTestBtn.addEventListener("click", loadWizardClis);
+    }
+    if (wizardKeyTestBtn) {
+      wizardKeyTestBtn.addEventListener("click", wizardTestKey);
+    }
+    if (wizardSummaryRefreshBtn) {
+      wizardSummaryRefreshBtn.addEventListener("click", refreshWizardSummary);
+    }
+    if (wizardCliLater) {
+      wizardCliLater.addEventListener("change", function () {
+        if (wizardCliLater.checked) {
+          wizardState.selectedCli = "";
+          var radios = wizardCliList ? wizardCliList.querySelectorAll('input[name="wizardCliPick"]') : [];
+          for (var i = 0; i < radios.length; i += 1) {
+            radios[i].checked = false;
+          }
+          setWizardResult(wizardCliResult, "已选：稍后配置", "ok");
+        }
+      });
+    }
+    if (wizardProviderSelect) {
+      wizardProviderSelect.addEventListener("change", function () {
+        wizardApplyProviderDefaults(wizardProviderSelect.value);
+        setWizardResult(wizardKeyResult, "", "");
+      });
+    }
+    if (wizardBrowseBtn) {
+      wizardBrowseBtn.addEventListener("click", function () {
+        if (!wizardBrowsePanel) {
+          return;
+        }
+        wizardBrowsePanel.hidden = false;
+        var start = wizardDirInput ? wizardDirInput.value.trim() : "";
+        loadWizardBrowse(start);
+      });
+    }
+    if (wizardBrowseUpBtn) {
+      wizardBrowseUpBtn.addEventListener("click", function () {
+        if (wizardState.browseParent) {
+          loadWizardBrowse(wizardState.browseParent);
+        }
+      });
+    }
+    if (wizardBrowsePickBtn) {
+      wizardBrowsePickBtn.addEventListener("click", function () {
+        if (wizardDirInput && wizardState.browsePath) {
+          wizardDirInput.value = wizardState.browsePath;
+          if (wizardBrowsePanel) {
+            wizardBrowsePanel.hidden = true;
+          }
+          setWizardResult(wizardDirResult, "已选择：" + wizardState.browsePath, "ok");
+        }
+      });
+    }
+  }
+
+  // ---------- T20 关于与升级检查 ----------
+
+  function loadAbout() {
+    api("/api/health").then(function (data) {
+      if (data && data.version) {
+        if (aboutVersion) {
+          aboutVersion.textContent = "v" + data.version;
+        }
+        if (aboutVersionState) {
+          aboutVersionState.textContent = "v" + data.version;
+        }
+      }
+    }, function () {});
+    api("/api/update/config").then(function (data) {
+      if (updateUrlInput && document.activeElement !== updateUrlInput) {
+        updateUrlInput.value = (data && data.url) || "";
+      }
+    }, function () {});
+  }
+
+  function saveUpdateUrl() {
+    var url = updateUrlInput ? updateUrlInput.value.trim() : "";
+    return apiJson("/api/update/config", "POST", { url: url }).then(function (data) {
+      if (updateResult) {
+        updateResult.textContent = data.message || "更新地址已保存";
+        updateResult.className = "about-result is-ok";
+      }
+      if (updateDownloadLink) {
+        updateDownloadLink.hidden = true;
+      }
+      toast("更新地址已保存");
+    }, function (err) {
+      if (updateResult) {
+        updateResult.textContent = (err && err.message) || "保存失败";
+        updateResult.className = "about-result is-error";
+      }
+    });
+  }
+
+  function checkUpdate() {
+    if (updateResult) {
+      updateResult.textContent = "正在检查更新…";
+      updateResult.className = "about-result";
+    }
+    if (updateDownloadLink) {
+      updateDownloadLink.hidden = true;
+    }
+    return api("/api/update/check").then(function (data) {
+      if (data && data.current) {
+        if (aboutVersion) {
+          aboutVersion.textContent = "v" + data.current;
+        }
+        if (aboutVersionState) {
+          aboutVersionState.textContent = "v" + data.current;
+        }
+      }
+      if (updateResult) {
+        var text = data.message || (data.has_update ? "发现新版本" : "已经是最新版本");
+        if (data.has_update && data.notes) {
+          text += "。更新说明：" + data.notes;
+        }
+        updateResult.textContent = text;
+        updateResult.className = "about-result " + (data.has_update ? "is-ok" : "");
+      }
+      if (data && data.has_update) {
+        if (updateDownloadLink) {
+          if (data.url) {
+            updateDownloadLink.href = data.url;
+            updateDownloadLink.hidden = false;
+          } else {
+            updateDownloadLink.hidden = true;
+          }
+        }
+      }
+    }, function (err) {
+      if (updateResult) {
+        updateResult.textContent = "检查更新失败：" + (err && err.message ? err.message : "网络错误");
+        updateResult.className = "about-result is-error";
+      }
+    });
+  }
+
+  function bindAboutEvents() {
+    if (saveUpdateUrlBtn) {
+      saveUpdateUrlBtn.addEventListener("click", saveUpdateUrl);
+    }
+    if (checkUpdateBtn) {
+      checkUpdateBtn.addEventListener("click", checkUpdate);
+    }
+  }
+
   function setView(view) {
     if (["sessions", "chat", "task", "files", "browser", "git", "map", "automation", "phone", "computer", "settings"].indexOf(view) === -1) {
       return;
@@ -7642,6 +8254,7 @@
       loadRemoteHosts();
       loadCompressSetting();
       loadCompressStats();
+      loadAbout();
     }
     if (view === "map") {
       window.setTimeout(mapResize, 0);
@@ -8293,7 +8906,11 @@
     browserBindEvents();
     automationBindEvents();
     desktop2BindEvents();
+    bindWizardEvents();
+    bindAboutEvents();
     setView("chat");
+    loadWizardState();
+    loadAbout();
     loadDesktopMeta();
     if (state.split.enabled) {
       applySplitLayout();

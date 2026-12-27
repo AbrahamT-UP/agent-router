@@ -13,7 +13,8 @@ authors = [{ name = "agent router contributors" }]
 keywords = ["ai", "agent", "workbench", "china"]
 
 [project.scripts]
-agent-router = "agent_router.__main__:main"
+# 主入口：双击/日常启动走 launcher（launcher 会把 config/start/stop 等子命令交回 __main__）
+agent-router = "agent_router.launcher:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

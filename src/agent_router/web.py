@@ -111,6 +111,17 @@ T19b 桌面体验（下半）接口：
   GET    /api/android/screen?serial=<序列号>  截屏 PNG（超时 3 秒，不缓存）
   POST   /api/android/tap                    点击 {"serial","x","y"}（屏幕像素坐标）
   POST   /api/android/key                    按键 {"serial","key": back|home|appswitch}
+
+T20 首次向导与升级检查接口：
+  GET    /api/wizard/state                   向导状态（done / 当前步 / 打码 Key）
+  POST   /api/wizard/step                    保存某一步 {"step":1..4, ...}
+  POST   /api/wizard/test-key                测模型接口连通（真实小请求，超时 10 秒）
+  POST   /api/wizard/detect-clis             检测本机 claude/codex/opencode/node/python/git
+  POST   /api/wizard/finish                  点「开始用」写 wizard_done=true
+  POST   /api/wizard/browse                  浏览目录（向导第 1 步的「浏览」按钮）
+  GET    /api/update/check                   检查更新（不抛错，失败返回中文说明）
+  GET    /api/update/config                  读更新地址
+  POST   /api/update/config                  保存更新地址 {"url"}
 """
 
 from __future__ import annotations
@@ -135,7 +146,7 @@ from . import automation
 from . import codemap
 from . import compress
 from . import config as cfgmod
-from . import coordinator, db, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, safety, shortcuts, voice
+from . import coordinator, db, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, safety, shortcuts, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -667,7 +678,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._send_text(400, "请求路径不合法", send_body=send_body)
             return
 
-        rel = "index.html" if path == "/" else path[1:]
+        rel = "index.html" if path in ("/", "/wizard", "/wizard/") else path[1:]
         self._serve_static(rel, send_body=send_body)
 
     def _host_allowed(self) -> bool:
@@ -1033,6 +1044,23 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._android_screen()
             return
 
+        # ---------- T20 首次向导与升级检查 ----------
+        if path == "/api/wizard/state":
+            self._wizard_state()
+            return
+
+        if path == "/api/wizard/detect-clis":
+            self._wizard_detect_clis()
+            return
+
+        if path == "/api/update/check":
+            self._update_check()
+            return
+
+        if path == "/api/update/config":
+            self._update_config_get()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -1270,6 +1298,26 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/android/key" and method == "POST":
             self._android_key()
+            return
+
+        # ---------- T20 首次向导与升级检查 ----------
+        if path == "/api/wizard/step" and method == "POST":
+            self._wizard_step()
+            return
+        if path == "/api/wizard/test-key" and method == "POST":
+            self._wizard_test_key()
+            return
+        if path == "/api/wizard/detect-clis" and method == "POST":
+            self._wizard_detect_clis()
+            return
+        if path == "/api/wizard/finish" and method == "POST":
+            self._wizard_finish()
+            return
+        if path == "/api/wizard/browse" and method == "POST":
+            self._wizard_browse()
+            return
+        if path == "/api/update/config" and method == "POST":
+            self._update_config_post()
             return
 
         self._api_error(404, "接口不存在")
@@ -4756,6 +4804,156 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         except Exception as exc:
             self._api_error(500, f"发送按键失败：{exc}")
+            return
+        self._send_json(result)
+
+    # ---------- T20 首次向导与升级检查 ----------
+
+    def _load_cfg_or_error(self):
+        """读配置；配置坏了回中文 500 而不是让请求线程抛异常。"""
+        try:
+            return cfgmod.load_config()
+        except cfgmod.ConfigError as exc:
+            self._api_error(500, str(exc))
+            return None
+
+    def _wizard_state(self) -> None:
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        self._send_json(wizard.get_state(cfg))
+
+    def _wizard_step(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            result = wizard.save_step(cfg, data)
+        except wizard.WizardError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"保存向导步骤失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _wizard_detect_clis(self) -> None:
+        # 兼容空请求体
+        length = self.headers.get("Content-Length")
+        if length not in (None, "0"):
+            data = self._read_json(self._json_body_limit(), allow_empty=True)
+            if data is None:
+                return
+        try:
+            result = wizard.detect_clis()
+        except Exception as exc:
+            self._api_error(500, f"检测本机工具失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _wizard_test_key(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            result = wizard.test_provider_key(cfg=cfg, data=data)
+        except Exception as exc:  # 兜底：连通测试接口绝不抛错
+            result = {
+                "ok": False,
+                "message": f"连接失败：发生了未知错误（{type(exc).__name__}）",
+                "status": None,
+                "url": "",
+            }
+        self._send_json(result)
+
+    def _wizard_finish(self) -> None:
+        length = self.headers.get("Content-Length")
+        if length not in (None, "0"):
+            data = self._read_json(self._json_body_limit(), allow_empty=True)
+            if data is None:
+                return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            result = wizard.finish(cfg)
+        except wizard.WizardError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"完成首次向导失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _wizard_browse(self) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        raw_path = data.get("path") if isinstance(data, dict) else ""
+        if raw_path is not None and not isinstance(raw_path, str):
+            self._api_error(400, "目录必须是字符串")
+            return
+        try:
+            result = wizard.list_dirs(raw_path or "")
+        except wizard.WizardError as exc:
+            self._api_error(400, str(exc))
+            return
+        self._send_json(result)
+
+    def _update_check(self) -> None:
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        # check_update 自身保证不抛错，这里再兜一层
+        try:
+            result = updates.check_update(cfg)
+        except Exception as exc:
+            result = {
+                "ok": True,
+                "has_update": False,
+                "current": __version__,
+                "latest": "",
+                "notes": "",
+                "url": "",
+                "message": f"检查更新失败：发生了未知错误（{type(exc).__name__}）",
+            }
+        self._send_json(result)
+
+    def _update_config_get(self) -> None:
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        url = updates.get_update_url(cfg)
+        self._send_json(
+            {
+                "ok": True,
+                "url": url,
+                "current": __version__,
+                "message": "更新地址已配置" if url else "还没配置更新地址",
+            }
+        )
+
+    def _update_config_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        url = data.get("url") if "url" in data else data.get("update_url", "")
+        try:
+            result = updates.set_update_url(cfg, url)
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"保存更新地址失败：{exc}")
             return
         self._send_json(result)
 

@@ -577,6 +577,29 @@
               <ul class="remote-steps" id="remoteRunSteps"></ul>
             </div>
           </div>
+
+          <!-- T20 关于：当前版本、更新地址与检查更新 -->
+          <div class="settings-card" id="aboutPanel">
+            <div class="settings-head">
+              <span class="task-section-title">关于</span>
+              <span class="settings-state is-on" id="aboutVersionState">v0.1.0</span>
+            </div>
+            <p class="settings-hint">查看当前版本、检查有没有新版本。更新地址填一个返回 JSON 的地址，内容格式为 {"version":"0.2.0","url":"下载地址","notes":"更新说明"}。</p>
+            <div class="about-row">
+              <span>当前版本</span>
+              <strong id="aboutVersion">v0.1.0</strong>
+            </div>
+            <label class="about-field">
+              <span>更新地址（latest.json）</span>
+              <input id="updateUrlInput" type="text" placeholder="https://example.com/latest.json" autocomplete="off">
+            </label>
+            <div class="settings-actions">
+              <button type="button" class="task-btn" id="saveUpdateUrlBtn">保存更新地址</button>
+              <button type="button" class="task-btn primary" id="checkUpdateBtn">检查更新</button>
+            </div>
+            <div class="about-result" id="updateResult"></div>
+            <a id="updateDownloadLink" class="about-download" target="_blank" rel="noopener noreferrer" hidden>去下载</a>
+          </div>
         </div>
       </div>
     </section>
@@ -992,6 +1015,109 @@
   </nav>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- T20 首次向导：四步全屏向导（没完成时打开首页自动弹出） -->
+<div class="modal-backdrop wizard-backdrop" id="wizardOverlay" hidden>
+  <div class="wizard-modal" role="dialog" aria-modal="true" aria-labelledby="wizardHeading">
+    <div class="wizard-head">
+      <div class="wizard-head-text">
+        <span class="wizard-kicker">首次向导</span>
+        <h2 id="wizardHeading">欢迎使用 agent router</h2>
+        <p class="wizard-sub" id="wizardSubtitle">四步把工作台配好，随时可以到「设置」里改。</p>
+      </div>
+      <div class="wizard-progress" id="wizardProgress" aria-label="向导进度"></div>
+    </div>
+    <div class="wizard-body">
+      <section class="wizard-step" data-wizard-step="1">
+        <h3>第 1 步：选工作目录</h3>
+        <p class="wizard-desc">选一个你平时放项目的文件夹。任务默认在这里干活，目录必须已经存在并且可以写入。</p>
+        <label class="wizard-field">
+          <span>项目目录</span>
+          <input id="wizardDirInput" type="text" placeholder="例如 D:\work\my-project 或 /Users/你/work" autocomplete="off" aria-label="项目目录">
+        </label>
+        <div class="wizard-actions">
+          <button type="button" class="task-btn" id="wizardDirTestBtn">测试目录</button>
+          <button type="button" class="task-btn" id="wizardBrowseBtn">浏览…</button>
+        </div>
+        <div class="wizard-result" id="wizardDirResult"></div>
+        <div class="wizard-browse" id="wizardBrowsePanel" hidden>
+          <div class="wizard-browse-head">
+            <button type="button" class="task-btn" id="wizardBrowseUpBtn">上一级</button>
+            <span class="wizard-browse-path" id="wizardBrowsePath"></span>
+            <button type="button" class="task-btn primary" id="wizardBrowsePickBtn">选这个目录</button>
+          </div>
+          <ul class="wizard-browse-list" id="wizardBrowseList"></ul>
+        </div>
+      </section>
+
+      <section class="wizard-step" data-wizard-step="2" hidden>
+        <h3>第 2 步：选干活工具（CLI）</h3>
+        <p class="wizard-desc">自动检测本机装了哪些命令行 AI 工具。有绿色对勾的可以直接选；没装的按提示去装。至少选一个可用的，或者先选「稍后配置」。</p>
+        <ul class="wizard-cli-list" id="wizardCliList"></ul>
+        <label class="wizard-later">
+          <input type="checkbox" id="wizardCliLater">
+          <span>稍后配置，先跳过这一步</span>
+        </label>
+        <div class="wizard-actions">
+          <button type="button" class="task-btn" id="wizardCliTestBtn">重新检测</button>
+        </div>
+        <div class="wizard-result" id="wizardCliResult"></div>
+      </section>
+
+      <section class="wizard-step" data-wizard-step="3" hidden>
+        <h3>第 3 步：填模型接口 Key</h3>
+        <p class="wizard-desc">默认用 DeepSeek，也可以选自定义接口并填 base_url 和模型名。Key 只保存在本机，界面只回显打码后的样子。</p>
+        <label class="wizard-field">
+          <span>供应商</span>
+          <select id="wizardProviderSelect" aria-label="供应商">
+            <option value="deepseek">DeepSeek（默认）</option>
+            <option value="kimi">Kimi（月之暗面）</option>
+            <option value="qwen">通义千问</option>
+            <option value="custom">自定义接口</option>
+          </select>
+        </label>
+        <label class="wizard-field" id="wizardBaseUrlField">
+          <span>接口地址 base_url</span>
+          <input id="wizardBaseUrl" type="text" placeholder="https://api.deepseek.com/anthropic" autocomplete="off" aria-label="接口地址">
+        </label>
+        <label class="wizard-field" id="wizardModelField">
+          <span>模型名</span>
+          <input id="wizardModel" type="text" placeholder="例如 deepseek-v4-flash" autocomplete="off" aria-label="模型名">
+        </label>
+        <label class="wizard-field">
+          <span>API Key</span>
+          <input id="wizardApiKey" type="password" placeholder="粘贴你的 API Key，只保存在本机" autocomplete="new-password" aria-label="API Key">
+        </label>
+        <div class="wizard-masked" id="wizardKeyMasked"></div>
+        <div class="wizard-actions">
+          <button type="button" class="task-btn primary" id="wizardKeyTestBtn">测试连通</button>
+        </div>
+        <div class="wizard-result" id="wizardKeyResult"></div>
+      </section>
+
+      <section class="wizard-step" data-wizard-step="4" hidden>
+        <h3>第 4 步：完成</h3>
+        <p class="wizard-desc">检查下面的汇总，没问题就点「开始用」进入工作台。</p>
+        <div class="wizard-ready" id="wizardReadyTitle">全部就绪</div>
+        <ul class="wizard-summary">
+          <li><span>工作目录</span><strong id="wizardSummaryDir"></strong></li>
+          <li><span>干活工具</span><strong id="wizardSummaryCli"></strong></li>
+          <li><span>模型供应商</span><strong id="wizardSummaryProvider"></strong></li>
+        </ul>
+        <div class="wizard-actions">
+          <button type="button" class="task-btn" id="wizardSummaryRefreshBtn">刷新汇总</button>
+        </div>
+        <div class="wizard-result" id="wizardFinishResult"></div>
+      </section>
+    </div>
+    <div class="wizard-foot">
+      <button type="button" class="task-btn" id="wizardPrevBtn">上一步</button>
+      <span class="wizard-foot-note" id="wizardStepText">第 1 步 / 共 4 步</span>
+      <button type="button" class="task-btn primary" id="wizardNextBtn">下一步</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-backdrop" id="mapReportModal" hidden>
   <div class="raw-modal map-report-modal" role="dialog" aria-modal="true" aria-labelledby="mapReportTitle">
     <div class="raw-head">
