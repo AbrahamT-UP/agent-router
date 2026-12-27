@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# 打包产物
+*.spec
+dist/
+
+# 本地数据（数据库、日志、配置、缓存）
+*.db
+*.db-journal
+*.sqlite3
+*.log
+config.json
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

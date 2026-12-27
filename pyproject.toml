@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-router"
+version = "0.1.0"
+description = "面向国内所有人的多 AI 干活工作台（Windows 优先、全中文、默认接国内模型）"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "agent router contributors" }]
+keywords = ["ai", "agent", "workbench", "china"]
+
+[project.scripts]
+agent-router = "agent_router.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
