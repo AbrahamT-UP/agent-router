@@ -1452,3 +1452,248 @@ button:focus-visible{outline-offset:1px}
   .files-preview-pane{min-height:0}
   .file-preview{min-height:0}
 }
+
+/* ==========================================================================
+   T19b 桌面体验（下半）：分屏、快捷键、语音、电脑操作、手机
+   ========================================================================== */
+
+/* 手机页签、电脑操作页签默认隐藏，由 data-view 控制显示 */
+.panel.phone-panel,.panel.computer-panel{display:none}
+.workspace[data-view="phone"]{grid-template-columns:minmax(0,1fr)}
+.workspace[data-view="phone"] .panel:not(.phone-panel){display:none}
+.workspace[data-view="phone"] .phone-panel{display:flex}
+.workspace[data-view="computer"]{grid-template-columns:minmax(0,1fr)}
+.workspace[data-view="computer"] .panel:not(.computer-panel){display:none}
+.workspace[data-view="computer"] .computer-panel{display:flex}
+
+/* 分屏：左右两块面板，各自一排页签；窄屏 ≤900px 自动上下分 */
+.workspace.is-split{display:flex;flex-direction:row;gap:0;overflow:hidden}
+.workspace.is-split > .panel{display:none !important}
+.workspace.is-split .split-root{
+  flex:1;min-width:0;min-height:0;display:grid;
+  grid-template-columns:var(--split-left,50%) 10px minmax(0,1fr);
+  gap:0;overflow:hidden;
+}
+.split-pane{
+  min-width:0;min-height:0;display:flex;flex-direction:column;
+  border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden;
+}
+.split-tabs{
+  flex:0 0 auto;display:flex;align-items:center;gap:3px;flex-wrap:nowrap;overflow-x:auto;
+  padding:5px 6px;border-bottom:1px solid var(--line);background:var(--panel-2);
+  scrollbar-width:thin;
+}
+.split-tab{
+  flex:0 0 auto;height:25px;padding:0 9px;
+  border:1px solid transparent;border-radius:7px;background:transparent;
+  color:#7d8d85;font-size:10.5px;font-weight:600;line-height:1;cursor:pointer;white-space:nowrap;
+}
+.split-tab:hover{color:#cfded5;background:#18201c}
+.split-tab.is-active{
+  color:var(--green);background:rgba(127,240,171,.09);border-color:rgba(127,240,171,.28);
+}
+.split-body{
+  flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;gap:0;overflow:hidden;
+}
+.workspace.is-split .split-body > .panel{
+  display:flex !important;flex:1 1 auto;min-width:0;min-height:0;border:0;border-radius:0;
+}
+.split-divider{
+  min-width:10px;min-height:10px;cursor:col-resize;position:relative;background:transparent;
+  touch-action:none;
+}
+.split-divider::after{
+  content:"";position:absolute;left:4px;top:50%;width:2px;height:46px;
+  transform:translateY(-50%);border-radius:2px;background:#2b3832;transition:background .15s;
+}
+.split-divider:hover::after,.split-divider.is-dragging::after{background:rgba(127,240,171,.55)}
+
+@media (max-width:900px){
+  .workspace.is-split .split-root{
+    grid-template-columns:minmax(0,1fr);
+    grid-template-rows:var(--split-top,50%) 10px minmax(0,1fr);
+  }
+  .split-divider{cursor:row-resize}
+  .split-divider::after{left:50%;top:4px;width:46px;height:2px;transform:translateX(-50%)}
+  .split-tabs{padding:4px 5px}
+  .split-tab{height:24px;padding:0 7px;font-size:10px}
+  .phone-main,.computer-main{grid-template-columns:minmax(0,1fr)}
+}
+
+/* 语音输入麦克风按钮与提示 */
+.mic-btn{
+  flex:0 0 auto;height:32px;padding:0 10px;
+  border:1px solid #2b3832;border-radius:7px;
+  background:#141b18;color:#b9c8c0;
+  font-size:11px;font-weight:600;line-height:1;cursor:pointer;white-space:nowrap;
+  transition:background .15s,border-color .15s,color .15s;
+}
+.mic-btn:hover{border-color:rgba(127,240,171,.35);color:#edf9f1}
+.mic-btn:disabled{opacity:.55;cursor:default}
+.mic-btn.is-listening{
+  background:rgba(255,80,80,.2);border-color:rgba(255,110,110,.75);color:#ffb3b3;
+  box-shadow:0 0 0 3px rgba(255,80,80,.12);
+}
+.voice-message{
+  margin:7px 2px 0;padding:6px 9px;border-radius:8px;
+  border:1px solid rgba(255,210,63,.26);background:rgba(255,210,63,.08);
+  color:#f0d98a;font-size:11px;line-height:1.55;overflow-wrap:anywhere;
+}
+
+/* 快捷键清单、命令面板、高危确认弹窗 */
+.shortcuts-modal{width:min(600px,100%)}
+.shortcut-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;overflow:auto}
+.shortcut-row{
+  display:flex;align-items:center;gap:12px;padding:7px 9px;
+  border:1px solid #202725;border-radius:8px;background:#0f1312;
+}
+.shortcut-keys{
+  flex:0 0 150px;font-family:var(--mono);font-size:11px;color:var(--green);
+  background:#0b0f0e;border:1px solid #26312c;border-radius:6px;padding:3px 7px;text-align:center;
+}
+.shortcut-desc{flex:1;min-width:0;font-size:11.5px;color:#c8d5cd;line-height:1.55}
+.shortcut-foot,.palette-foot{font-size:10.5px;color:#6f8279;line-height:1.5}
+.palette-modal{
+  width:min(580px,100%);max-height:76vh;display:flex;flex-direction:column;gap:8px;
+  border:1px solid var(--line-2);border-radius:12px;background:var(--panel);padding:10px;
+  box-shadow:0 18px 60px rgba(0,0,0,.5);
+}
+.palette-input{
+  width:100%;height:38px;padding:0 11px;
+  border:1px solid #2b3832;border-radius:8px;background:#0b0f0e;color:var(--text);
+  font-size:13px;outline:none;
+}
+.palette-input:focus{border-color:rgba(127,240,171,.45)}
+.palette-list{list-style:none;margin:0;padding:0;flex:1;min-height:80px;overflow:auto;display:flex;flex-direction:column;gap:3px}
+.palette-row{margin:0;padding:0}
+.palette-item{
+  width:100%;display:flex;align-items:baseline;gap:10px;padding:8px 10px;
+  border:1px solid transparent;border-radius:8px;background:transparent;
+  text-align:left;cursor:pointer;color:#c8d5cd;
+}
+.palette-item:hover,.palette-item.is-active{background:rgba(127,240,171,.09);border-color:rgba(127,240,171,.25)}
+.palette-title{font-size:12px;font-weight:600;color:#e3ece6;white-space:nowrap}
+.palette-desc{font-size:10.5px;color:#7d9187;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.palette-empty{padding:12px;font-size:11.5px;color:#6f8279}
+.danger-modal{width:min(620px,100%);border-color:rgba(255,138,138,.4)}
+.danger-desc{margin:0;font-size:11.5px;line-height:1.65;color:#f0d98a}
+.danger-command{
+  margin:0;padding:10px;max-height:220px;overflow:auto;
+  border:1px solid rgba(255,138,138,.3);border-radius:8px;background:#0b0f0e;
+  color:#ffd0d0;font-family:var(--mono);font-size:11.5px;line-height:1.6;
+  white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.danger-actions{display:flex;gap:8px;justify-content:flex-end}
+.danger-actions .task-btn{height:31px;padding:0 14px;font-size:11.5px}
+
+/* 手机（安卓模拟器）页 */
+.phone-toolbar,.computer-toolbar{
+  flex:0 0 auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  padding:8px 12px;border-bottom:1px solid var(--line);min-width:0;
+}
+.phone-status,.computer-status{font-size:11px;color:#b9c8c0;line-height:1.5;min-width:0;overflow-wrap:anywhere;flex:1 1 220px}
+.phone-toolbar select{
+  height:30px;min-width:140px;max-width:280px;padding:0 8px;
+  border:1px solid #2b3832;border-radius:7px;background:#0b0f0e;color:var(--text);font-size:11px;
+}
+.phone-toolbar .task-btn,.computer-toolbar .task-btn{height:30px;padding:0 10px;font-size:11px}
+.phone-emulators{
+  flex:0 0 auto;padding:6px 12px;border-bottom:1px solid var(--line);
+  font-size:10.5px;color:#7d9187;line-height:1.5;overflow-wrap:anywhere;
+}
+.phone-main{
+  flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:0;overflow:hidden;
+}
+.phone-screen-wrap{
+  min-width:0;min-height:0;overflow:auto;padding:12px;
+  display:flex;align-items:flex-start;justify-content:center;background:#080a09;
+  scrollbar-width:thin;scrollbar-color:#28322d transparent;
+}
+.phone-screen{
+  display:block;max-width:100%;height:auto;border:1px solid #26312c;border-radius:8px;
+  cursor:crosshair;background:#000;user-select:none;
+}
+.phone-screen-empty{
+  margin:auto;padding:18px 14px;font-size:11.5px;line-height:1.7;color:#6f8279;
+  text-align:center;overflow-wrap:anywhere;
+}
+.phone-keys{
+  min-width:0;border-left:1px solid var(--line);background:var(--panel-2);
+  padding:10px;display:flex;flex-direction:column;gap:8px;align-items:stretch;
+}
+.phone-keys .task-btn{height:32px;padding:0 8px;font-size:11px}
+
+/* 电脑操作页 */
+.computer-toolbar label{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#b9c8c0;white-space:nowrap}
+.computer-toolbar input{accent-color:#7ff0ab}
+.computer-hint{
+  flex:0 0 auto;padding:6px 12px;border-bottom:1px solid var(--line);
+  font-size:10.5px;line-height:1.55;color:#8ca699;overflow-wrap:anywhere;
+}
+.computer-main{
+  flex:1;min-height:0;display:grid;grid-template-columns:230px minmax(0,1fr);overflow:hidden;
+}
+.computer-task-list{
+  min-width:0;min-height:0;overflow:auto;padding:8px;border-right:1px solid var(--line);
+  background:var(--panel-2);display:flex;flex-direction:column;gap:5px;
+  scrollbar-width:thin;scrollbar-color:#28322d transparent;
+}
+.computer-task-item{
+  width:100%;display:flex;align-items:center;gap:6px;padding:7px 8px;
+  border:1px solid transparent;border-radius:8px;background:transparent;
+  text-align:left;cursor:pointer;color:#c8d5cd;min-width:0;
+}
+.computer-task-item:hover{background:#18201c}
+.computer-task-item.is-selected{background:rgba(127,240,171,.08);border-color:rgba(127,240,171,.24)}
+.computer-task-title{flex:1;min-width:0;font-size:11px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.computer-task-status{flex:0 0 auto;font-size:9.5px;color:#8fa398;white-space:nowrap}
+.computer-empty,.computer-step-empty{padding:10px 8px;font-size:11px;color:#6f8279}
+.computer-steps-wrap{min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.computer-selected{
+  flex:0 0 auto;padding:8px 11px;border-bottom:1px solid var(--line);
+  font-size:11.5px;font-weight:600;color:#d6e4dc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.computer-steps{
+  list-style:none;margin:0;padding:9px 10px 14px;flex:1;min-height:0;overflow:auto;
+  display:flex;flex-direction:column;gap:7px;scrollbar-width:thin;scrollbar-color:#28322d transparent;
+}
+.computer-step{
+  padding:8px 10px;border:1px solid #202725;border-radius:8px;background:#0f1312;min-width:0;
+}
+.computer-step-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.computer-step-time{font-family:var(--mono);font-size:10px;color:#6e7f77;white-space:nowrap}
+.computer-step-action{font-size:11.5px;font-weight:600;color:#d6e4dc;min-width:0;overflow-wrap:anywhere}
+.computer-step-status{
+  margin-left:auto;font-size:9.5px;color:#8fa398;border:1px solid #26312c;border-radius:99px;
+  padding:0 6px;line-height:1.6;white-space:nowrap;
+}
+.computer-step-status.is-waiting{color:#f0d98a;border-color:rgba(255,210,63,.3);background:rgba(255,210,63,.08)}
+.computer-step-command{
+  margin-top:5px;padding:6px 8px;border-radius:6px;background:#0b0f0e;border:1px solid #1d2521;
+  font-family:var(--mono);font-size:10.5px;line-height:1.55;color:#cbd9d1;
+  white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.computer-step-output{
+  margin-top:5px;font-size:10.5px;line-height:1.6;color:#8fa198;
+  white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.step.is-waiting{border-color:rgba(255,210,63,.3)}
+.step.is-waiting .step-num{border-color:rgba(255,210,63,.5);color:var(--yellow)}
+.tpl-card.is-selected{border-color:rgba(127,240,171,.4);box-shadow:0 0 0 1px rgba(127,240,171,.12) inset}
+
+@media (max-width:759px){
+  .phone-main{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto}
+  .phone-keys{
+    border-left:0;border-top:1px solid var(--line);
+    flex-direction:row;justify-content:center;flex-wrap:wrap;
+  }
+  .computer-main{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+  .computer-task-list{
+    border-right:0;border-bottom:1px solid var(--line);max-height:130px;flex-direction:row;flex-wrap:wrap;
+  }
+  .computer-task-item{width:auto;max-width:100%}
+  .shortcut-row{flex-direction:column;align-items:flex-start;gap:5px}
+  .shortcut-keys{flex:0 0 auto;text-align:left}
+  .top-git-btn{display:none}
+  .mic-btn{height:36px;padding:0 9px}
+}

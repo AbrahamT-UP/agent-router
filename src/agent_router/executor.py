@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import compress
 from . import config as cfgmod
-from . import db, notifications, remote_hosts, runner, voice, workspace
+from . import db, notifications, remote_hosts, runner, safety, voice, workspace
 
 # 权限模式：对外接受中文或英文，内部统一成这两个值
 MODE_READONLY = "readonly"
@@ -44,6 +44,7 @@ STATUS_LABELS = {
     "queued": "排队中",
     "running": "跑着",
     "needs_input": "等待输入",
+    "waiting_confirm": "等待确认",
     "done": "完成",
     "failed": "失败",
     "cancelled": "已停止",
@@ -112,6 +113,8 @@ class _PendingTask:
 
 _active: dict[str, TaskHandle] = {}
 _pending: list[_PendingTask] = []
+# T19b：停在「等待确认」的任务（保存 db_path / timeout / on_finish，确认后按原回调续跑）
+_paused: dict[str, _PendingTask] = {}
 # 同一把可重入锁保护「正在跑」和「排队」两份登记表
 _active_lock = threading.RLock()
 
@@ -781,6 +784,58 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         cli = task.get("cli") or "claude"
         mode = task.get("mode") or MODE_READONLY
         task_meta = dict(task.get("meta") or {})
+        # T19b：高危命令安全阀——命中破坏性写法且开启确认时，停在「等待确认」
+        if not task_meta.get("dangerous_confirmed"):
+            command_parts = [prompt]
+            for key in ("remote_command", "remote_cmd"):
+                raw_cmd = task_meta.get(key)
+                if isinstance(raw_cmd, str) and raw_cmd.strip():
+                    command_parts.append(raw_cmd.strip())
+            command_text = "\n".join(p for p in command_parts if p)
+            hits: list[dict] = []
+            if safety.confirm_enabled():
+                hits = safety.find_dangerous_commands(command_text)
+            if hits:
+                pending = {
+                    "command": safety.dangerous_command_text(hits),
+                    "hits": hits,
+                    "prompt": prompt,
+                    "title": safety.DANGER_CONFIRM_TITLE,
+                    "hint": safety.DANGER_CONFIRM_HINT,
+                    "requested_at": db.now_ms(),
+                }
+                task_meta["pending_confirm"] = pending
+                conn = _open(db_path)
+                try:
+                    db.update_task(
+                        conn,
+                        task_id,
+                        status="waiting_confirm",
+                        error="",
+                        meta=task_meta,
+                    )
+                    db.add_step(
+                        conn,
+                        task_id,
+                        "等待确认高危命令",
+                        pending["command"],
+                        kind="safety",
+                        tool="safety",
+                        summary="命中：" + "、".join(
+                            dict.fromkeys(str(h.get("label") or "") for h in hits)
+                        ),
+                        status="waiting",
+                    )
+                finally:
+                    conn.close()
+                with _active_lock:
+                    _paused[task_id] = _PendingTask(
+                        db_path=db_path,
+                        task_id=task_id,
+                        timeout=timeout,
+                        on_finish=on_finish,
+                    )
+                return
         # T16：确定本次任务的说话档位（任务记录临时覆盖优先，否则全局设置）
         try:
             voice_level = voice.resolve_level(task_meta)
@@ -1242,13 +1297,16 @@ def _mark_task_cancelled(db_path, task_id: str) -> dict | None:
     conn = _open(db_path)
     try:
         task = db.get_task(conn, task_id)
-        if task and task.get("status") in ("queued", "running"):
+        if task and task.get("status") in ("queued", "running", "waiting_confirm"):
+            meta = dict(task.get("meta") or {})
+            meta.pop("pending_confirm", None)
             db.update_task(
                 conn,
                 task_id,
                 status="cancelled",
                 finished_at=db.now_ms(),
                 error="任务已停止",
+                meta=meta,
             )
             task = db.get_task(conn, task_id)
         return task
@@ -1256,8 +1314,109 @@ def _mark_task_cancelled(db_path, task_id: str) -> dict | None:
         conn.close()
 
 
+def confirm_task(
+    task_id: str,
+    db_path=None,
+    *,
+    on_finish=None,
+) -> dict | None:
+    """T19b：确认执行停在「等待确认」的高危任务，放回调度器真跑。"""
+    with _active_lock:
+        item = _paused.pop(task_id, None)
+    target_db = db_path if db_path is not None else (item.db_path if item else None)
+    if target_db is None:
+        return None
+    conn = _open(target_db)
+    try:
+        task = db.get_task(conn, task_id)
+        if not task:
+            return None
+        if task.get("status") != "waiting_confirm":
+            raise ExecutorError("任务不在等待确认状态")
+        meta = dict(task.get("meta") or {})
+        meta.pop("pending_confirm", None)
+        meta["dangerous_confirmed"] = True
+        meta["dangerous_confirmed_at"] = db.now_ms()
+        db.update_task(
+            conn,
+            task_id,
+            status="queued",
+            error="",
+            meta=meta,
+        )
+        updated = db.get_task(conn, task_id)
+    finally:
+        conn.close()
+    finalizer = item.on_finish if (item is not None and item.on_finish is not None) else on_finish
+    timeout = item.timeout if item is not None else None
+    launch_task(target_db, task_id, timeout=timeout, on_finish=finalizer)
+    return updated
+
+
+def reject_task(task_id: str, db_path=None, *, on_finish=None) -> dict | None:
+    """T19b：取消停在「等待确认」的高危任务，标为已取消。"""
+    with _active_lock:
+        item = _paused.pop(task_id, None)
+    target_db = db_path if db_path is not None else (item.db_path if item else None)
+    if target_db is None:
+        return None
+    conn = _open(target_db)
+    try:
+        task = db.get_task(conn, task_id)
+        if not task:
+            return None
+        if task.get("status") != "waiting_confirm":
+            raise ExecutorError("任务不在等待确认状态")
+        meta = dict(task.get("meta") or {})
+        meta.pop("pending_confirm", None)
+        meta["dangerous_rejected"] = True
+        db.update_task(
+            conn,
+            task_id,
+            status="cancelled",
+            finished_at=db.now_ms(),
+            error="已取消高危命令",
+            meta=meta,
+        )
+        db.add_step(
+            conn,
+            task_id,
+            "已取消高危命令",
+            "",
+            kind="safety",
+            tool="safety",
+            summary="用户点了取消，任务没有执行",
+            status="stopped",
+        )
+        updated = db.get_task(conn, task_id)
+    finally:
+        conn.close()
+    finalizer = item.on_finish if (item is not None and item.on_finish is not None) else on_finish
+    if finalizer is not None and updated is not None:
+        try:
+            finalizer(updated)
+        except Exception:
+            pass
+    return updated
+
+
 def stop_task(task_id: str, db_path=None, wait: float = 10.0) -> dict | None:
     """停止任务：排队中的直接从队列撤掉；跑着的整组终止子进程。"""
+    paused_item = None
+    with _active_lock:
+        paused_item = _paused.pop(task_id, None)
+    if paused_item is not None:
+        target_db = db_path if db_path is not None else paused_item.db_path
+        final_task = _mark_task_cancelled(target_db, task_id)
+        if final_task is not None and paused_item.on_finish is not None:
+            try:
+                paused_item.on_finish(final_task)
+            except Exception:
+                pass
+        if db_path is None:
+            return None
+        return final_task
+
     queued_item = None
     with _active_lock:
         for i, item in enumerate(_pending):
@@ -1318,6 +1477,9 @@ def retry_task(
         meta["retry_of"] = task_id
         # T16：重试按当前全局档位重新解析，不沿用上一次落进任务记录的生效档位
         meta.pop("voice_level", None)
+        # T19b：重试要重新走高危命令确认
+        for confirm_key in ("dangerous_confirmed", "pending_confirm", "dangerous_rejected"):
+            meta.pop(confirm_key, None)
         original_dir = old.get("base_dir") or old.get("workdir") or ""
         new_id = db.create_task(
             conn,

@@ -17,7 +17,7 @@ from pathlib import Path
 from . import config as cfgmod
 
 TASK_STATUSES = (
-    "queued", "running", "needs_input", "done", "failed",
+    "queued", "running", "needs_input", "waiting_confirm", "done", "failed",
     "cancelled", "interrupted", "timeout",
 )
 

@@ -15,7 +15,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from . import config as cfgmod
@@ -418,3 +424,153 @@ def resolve_level(task_meta: dict | None = None) -> str:
         if isinstance(raw, str) and raw.strip().lower() in LEVEL_KEYS:
             return raw.strip().lower()
     return get_level()
+
+
+# ---------------------------------------------------------------------------
+# T19b 语音输入：离线转写（whisper.cpp 等本机可执行程序）
+# ---------------------------------------------------------------------------
+
+TRANSCRIBE_MAX_BYTES = 10 * 1024 * 1024
+NO_TRANSCRIBER_MESSAGE = (
+    "本机没装离线转写工具，请用输入法里的语音输入，或在设置里填转写程序路径"
+)
+_WHISPER_TIMEOUT = 120.0
+_TIMESTAMP_PREFIX_RE = re.compile(r"^\s*\[[^\]]*-->\s*[^\]]*\]\s*")
+
+
+def _config_text(section: str, key: str) -> str:
+    try:
+        cfg = cfgmod.load_config()
+        sec = cfg.get(section)
+        if isinstance(sec, dict):
+            return str(sec.get(key) or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _existing_file(path_text: str) -> str:
+    raw = (path_text or "").strip()
+    if not raw:
+        return ""
+    path = Path(raw).expanduser()
+    try:
+        if path.is_file():
+            return str(path)
+    except OSError:
+        return ""
+    return ""
+
+
+def find_transcriber() -> str | None:
+    """按顺序找本机离线转写程序：环境变量 → 配置 → PATH 里的 whisper 命令。"""
+    env_path = _existing_file(os.environ.get("AGENT_ROUTER_WHISPER", ""))
+    if env_path:
+        return env_path
+    cfg_path = _existing_file(_config_text("voice", "whisper_path"))
+    if cfg_path:
+        return cfg_path
+    for name in ("whisper-cli", "whisper", "whisper.cpp/main"):
+        found = shutil.which(name)
+        if found:
+            return found
+    # 当前目录或家目录下的 whisper.cpp/main（源码编译常见位置）
+    for candidate in (Path("whisper.cpp") / "main", Path.home() / "whisper.cpp" / "main"):
+        try:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
+def find_whisper_model() -> str:
+    """模型路径：环境变量 AGENT_ROUTER_WHISPER_MODEL 优先，其次配置；可空。"""
+    model = (os.environ.get("AGENT_ROUTER_WHISPER_MODEL") or "").strip()
+    if model:
+        return str(Path(model).expanduser())
+    return _config_text("voice", "whisper_model")
+
+
+def parse_transcript(output: Any) -> str:
+    """把 whisper 输出整理成纯文本：去掉时间戳前缀和空行。"""
+    if isinstance(output, bytes):
+        text = output.decode("utf-8", errors="replace")
+    else:
+        text = str(output or "")
+    lines: list[str] = []
+    for raw in text.splitlines():
+        line = raw.replace("\ufeff", "").strip()
+        if not line:
+            continue
+        line = _TIMESTAMP_PREFIX_RE.sub("", line).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _run_transcriber(tool: str, audio_path: str, model: str) -> tuple[int, str, str]:
+    if tool.lower().endswith(".py"):
+        argv = [sys.executable, tool]
+    else:
+        argv = [tool]
+    argv += ["-f", audio_path]
+    if model:
+        argv += ["-m", model]
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            timeout=_WHISPER_TIMEOUT,
+            env=dict(os.environ),
+        )
+    except subprocess.TimeoutExpired:
+        return -1, "", "转写超时（超过 120 秒）"
+    except OSError as exc:
+        return -2, "", f"转写程序运行失败：{exc}"
+    out = (proc.stdout or b"").decode("utf-8", errors="replace")
+    err = (proc.stderr or b"").decode("utf-8", errors="replace")
+    return int(proc.returncode or 0), out, err
+
+
+def transcribe_audio(data: bytes, filename: str = "audio.webm") -> dict:
+    """把一段录音字节转成中文文本。
+
+    返回 {"ok": True, "text": "...", "message": "..."}；
+    找不到本机转写工具时返回 200 级提示：{"ok": False, "message": NO_TRANSCRIBER_MESSAGE}。
+    临时音频文件用完就删（成功失败都删）。
+    """
+    if not data:
+        return {"ok": False, "text": "", "message": "录音是空的，请重新录一次"}
+    if len(data) > TRANSCRIBE_MAX_BYTES:
+        return {"ok": False, "text": "", "message": "音频文件太大，最大 10MB"}
+    tool = find_transcriber()
+    if not tool:
+        return {"ok": False, "text": "", "message": NO_TRANSCRIBER_MESSAGE}
+    model = find_whisper_model()
+    suffix = Path(str(filename or "")).suffix.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", suffix or ""):
+        suffix = ".wav"
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as fh:
+            fh.write(data)
+            tmp_path = fh.name
+        code, out, err = _run_transcriber(tool, tmp_path, model)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    if code != 0:
+        detail = (err or out or "").strip()[:300]
+        if code in (-1, -2):
+            message = detail
+        else:
+            message = "转写失败：" + (detail or f"退出码 {code}")
+        return {"ok": False, "text": "", "message": message}
+    text = parse_transcript(out)
+    if not text:
+        return {"ok": False, "text": "", "message": "没有识别出文字，请靠近麦克风再说一次"}
+    return {"ok": True, "text": text, "message": "语音识别完成"}

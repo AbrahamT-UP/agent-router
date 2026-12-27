@@ -99,6 +99,18 @@ T18 自动化接口：
   GET    /api/files/preview?path=<文件>       按类型预览（text/image/markdown/pdf/other）
   GET    /api/files/raw?path=<文件>           原样回二进制（Content-Disposition: inline）
   GET    /api/files/design-script            设计模式注入到同源页面的脚本
+
+T19b 桌面体验（下半）接口：
+  GET    /api/desktop/shortcuts              中文快捷键表、命令面板动作清单与分屏比例范围
+  GET    /api/computer/status                电脑操作：当前/最近任务的步骤与等待确认信息
+  POST   /api/computer/setting               开关高危命令确认 {"confirm_dangerous": true}
+  POST   /api/tasks/<id>/confirm             确认执行等待确认的高危任务
+  POST   /api/tasks/<id>/reject              取消等待确认的高危任务（标为已取消）
+  POST   /api/voice/transcribe               语音转写（multipart 或 base64 JSON，限 10MB）
+  GET    /api/android/devices                检测 adb，列设备与可用模拟器
+  GET    /api/android/screen?serial=<序列号>  截屏 PNG（超时 3 秒，不缓存）
+  POST   /api/android/tap                    点击 {"serial","x","y"}（屏幕像素坐标）
+  POST   /api/android/key                    按键 {"serial","key": back|home|appswitch}
 """
 
 from __future__ import annotations
@@ -118,11 +130,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
+from . import android
 from . import automation
 from . import codemap
 from . import compress
 from . import config as cfgmod
-from . import coordinator, db, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, voice
+from . import coordinator, db, executor, files as files_mod, git_hosts, mobile, notifications, remote_hosts, review, safety, shortcuts, voice
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -131,6 +144,9 @@ HEALTH_PATH = "/api/health"
 MAX_JSON_BODY = 1 * 1024 * 1024
 # 单个附件原始字节上限：20MB
 ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
+# T19b 语音转写：音频上限 10MB；JSON base64 会膨胀约 4/3，额外留 128KB 给文件名等字段
+TRANSCRIBE_MAX_BYTES = voice.TRANSCRIBE_MAX_BYTES
+TRANSCRIBE_BODY_LIMIT = (TRANSCRIBE_MAX_BYTES * 4 + 2) // 3 + 128 * 1024
 # 超过这个大小的请求体不读直接拒绝，防止恶意超大 Content-Length 占满内存
 MAX_DRAIN_BYTES = 64 * 1024 * 1024
 
@@ -145,7 +161,7 @@ _MESSAGES_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/messages$"
 _ATTACHMENTS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/attachments$")
 _SESSION_TASKS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/tasks$")
 _TASK_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})$")
-_TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retry)$")
+_TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retry|confirm|reject|approve|cancel)$")
 _HOOK_PATH_RE = re.compile(r"^/api/hooks/([A-Za-z0-9_-]{1,64})$")
 _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
 
@@ -550,6 +566,61 @@ def post_chat_message_flow(
     }
 
 
+def _parse_multipart_form(content_type: str, body: bytes) -> list[dict]:
+    """解析 multipart/form-data（标准库足够用，避免依赖 cgi——3.13 已移除）。"""
+    match = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type or "", re.IGNORECASE)
+    if not match:
+        raise ValueError("multipart 缺少 boundary")
+    boundary = (match.group(1) or match.group(2) or "").encode("utf-8", errors="replace")
+    if not boundary:
+        raise ValueError("multipart 缺少 boundary")
+    delimiter = b"--" + boundary
+    parts: list[dict] = []
+    for raw in body.split(delimiter)[1:]:
+        if raw.startswith(b"--"):
+            break
+        if raw.startswith(b"\r\n"):
+            raw = raw[2:]
+        elif raw.startswith(b"\n"):
+            raw = raw[1:]
+        if raw.startswith(b"--"):
+            break
+        if b"\r\n\r\n" in raw:
+            head, data = raw.split(b"\r\n\r\n", 1)
+        elif b"\n\n" in raw:
+            head, data = raw.split(b"\n\n", 1)
+        else:
+            continue
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        elif data.endswith(b"\n"):
+            data = data[:-1]
+        head_text = head.decode("utf-8", errors="replace")
+        disposition = ""
+        for line in head_text.splitlines():
+            if line.lower().startswith("content-disposition:"):
+                disposition = line.split(":", 1)[1].strip()
+        name = ""
+        filename = ""
+        name_match = re.search(r'name="([^"]*)"', disposition) or re.search(
+            r"name=([^;\s]+)", disposition
+        )
+        if name_match:
+            name = name_match.group(1).strip('"')
+        file_match = re.search(r'filename="([^"]*)"', disposition)
+        if file_match:
+            filename = file_match.group(1)
+        parts.append(
+            {
+                "name": name,
+                "filename": filename,
+                "data": data,
+                "headers": head_text,
+            }
+        )
+    return parts
+
+
 class UIRequestHandler(BaseHTTPRequestHandler):
     """处理界面静态资源、健康检查与会话接口。"""
 
@@ -945,6 +1016,23 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._files_design_script()
             return
 
+        # ---------- T19b 桌面体验（下半） ----------
+        if path == "/api/desktop/shortcuts":
+            self._send_json(shortcuts.desktop_info())
+            return
+
+        if path == "/api/computer/status":
+            self._computer_status()
+            return
+
+        if path == "/api/android/devices":
+            self._android_devices()
+            return
+
+        if path == "/api/android/screen":
+            self._android_screen()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -1036,6 +1124,10 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             tid, action = m.group(1), m.group(2)
             if action == "stop":
                 self._stop_task(tid)
+            elif action in ("confirm", "approve"):
+                self._confirm_task(tid)
+            elif action in ("reject", "cancel"):
+                self._reject_task(tid)
             else:
                 self._retry_task(tid)
             return
@@ -1164,6 +1256,20 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         hook_match = _HOOK_PATH_RE.match(path)
         if hook_match and method == "POST":
             self._automation_hook(hook_match.group(1))
+            return
+
+        # ---------- T19b 桌面体验（下半） ----------
+        if path == "/api/voice/transcribe" and method == "POST":
+            self._voice_transcribe()
+            return
+        if path == "/api/computer/setting" and method == "POST":
+            self._computer_setting_post()
+            return
+        if path == "/api/android/tap" and method == "POST":
+            self._android_tap()
+            return
+        if path == "/api/android/key" and method == "POST":
+            self._android_key()
             return
 
         self._api_error(404, "接口不存在")
@@ -1443,13 +1549,72 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._api_error(404, "任务不存在")
             return
         handle = executor.get_handle(tid)
-        if handle is None and task.get("status") not in ("queued", "running"):
+        if handle is None and task.get("status") not in ("queued", "running", "waiting_confirm"):
             self._api_error(409, "任务已经结束，不用停止")
             return
         updated = executor.stop_task(tid, db_path=self._db_path())
         if not updated:
             updated = task
         self._send_json({"ok": True, "task": task_public(updated)})
+
+    def _confirm_task(self, tid: str) -> None:
+        """确认执行停在「等待确认」的高危任务。"""
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        db_path = self._db_path()
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, tid)
+        finally:
+            conn.close()
+        if not task:
+            self._api_error(404, "任务不存在")
+            return
+        if task.get("status") != "waiting_confirm":
+            self._api_error(409, "任务不在等待确认状态")
+            return
+        fallback = self._message_finalizer(task.get("assistant_message_id") or "")
+        try:
+            updated = executor.confirm_task(tid, db_path=db_path, on_finish=fallback)
+        except executor.ExecutorError as exc:
+            self._api_error(409, str(exc))
+            return
+        if not updated:
+            self._api_error(404, "任务不存在")
+            return
+        self._send_json({"ok": True, "task": task_public(updated), "message": "已确认执行"})
+
+    def _reject_task(self, tid: str) -> None:
+        """取消停在「等待确认」的高危任务，标为已取消。"""
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        db_path = self._db_path()
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, tid)
+        finally:
+            conn.close()
+        if not task:
+            self._api_error(404, "任务不存在")
+            return
+        if task.get("status") != "waiting_confirm":
+            self._api_error(409, "任务不在等待确认状态")
+            return
+        try:
+            updated = executor.reject_task(
+                tid,
+                db_path=db_path,
+                on_finish=self._message_finalizer(task.get("assistant_message_id") or ""),
+            )
+        except executor.ExecutorError as exc:
+            self._api_error(409, str(exc))
+            return
+        if not updated:
+            self._api_error(404, "任务不存在")
+            return
+        self._send_json({"ok": True, "task": task_public(updated), "message": "已取消高危命令"})
 
     def _retry_task(self, tid: str) -> None:
         retry_data = self._read_json(self._json_body_limit(), allow_empty=True)
@@ -1479,6 +1644,9 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             meta["retry_of"] = tid
             # T16：重试按当前全局档位重新解析，不沿用旧任务落库的生效档位
             meta.pop("voice_level", None)
+            # T19b：重试要重新走高危命令确认
+            for confirm_key in ("dangerous_confirmed", "pending_confirm", "dangerous_rejected"):
+                meta.pop(confirm_key, None)
             if retry_cmd:
                 meta["remote_command"] = retry_cmd
             original_dir = old.get("base_dir") or old.get("workdir") or ""
@@ -4308,6 +4476,289 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             }
         )
 
+    # ---------- T19b 电脑操作 ----------
+
+    def _computer_status(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        want_id = ((query.get("task_id") or [""])[0] or "").strip()
+        if len(want_id) > 64 or "\x00" in want_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        conn = self._connect()
+        try:
+            all_tasks = db.list_tasks(conn)
+            if want_id:
+                target = next((t for t in all_tasks if t.get("id") == want_id), None)
+                if not target:
+                    self._api_error(404, "任务不存在")
+                    return
+            active = [
+                t
+                for t in all_tasks
+                if t.get("status") in ("running", "queued", "waiting_confirm")
+            ]
+            chosen: list[dict] = []
+            seen_ids: set[str] = set()
+            for t in active + all_tasks:
+                tid = str(t.get("id") or "")
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                chosen.append(t)
+                if len(chosen) >= 8:
+                    break
+            if want_id and target is not None:
+                chosen = [target] + [t for t in chosen if t.get("id") != want_id]
+            if want_id:
+                selected = target
+            else:
+                selected = next(
+                    (
+                        t
+                        for t in chosen
+                        if t.get("status") in ("running", "queued", "waiting_confirm")
+                    ),
+                    chosen[0] if chosen else None,
+                )
+            tasks_payload: list[dict] = []
+            for t in chosen:
+                steps = [
+                    self._computer_step_public(step)
+                    for step in db.list_steps(conn, t["id"])
+                ]
+                tasks_payload.append(
+                    {
+                        "id": t.get("id") or "",
+                        "title": t.get("title") or "",
+                        "prompt": t.get("prompt") or "",
+                        "status": t.get("status") or "",
+                        "status_label": executor.status_label(t.get("status") or ""),
+                        "created_at": t.get("created_at") or 0,
+                        "updated_at": t.get("finished_at") or t.get("started_at") or t.get("created_at") or 0,
+                        "steps": steps,
+                    }
+                )
+            selected_payload = next(
+                (p for p in tasks_payload if p["id"] == (selected or {}).get("id")),
+                None,
+            )
+            waiting = next(
+                (t for t in all_tasks if t.get("status") == "waiting_confirm"), None
+            )
+            pending_confirm = None
+            if waiting is not None:
+                meta = waiting.get("meta") if isinstance(waiting.get("meta"), dict) else {}
+                raw_pending = meta.get("pending_confirm")
+                pending_confirm = {
+                    "task_id": waiting.get("id") or "",
+                    "task_title": waiting.get("title") or "",
+                    "status": "waiting_confirm",
+                    "status_label": executor.status_label("waiting_confirm"),
+                }
+                if isinstance(raw_pending, dict):
+                    pending_confirm.update(raw_pending)
+                if not pending_confirm.get("command"):
+                    # 老记录兜底：显示任务提示词
+                    pending_confirm["command"] = waiting.get("prompt") or ""
+        finally:
+            conn.close()
+        self._send_json(
+            {
+                "ok": True,
+                "message": "电脑操作状态已加载",
+                "confirm_enabled": safety.confirm_enabled(),
+                "danger_confirm_hint": safety.DANGER_CONFIRM_HINT,
+                "dangerous_patterns": safety.patterns_info(),
+                "tasks": tasks_payload,
+                "task": selected_payload,
+                "steps": selected_payload["steps"] if selected_payload else [],
+                "pending_confirm": pending_confirm,
+            }
+        )
+
+    def _computer_step_public(self, step: dict) -> dict:
+        ts = int(step.get("ts") or 0)
+        time_text = ""
+        if ts:
+            try:
+                time_text = datetime.fromtimestamp(ts / 1000.0).strftime("%H:%M:%S")
+            except (OSError, ValueError, OverflowError):
+                time_text = ""
+        status = str(step.get("status") or "running")
+        labels = {
+            "running": "执行中",
+            "done": "完成",
+            "error": "失败",
+            "stopped": "已停止",
+            "waiting": "等待确认",
+        }
+        return {
+            "id": step.get("id"),
+            "idx": step.get("idx") or 0,
+            "ts": ts,
+            "time": time_text,
+            "tool": step.get("tool") or "",
+            "kind": step.get("kind") or "",
+            "action": step.get("action") or "",
+            "command": step.get("detail") or "",
+            "status": status,
+            "status_label": labels.get(status, status),
+            "output": str(step.get("summary") or "")[:300],
+        }
+
+    def _computer_setting_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        if "confirm_dangerous" not in data:
+            self._api_error(400, "缺少 confirm_dangerous 字段")
+            return
+        value = data.get("confirm_dangerous")
+        if not isinstance(value, bool):
+            self._api_error(400, "confirm_dangerous 必须是布尔值")
+            return
+        try:
+            enabled = safety.set_confirm_enabled(value)
+        except Exception as exc:
+            self._api_error(500, f"保存高危确认设置失败：{exc}")
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "confirm_enabled": enabled,
+                "message": "已开启高危命令确认" if enabled else "已关闭高危命令确认",
+            }
+        )
+
+    # ---------- T19b 语音转写 ----------
+
+    def _voice_transcribe(self) -> None:
+        content_type = str(self.headers.get("Content-Type") or "")
+        body = self._read_body(TRANSCRIBE_BODY_LIMIT)
+        if body is None:
+            return
+        low = content_type.lower()
+        audio = b""
+        filename = "audio.webm"
+        if "multipart/form-data" in low:
+            try:
+                parts = _parse_multipart_form(content_type, body)
+            except ValueError as exc:
+                self._api_error(400, str(exc))
+                return
+            file_part = None
+            for part in parts:
+                if part.get("filename") or part.get("name") in ("file", "audio", "voice"):
+                    if part.get("data"):
+                        file_part = part
+                        break
+            if file_part is None:
+                self._api_error(400, "缺少音频文件")
+                return
+            audio = file_part.get("data") or b""
+            if file_part.get("filename"):
+                filename = str(file_part["filename"])
+        elif "application/json" in low or (not low and body.strip().startswith(b"{")):
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._api_error(400, "JSON 格式不对")
+                return
+            if not isinstance(data, dict):
+                self._api_error(400, "请求体应该是 JSON 对象")
+                return
+            raw_audio = None
+            for key in ("audio_base64", "audio", "data", "file_base64", "base64", "file"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    raw_audio = value.strip()
+                    break
+            if not raw_audio:
+                self._api_error(400, "缺少音频数据（audio_base64）")
+                return
+            if raw_audio.startswith("data:") and "," in raw_audio:
+                raw_audio = raw_audio.split(",", 1)[1]
+            try:
+                cleaned = "".join(raw_audio.split())
+                audio = base64.b64decode(cleaned, validate=True)
+            except (binascii.Error, ValueError):
+                self._api_error(400, "音频数据不是合法的 base64")
+                return
+            name_value = data.get("filename") or data.get("name")
+            if isinstance(name_value, str) and name_value.strip():
+                filename = name_value.strip()
+        else:
+            self._api_error(400, "请求格式不支持：请用 multipart/form-data 或 JSON base64")
+            return
+        if not audio:
+            self._api_error(400, "录音是空的，请重新录一次")
+            return
+        if len(audio) > TRANSCRIBE_MAX_BYTES:
+            self._api_error(413, "音频文件太大，最大 10MB")
+            return
+        result = voice.transcribe_audio(audio, str(filename)[:200])
+        self._send_json(result)
+
+    # ---------- T19b 安卓模拟器 ----------
+
+    def _android_devices(self) -> None:
+        try:
+            data = android.list_devices()
+        except android.AndroidError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"读取安卓设备失败：{exc}")
+            return
+        self._send_json(data)
+
+    def _android_screen(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        serial = (query.get("serial") or [""])[0]
+        try:
+            data = android.screenshot(serial)
+        except android.AndroidError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except OSError as exc:
+            self._api_error(500, f"截屏失败：{exc}")
+            return
+        self._send_bytes(
+            200,
+            "image/png",
+            data,
+            send_body=True,
+            cache_control="no-store",
+        )
+
+    def _android_tap(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        try:
+            result = android.tap(data.get("serial"), data.get("x"), data.get("y"))
+        except android.AndroidError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"点击失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _android_key(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        try:
+            result = android.key(data.get("serial"), data.get("key"))
+        except android.AndroidError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"发送按键失败：{exc}")
+            return
+        self._send_json(result)
+
     # ---------- 响应 ----------
 
     def _api_error(self, status: int, message: str, send_body: bool = True) -> None:
@@ -4396,6 +4847,8 @@ class UIServer(ThreadingHTTPServer):
         # T14b：远程主机 runner / 端口探测可注入（测试注入假的，绝不真连网）
         self._remote_runner = None
         self.remote_probe = None
+        # T19b：安卓 adb runner 可注入（测试注入假的，绝不碰真机真模拟器）
+        self._android_runner = None
         # T17 代码地图：后台构建任务登记表
         self.map_builds: dict[str, dict] = {}
         self.map_lock = threading.Lock()
@@ -4426,6 +4879,15 @@ class UIServer(ThreadingHTTPServer):
         self._remote_runner = value
         remote_hosts.set_runner(value)
 
+    @property
+    def android_runner(self):
+        return self._android_runner
+
+    @android_runner.setter
+    def android_runner(self, value) -> None:
+        self._android_runner = value
+        android.set_runner(value)
+
     def server_close(self) -> None:
         scheduler = getattr(self, "automation_scheduler", None)
         if scheduler is not None:
@@ -4444,6 +4906,8 @@ class UIServer(ThreadingHTTPServer):
             notifications.clear_transport_if(self._notification_transport)
         if self._remote_runner is not None:
             remote_hosts.reset_runner()
+        if self._android_runner is not None:
+            android.reset_runner()
         super().server_close()
 
 

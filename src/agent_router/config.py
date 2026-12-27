@@ -47,6 +47,18 @@ DEFAULTS: dict = {
         "style": "normal",     # T16 说话档位: normal / brief / terse / wenyan
         "code_map": True,      # K 代码地图
         "auto_model": False,   # 按任务自动挑模型
+        # T19b 电脑操作安全阀：高危命令执行前先停「等待确认」（默认开启）
+        "confirm_dangerous": True,
+    },
+    # T19b 语音输入离线转写工具路径（留空则用环境变量或 PATH 查找）
+    "voice": {
+        "whisper_path": "",
+        "whisper_model": "",
+    },
+    # T19b 安卓模拟器 adb / emulator 路径（留空则用环境变量或 PATH 查找）
+    "android": {
+        "adb_path": "",
+        "emulator_path": "",
     },
     # T15 省 token 引擎：总开关（默认开）与按任务关闭（tasks 里 task_id: false）
     "compress": {

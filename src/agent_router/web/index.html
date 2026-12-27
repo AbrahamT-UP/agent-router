@@ -26,9 +26,13 @@
       <button type="button" class="top-git-btn" id="filesOpenBtn" aria-pressed="false">工作区</button>
       <button type="button" class="top-git-btn" id="browserOpenBtn" aria-pressed="false">浏览器</button>
       <button type="button" class="top-git-btn" id="automationOpenBtn" aria-pressed="false">自动化</button>
+      <button type="button" class="top-git-btn" id="phoneOpenBtn" aria-pressed="false">手机</button>
+      <button type="button" class="top-git-btn" id="computerOpenBtn" aria-pressed="false">电脑操作</button>
       <button type="button" class="top-git-btn" id="gitOpenBtn" aria-pressed="false">Git</button>
       <button type="button" class="top-git-btn" id="mobileOpenBtn" aria-pressed="false">手机接入</button>
       <button type="button" class="top-git-btn" id="settingsOpenBtn" aria-pressed="false">设置</button>
+      <button type="button" class="top-git-btn split-toggle-btn" id="splitToggleBtn" aria-pressed="false" title="分屏（Ctrl+\）">分屏</button>
+      <button type="button" class="top-git-btn" id="shortcutsBtn" title="快捷键清单">? 快捷键</button>
       <span class="status-chip" id="serviceChip">
         <span class="dot" aria-hidden="true"></span>
         <span id="serviceText">本地服务</span>
@@ -114,10 +118,12 @@
             </label>
           </div>
           <div class="tool-right">
-            <span class="hint-text">Enter 发送 · Shift+Enter 换行 · 可拖入文件</span>
+            <span class="hint-text">Enter 发送 · Shift+Enter 换行 · Ctrl+K 命令面板 · 可拖入文件</span>
           </div>
         </div>
+        <div class="voice-message" id="voiceMessage" hidden></div>
         <div class="input-card">
+          <button type="button" class="mic-btn" id="voiceMicBtn" title="语音输入（麦克风）" aria-pressed="false">语音</button>
           <textarea id="messageInput" rows="1" placeholder="输入消息…" aria-label="输入消息"></textarea>
           <button type="submit" class="send-btn" id="sendBtn">
             <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
@@ -893,6 +899,82 @@
         </aside>
       </div>
     </section>
+
+    <!-- T19b 手机页签：安卓模拟器并排（adb 设备、1 秒刷画面、点击与按键） -->
+    <section class="panel phone-panel" id="panel-phone" aria-label="手机">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">手机（安卓模拟器）</div>
+          <div class="lane-sub">通过 adb 看安卓屏幕，点画面就是点手机</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="phoneBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="phone-toolbar">
+        <span class="phone-status" id="phoneStatus">正在检测 adb…</span>
+        <select id="phoneDeviceSelect" aria-label="选择安卓设备">
+          <option value="">（还没有设备）</option>
+        </select>
+        <button type="button" class="task-btn" id="phoneRefreshBtn">刷新设备</button>
+        <button type="button" class="task-btn" id="phonePauseBtn" aria-pressed="false">暂停画面</button>
+      </div>
+      <div class="phone-emulators" id="phoneEmulators">可用模拟器：还没检测</div>
+      <div class="phone-main">
+        <div class="phone-screen-wrap" id="phoneScreenWrap">
+          <img id="phoneScreenImg" class="phone-screen" alt="安卓屏幕画面" draggable="false" hidden>
+          <div class="phone-screen-empty" id="phoneScreenEmpty">选择设备后每秒自动刷新画面；点画面就是点手机。</div>
+        </div>
+        <div class="phone-keys">
+          <button type="button" class="task-btn" id="phoneKeyBackBtn">返回键</button>
+          <button type="button" class="task-btn" id="phoneKeyHomeBtn">主页键</button>
+          <button type="button" class="task-btn" id="phoneKeyAppSwitchBtn">最近任务</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- T19b 电脑操作页签：当前/最近任务步骤 + 停止 + 高危命令确认开关 -->
+    <section class="panel computer-panel" id="panel-computer" aria-label="电脑操作">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">电脑操作</div>
+          <div class="lane-sub">当前/最近任务的执行步骤与高危命令安全阀</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="computerBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="computer-toolbar">
+        <span class="computer-status" id="computerStatus">正在加载…</span>
+        <label class="computer-confirm-toggle" title="开启后任务要执行高危命令时先停在「等待确认」，点确认才真跑">
+          <input type="checkbox" id="computerConfirmToggle" checked>
+          <span>高危命令先确认</span>
+        </label>
+        <button type="button" class="task-btn" id="computerRefreshBtn">刷新</button>
+        <button type="button" class="task-btn danger" id="computerStopBtn">停止当前任务</button>
+      </div>
+      <div class="computer-hint" id="computerHint">任务要执行的命令包含明显破坏性写法（如 rm -rf、del /f /s /q、format、mkfs、dd if=、shutdown、覆盖系统文件）时，任务会停在「等待确认」，确认后才真正执行。</div>
+      <div class="computer-main">
+        <aside class="computer-task-list" id="computerTaskList" aria-label="最近任务"></aside>
+        <section class="computer-steps-wrap" aria-label="执行步骤">
+          <div class="computer-selected" id="computerSelectedTask">暂无任务</div>
+          <ul class="computer-steps" id="computerSteps"></ul>
+        </section>
+      </div>
+    </section>
+
+    <!-- T19b 分屏容器：左右两块面板，各自一排页签；窄屏 ≤900px 自动上下分 -->
+    <div class="split-root" id="splitRoot" hidden>
+      <section class="split-pane" id="splitPaneLeft" data-side="left" aria-label="分屏左侧">
+        <div class="split-tabs" id="splitTabsLeft" role="tablist" aria-label="左侧页签"></div>
+        <div class="split-body" id="splitBodyLeft"></div>
+      </section>
+      <div class="split-divider" id="splitDivider" role="separator" aria-orientation="vertical" title="拖动调整分屏比例"></div>
+      <section class="split-pane" id="splitPaneRight" data-side="right" aria-label="分屏右侧">
+        <div class="split-tabs" id="splitTabsRight" role="tablist" aria-label="右侧页签"></div>
+        <div class="split-body" id="splitBodyRight"></div>
+      </section>
+    </div>
   </main>
 
   <nav class="tabbar" id="tabbar" aria-label="视图切换">
@@ -901,9 +983,11 @@
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
     <button type="button" class="tab-btn" data-view="files" aria-pressed="false">工作区</button>
     <button type="button" class="tab-btn" data-view="browser" aria-pressed="false">浏览器</button>
-    <button type="button" class="tab-btn" data-view="git" aria-pressed="false">Git</button>
     <button type="button" class="tab-btn" data-view="map" aria-pressed="false">地图</button>
     <button type="button" class="tab-btn" data-view="automation" aria-pressed="false">自动化</button>
+    <button type="button" class="tab-btn" data-view="phone" aria-pressed="false">手机</button>
+    <button type="button" class="tab-btn" data-view="computer" aria-pressed="false">电脑操作</button>
+    <button type="button" class="tab-btn" data-view="git" aria-pressed="false">Git</button>
     <button type="button" class="tab-btn" data-view="settings" aria-pressed="false">设置</button>
   </nav>
 </div>
@@ -915,6 +999,36 @@
       <button type="button" class="task-btn" id="mapReportCloseBtn">关闭</button>
     </div>
     <pre class="map-report-text" id="mapReportText"></pre>
+  </div>
+</div>
+<div class="modal-backdrop" id="shortcutsModal" hidden>
+  <div class="raw-modal shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcutsTitle">
+    <div class="raw-head">
+      <span class="task-section-title" id="shortcutsTitle">快捷键</span>
+      <button type="button" class="task-btn" id="shortcutsCloseBtn">关闭</button>
+    </div>
+    <ul class="shortcut-list" id="shortcutList"></ul>
+    <div class="shortcut-foot">输入框聚焦时 Ctrl+1…Ctrl+9 不抢占；Ctrl+K 和 Ctrl+Enter 仍可用。</div>
+  </div>
+</div>
+<div class="modal-backdrop" id="commandPaletteModal" hidden>
+  <div class="palette-modal" role="dialog" aria-modal="true" aria-label="命令面板">
+    <input id="commandPaletteInput" class="palette-input" type="search" placeholder="搜索页签或动作，回车执行…" autocomplete="off" aria-label="搜索命令">
+    <ul class="palette-list" id="commandPaletteList"></ul>
+    <div class="palette-foot">↑↓ 选择 · Enter 执行 · Esc 关闭</div>
+  </div>
+</div>
+<div class="modal-backdrop" id="dangerConfirmModal" hidden>
+  <div class="raw-modal danger-modal" role="dialog" aria-modal="true" aria-labelledby="dangerConfirmTitle">
+    <div class="raw-head">
+      <span class="task-section-title" id="dangerConfirmTitle">高危命令确认</span>
+    </div>
+    <p class="danger-desc" id="dangerConfirmHint">这个任务包含可能破坏文件或系统的命令，确认后才会真正执行。</p>
+    <pre class="danger-command" id="dangerConfirmCommand"></pre>
+    <div class="danger-actions">
+      <button type="button" class="task-btn danger" id="dangerConfirmOkBtn">确认执行</button>
+      <button type="button" class="task-btn" id="dangerConfirmCancelBtn">取消</button>
+    </div>
   </div>
 </div>
 <div class="modal-backdrop" id="rawModal" hidden>

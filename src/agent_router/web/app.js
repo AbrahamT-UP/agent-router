@@ -276,6 +276,63 @@
   var designCopyBtn = document.getElementById("designCopyBtn");
   var designNote = document.getElementById("designNote");
 
+  // T19b 分屏、快捷键与命令面板
+  var splitToggleBtn = document.getElementById("splitToggleBtn");
+  var shortcutsBtn = document.getElementById("shortcutsBtn");
+  var shortcutsModal = document.getElementById("shortcutsModal");
+  var shortcutsCloseBtn = document.getElementById("shortcutsCloseBtn");
+  var shortcutList = document.getElementById("shortcutList");
+  var commandPaletteModal = document.getElementById("commandPaletteModal");
+  var commandPaletteInput = document.getElementById("commandPaletteInput");
+  var commandPaletteList = document.getElementById("commandPaletteList");
+  var splitRoot = document.getElementById("splitRoot");
+  var splitPaneLeft = document.getElementById("splitPaneLeft");
+  var splitPaneRight = document.getElementById("splitPaneRight");
+  var splitBodyLeft = document.getElementById("splitBodyLeft");
+  var splitBodyRight = document.getElementById("splitBodyRight");
+  var splitTabsLeft = document.getElementById("splitTabsLeft");
+  var splitTabsRight = document.getElementById("splitTabsRight");
+  var splitDivider = document.getElementById("splitDivider");
+
+  // T19b 语音输入与高危确认
+  var voiceMicBtn = document.getElementById("voiceMicBtn");
+  var voiceMessage = document.getElementById("voiceMessage");
+  var dangerConfirmModal = document.getElementById("dangerConfirmModal");
+  var dangerConfirmTitle = document.getElementById("dangerConfirmTitle");
+  var dangerConfirmHint = document.getElementById("dangerConfirmHint");
+  var dangerConfirmCommand = document.getElementById("dangerConfirmCommand");
+  var dangerConfirmOkBtn = document.getElementById("dangerConfirmOkBtn");
+  var dangerConfirmCancelBtn = document.getElementById("dangerConfirmCancelBtn");
+
+  // T19b 手机（安卓模拟器）
+  var phoneOpenBtn = document.getElementById("phoneOpenBtn");
+  var panelPhone = document.getElementById("panel-phone");
+  var phoneBackBtn = document.getElementById("phoneBackBtn");
+  var phoneStatus = document.getElementById("phoneStatus");
+  var phoneDeviceSelect = document.getElementById("phoneDeviceSelect");
+  var phoneRefreshBtn = document.getElementById("phoneRefreshBtn");
+  var phonePauseBtn = document.getElementById("phonePauseBtn");
+  var phoneEmulators = document.getElementById("phoneEmulators");
+  var phoneScreenWrap = document.getElementById("phoneScreenWrap");
+  var phoneScreenImg = document.getElementById("phoneScreenImg");
+  var phoneScreenEmpty = document.getElementById("phoneScreenEmpty");
+  var phoneKeyBackBtn = document.getElementById("phoneKeyBackBtn");
+  var phoneKeyHomeBtn = document.getElementById("phoneKeyHomeBtn");
+  var phoneKeyAppSwitchBtn = document.getElementById("phoneKeyAppSwitchBtn");
+
+  // T19b 电脑操作
+  var computerOpenBtn = document.getElementById("computerOpenBtn");
+  var panelComputer = document.getElementById("panel-computer");
+  var computerBackBtn = document.getElementById("computerBackBtn");
+  var computerStatus = document.getElementById("computerStatus");
+  var computerConfirmToggle = document.getElementById("computerConfirmToggle");
+  var computerRefreshBtn = document.getElementById("computerRefreshBtn");
+  var computerStopBtn = document.getElementById("computerStopBtn");
+  var computerHint = document.getElementById("computerHint");
+  var computerTaskList = document.getElementById("computerTaskList");
+  var computerSelectedTask = document.getElementById("computerSelectedTask");
+  var computerSteps = document.getElementById("computerSteps");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -372,6 +429,7 @@
     automation: {
       jobs: [],
       templates: [],
+      selectedTemplateId: "",
       memoryScope: "global",
       memoryProjectDir: "",
       memoryInfo: null,
@@ -398,6 +456,62 @@
       designMode: false,
       designScript: "",
       selected: null
+    },
+    autoScroll: true,
+    split: {
+      enabled: false,
+      ratio: 50,
+      left: "chat",
+      right: "files",
+      focus: "left",
+      dragging: false
+    },
+    shortcuts: {
+      loaded: false,
+      shortcuts: [],
+      palette: []
+    },
+    palette: {
+      open: false,
+      items: [],
+      activeIndex: 0
+    },
+    speech: {
+      mode: "",
+      recognition: null,
+      recorder: null,
+      stream: null,
+      chunks: [],
+      busy: false,
+      abortRecorder: false
+    },
+    phone: {
+      devices: [],
+      emulators: [],
+      serial: "",
+      paused: false,
+      busy: false,
+      loadingDevices: false,
+      lastAt: 0,
+      screenUrl: "",
+      ok: false,
+      message: "",
+      adbPath: ""
+    },
+    computer: {
+      tasks: [],
+      steps: [],
+      selectedId: "",
+      confirmEnabled: true,
+      patterns: [],
+      loading: false,
+      lastAt: 0,
+      pendingConfirm: null
+    },
+    danger: {
+      taskId: "",
+      command: "",
+      busy: false
     }
   };
 
@@ -660,7 +774,9 @@
       messageFeed.appendChild(item);
     });
 
-    feedScroll.scrollTop = feedScroll.scrollHeight;
+    if (state.autoScroll !== false) {
+      feedScroll.scrollTop = feedScroll.scrollHeight;
+    }
   }
 
   function renderCoordinatorBody(body, meta) {
@@ -812,6 +928,7 @@
     queued: "排队中",
     running: "跑着",
     needs_input: "等待输入",
+    waiting_confirm: "等待确认",
     done: "完成",
     failed: "失败",
     cancelled: "已停止",
@@ -824,7 +941,7 @@
   }
 
   function isTaskActive(status) {
-    return status === "queued" || status === "running";
+    return status === "queued" || status === "running" || status === "waiting_confirm";
   }
 
   function taskElapsedFor(task) {
@@ -855,7 +972,7 @@
     if (status === "queued") {
       return "is-queued";
     }
-    if (status === "running" || status === "needs_input") {
+    if (status === "running" || status === "needs_input" || status === "waiting_confirm") {
       return "is-running";
     }
     if (status === "done") {
@@ -1343,6 +1460,7 @@
     }
 
     var label = task.status_label || taskStatusText(task.status);
+    checkDangerFromTask(task);
     taskCount.textContent = label;
     taskStatus.textContent = "当前任务：" + label +
       (task.cli ? " · " + task.cli : "") +
@@ -1735,6 +1853,7 @@
       overviewBusy = false;
       state.overviewTasks = Array.isArray(data.tasks) ? data.tasks : [];
       renderTaskOverview();
+      checkDangerFromOverview();
     }, function () {
       overviewBusy = false;
     });
@@ -1876,6 +1995,9 @@
         loadMobileStatus(true);
       }
     }
+    // T19b：手机画面每秒刷新（可暂停）；电脑操作页每秒刷新步骤
+    phonePollTick();
+    computerPollTick();
   }
 
   function stopCurrentTask() {
@@ -4489,6 +4611,17 @@
     }
     templates.forEach(function (tpl) {
       var card = makeEl("div", "tpl-card");
+      card.dataset.templateId = tpl.id || "";
+      if (state.automation.selectedTemplateId === tpl.id) {
+        card.classList.add("is-selected");
+      }
+      card.addEventListener("click", function (event) {
+        if (event.target && event.target.closest && event.target.closest("button")) {
+          return;
+        }
+        state.automation.selectedTemplateId = tpl.id || "";
+        renderTemplates();
+      });
       var top = makeEl("div", "tpl-card-top");
       top.appendChild(makeEl("span", "tpl-card-name", tpl.name || "未命名模板"));
       top.appendChild(makeEl(
@@ -4544,6 +4677,26 @@
     return api("/api/templates")
       .then(function (data) {
         state.automation.templates = data.templates || [];
+        var list = state.automation.templates;
+        var exists = false;
+        for (var i = 0; i < list.length; i += 1) {
+          if (list[i].id === state.automation.selectedTemplateId) {
+            exists = true;
+            break;
+          }
+        }
+        if (!exists) {
+          state.automation.selectedTemplateId = "";
+          for (var j = 0; j < list.length; j += 1) {
+            if (list[j].enabled) {
+              state.automation.selectedTemplateId = list[j].id;
+              break;
+            }
+          }
+          if (!state.automation.selectedTemplateId && list.length) {
+            state.automation.selectedTemplateId = list[0].id;
+          }
+        }
         renderTemplates();
       })
       .catch(function (err) {
@@ -4553,6 +4706,7 @@
 
   function runTemplate(tpl, btn) {
     if (btn) { btn.disabled = true; }
+    state.automation.selectedTemplateId = tpl.id || "";
     apiJson("/api/templates/run", "POST", { id: tpl.id })
       .then(function (data) {
         toast("已从模板起任务：" + (data.task_id || ""));
@@ -5680,12 +5834,1747 @@
     syncBrowserControls();
   }
 
+  // ==========================================================================
+  // T19b 桌面体验（下半）：分屏、快捷键、命令面板、语音输入、电脑操作、手机
+  // ==========================================================================
+
+  var SPLIT_STORAGE_KEY = "agent-router.splitView";
+  var AUTOSCROLL_KEY = "agent-router.autoScroll";
+  var SPLIT_VIEWS = [
+    { view: "chat", label: "聊天" },
+    { view: "files", label: "工作区" },
+    { view: "browser", label: "浏览器" },
+    { view: "map", label: "地图" },
+    { view: "automation", label: "自动化" },
+    { view: "phone", label: "手机" },
+    { view: "computer", label: "电脑操作" },
+    { view: "git", label: "Git" },
+    { view: "settings", label: "设置" }
+  ];
+  var MAIN_TAB_DEFS = SPLIT_VIEWS.slice();
+
+  var DEFAULT_SHORTCUTS = [
+    { keys: "Ctrl+Enter", desc: "发送输入框内容" },
+    { keys: "Ctrl+K", desc: "打开命令面板（搜页签与动作，回车执行）" },
+    { keys: "Ctrl+1…Ctrl+9", desc: "切换主面板页签（输入框聚焦时不抢占）" },
+    { keys: "Ctrl+\\", desc: "开关分屏" },
+    { keys: "Esc", desc: "关闭弹窗 / 退出设计模式" },
+    { keys: "Ctrl+Shift+S", desc: "开关自动滚动" }
+  ];
+
+  function splitViewLabel(view) {
+    for (var i = 0; i < SPLIT_VIEWS.length; i += 1) {
+      if (SPLIT_VIEWS[i].view === view) {
+        return SPLIT_VIEWS[i].label;
+      }
+    }
+    return view;
+  }
+
+  function isSplitView(view) {
+    for (var i = 0; i < SPLIT_VIEWS.length; i += 1) {
+      if (SPLIT_VIEWS[i].view === view) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 分屏比例纯函数：夹紧在 20%–80%，坏值回落到 50%
+  function clampSplitRatio(value) {
+    var num = Number(value);
+    if (value === null || value === "" || isNaN(num)) {
+      return 50;
+    }
+    if (num === Infinity) {
+      return 80;
+    }
+    if (num === -Infinity) {
+      return 20;
+    }
+    if (num < 20) {
+      return 20;
+    }
+    if (num > 80) {
+      return 80;
+    }
+    return num;
+  }
+
+  function loadDesktopPrefs() {
+    try {
+      var rawAuto = window.localStorage.getItem(AUTOSCROLL_KEY);
+      if (rawAuto === "0" || rawAuto === "false") {
+        state.autoScroll = false;
+      }
+    } catch (e) {
+      /* localStorage 不可用时忽略 */
+    }
+    try {
+      var raw = window.localStorage.getItem(SPLIT_STORAGE_KEY);
+      if (raw) {
+        var saved = JSON.parse(raw);
+        if (saved && typeof saved === "object") {
+          state.split.enabled = !!saved.enabled;
+          state.split.ratio = clampSplitRatio(saved.ratio);
+          state.split.left = isSplitView(saved.left) ? saved.left : "chat";
+          state.split.right = isSplitView(saved.right) ? saved.right : "files";
+          if (state.split.left === state.split.right) {
+            state.split.right = state.split.left === "chat" ? "files" : "chat";
+          }
+        }
+      }
+    } catch (e) {
+      /* 坏数据就用默认值 */
+    }
+  }
+
+  function saveSplitState() {
+    try {
+      window.localStorage.setItem(SPLIT_STORAGE_KEY, JSON.stringify({
+        enabled: !!state.split.enabled,
+        ratio: clampSplitRatio(state.split.ratio),
+        left: state.split.left,
+        right: state.split.right
+      }));
+    } catch (e) {
+      /* 隐私模式忽略 */
+    }
+  }
+
+  function saveAutoScrollPref() {
+    try {
+      window.localStorage.setItem(AUTOSCROLL_KEY, state.autoScroll ? "1" : "0");
+    } catch (e) {
+      /* 忽略 */
+    }
+  }
+
+  function panelForSplitView(view) {
+    if (view === "chat") { return panelChat ? [panelChat] : []; }
+    if (view === "files") { return panelFiles ? [panelFiles] : []; }
+    if (view === "browser") { return panelBrowser ? [panelBrowser] : []; }
+    if (view === "map") { return panelMap ? [panelMap] : []; }
+    if (view === "automation") { return panelAutomation ? [panelAutomation] : []; }
+    if (view === "phone") { return panelPhone ? [panelPhone] : []; }
+    if (view === "computer") { return panelComputer ? [panelComputer] : []; }
+    if (view === "git") { return panelGit ? [panelGit] : []; }
+    if (view === "settings") { return panelSettings ? [panelSettings] : []; }
+    return [];
+  }
+
+  function normalPanelElements() {
+    var ids = ["panel-sessions", "panel-chat", "panel-task", "panel-git", "panel-settings",
+      "panel-map", "panel-automation", "panel-files", "panel-browser", "panel-phone", "panel-computer"];
+    var out = [];
+    for (var i = 0; i < ids.length; i += 1) {
+      var el = document.getElementById(ids[i]);
+      if (el) {
+        out.push(el);
+      }
+    }
+    return out;
+  }
+
+  function clearSplitBodies() {
+    var bodies = [splitBodyLeft, splitBodyRight];
+    for (var i = 0; i < bodies.length; i += 1) {
+      var body = bodies[i];
+      if (!body) { continue; }
+      while (body.firstChild) {
+        workspace.appendChild(body.firstChild);
+      }
+    }
+  }
+
+  function restorePanelsToWorkspace() {
+    clearSplitBodies();
+    var panels = normalPanelElements();
+    for (var i = 0; i < panels.length; i += 1) {
+      workspace.appendChild(panels[i]);
+    }
+    if (splitRoot) {
+      workspace.appendChild(splitRoot);
+    }
+  }
+
+  function splitSyncButton() {
+    if (!splitToggleBtn) { return; }
+    splitToggleBtn.classList.toggle("is-active", !!state.split.enabled);
+    splitToggleBtn.setAttribute("aria-pressed", state.split.enabled ? "true" : "false");
+  }
+
+  function renderSplitTabs() {
+    var defs = [
+      { side: "left", el: splitTabsLeft },
+      { side: "right", el: splitTabsRight }
+    ];
+    for (var d = 0; d < defs.length; d += 1) {
+      var container = defs[d].el;
+      if (!container) { continue; }
+      var side = defs[d].side;
+      container.textContent = "";
+      for (var i = 0; i < SPLIT_VIEWS.length; i += 1) {
+        var item = SPLIT_VIEWS[i];
+        var active = state.split[side] === item.view;
+        var btn = makeEl("button", "split-tab" + (active ? " is-active" : ""), item.label);
+        btn.type = "button";
+        btn.dataset.side = side;
+        btn.dataset.view = item.view;
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+        container.appendChild(btn);
+      }
+    }
+  }
+
+  function splitShownSideEffects(side, view) {
+    if (view === "files" && typeof filesOnShow === "function") {
+      filesOnShow();
+    } else if (view === "browser" && typeof syncBrowserControls === "function") {
+      syncBrowserControls();
+    } else if (view === "map") {
+      window.setTimeout(mapResize, 0);
+      if (!state.map.listLoaded && typeof mapLoadList === "function") {
+        mapLoadList();
+      }
+    } else if (view === "automation" && typeof loadAutomation === "function") {
+      loadAutomation();
+    } else if (view === "phone") {
+      phoneOnShow();
+    } else if (view === "computer") {
+      computerOnShow();
+    }
+  }
+
+  function applySplitLayout() {
+    if (!state.split.enabled || !splitRoot) {
+      return;
+    }
+    state.split.ratio = clampSplitRatio(state.split.ratio);
+    if (!isSplitView(state.split.left)) { state.split.left = "chat"; }
+    if (!isSplitView(state.split.right)) { state.split.right = "files"; }
+    if (state.split.left === state.split.right) {
+      state.split.right = state.split.left === "chat" ? "files" : "chat";
+    }
+    workspace.classList.add("is-split");
+    splitRoot.hidden = false;
+    clearSplitBodies();
+    var leftPanels = panelForSplitView(state.split.left);
+    for (var i = 0; i < leftPanels.length; i += 1) {
+      splitBodyLeft.appendChild(leftPanels[i]);
+    }
+    var rightPanels = panelForSplitView(state.split.right);
+    for (var j = 0; j < rightPanels.length; j += 1) {
+      splitBodyRight.appendChild(rightPanels[j]);
+    }
+    splitRoot.style.setProperty("--split-left", state.split.ratio + "%");
+    splitRoot.style.setProperty("--split-top", state.split.ratio + "%");
+    renderSplitTabs();
+    splitSyncButton();
+    splitShownSideEffects("left", state.split.left);
+    splitShownSideEffects("right", state.split.right);
+  }
+
+  function exitSplitMode() {
+    workspace.classList.remove("is-split");
+    if (splitRoot) {
+      splitRoot.hidden = true;
+    }
+    restorePanelsToWorkspace();
+    splitSyncButton();
+  }
+
+  function setSplitEnabled(enabled) {
+    state.split.enabled = !!enabled;
+    if (state.split.enabled) {
+      applySplitLayout();
+      saveSplitState();
+      toast("已打开分屏（拖动中间分隔条改比例，Ctrl+\\ 关闭）");
+    } else {
+      exitSplitMode();
+      saveSplitState();
+      toast("已关闭分屏");
+      if (state.view) {
+        var current = state.view;
+        state.view = "";
+        setView(current);
+      }
+    }
+  }
+
+  function splitSetView(side, view) {
+    if (!isSplitView(view) || !state.split.enabled) {
+      return;
+    }
+    if (side !== "left" && side !== "right") {
+      side = "left";
+    }
+    var other = side === "left" ? "right" : "left";
+    var oldView = state.split[side];
+    if (state.split[other] === view) {
+      state.split[other] = oldView;
+      if (state.split[other] === view) {
+        state.split[other] = view === "chat" ? "files" : "chat";
+      }
+    }
+    state.split[side] = view;
+    state.split.focus = side;
+    applySplitLayout();
+    saveSplitState();
+  }
+
+  function splitDividerMove(event) {
+    if (!state.split.dragging || !splitRoot) {
+      return;
+    }
+    var rect = splitRoot.getBoundingClientRect();
+    var stacked = window.matchMedia("(max-width: 900px)").matches;
+    var raw = stacked
+      ? ((event.clientY - rect.top) / rect.height) * 100
+      : ((event.clientX - rect.left) / rect.width) * 100;
+    state.split.ratio = clampSplitRatio(raw);
+    splitRoot.style.setProperty("--split-left", state.split.ratio + "%");
+    splitRoot.style.setProperty("--split-top", state.split.ratio + "%");
+  }
+
+  function splitDividerUp() {
+    if (!state.split.dragging) {
+      return;
+    }
+    state.split.dragging = false;
+    if (splitDivider) {
+      splitDivider.classList.remove("is-dragging");
+    }
+    document.removeEventListener("pointermove", splitDividerMove);
+    document.removeEventListener("pointerup", splitDividerUp);
+    document.removeEventListener("pointercancel", splitDividerUp);
+    saveSplitState();
+  }
+
+  function splitDividerDown(event) {
+    if (!state.split.enabled) {
+      return;
+    }
+    event.preventDefault();
+    state.split.dragging = true;
+    if (splitDivider) {
+      splitDivider.classList.add("is-dragging");
+    }
+    document.addEventListener("pointermove", splitDividerMove);
+    document.addEventListener("pointerup", splitDividerUp);
+    document.addEventListener("pointercancel", splitDividerUp);
+  }
+
+  // ---------- 快捷键、命令面板与快捷键清单 ----------
+
+  function paletteFallback() {
+    var items = [
+      { id: "new_session", title: "新建会话", keywords: "新建 会话", desc: "新建一个会话并切到聊天" },
+      { id: "toggle_split", title: "开关分屏", keywords: "分屏 左右", desc: "打开或关闭左右分屏" },
+      { id: "toggle_design", title: "开关设计模式", keywords: "设计模式 浏览器", desc: "在浏览器页签里进入或退出设计模式" },
+      { id: "toggle_autoscroll", title: "开关自动滚动", keywords: "自动滚动 滚动", desc: "开关聊天区自动滚动" },
+      { id: "run_template", title: "立即跑当前模板", keywords: "模板 运行 自动化", desc: "立即运行当前任务模板" },
+      { id: "stop_task", title: "停止当前任务", keywords: "停止 任务", desc: "停止正在跑的任务" },
+      { id: "voice_input", title: "语音输入", keywords: "语音 麦克风", desc: "打开或关闭语音输入" },
+      { id: "show_shortcuts", title: "打开快捷键清单", keywords: "快捷键 帮助", desc: "显示全部快捷键" }
+    ];
+    for (var i = 0; i < SPLIT_VIEWS.length; i += 1) {
+      items.push({
+        id: "switch_tab:" + SPLIT_VIEWS[i].view,
+        title: "切到" + SPLIT_VIEWS[i].label + "页",
+        keywords: SPLIT_VIEWS[i].label + " 页签",
+        desc: "主面板显示" + SPLIT_VIEWS[i].label
+      });
+    }
+    return items;
+  }
+
+  function loadDesktopMeta() {
+    return api("/api/desktop/shortcuts").then(function (data) {
+      if (data) {
+        state.shortcuts.shortcuts = Array.isArray(data.shortcuts) ? data.shortcuts : [];
+        state.shortcuts.palette = Array.isArray(data.palette) ? data.palette : [];
+        state.shortcuts.loaded = true;
+      }
+      if (state.palette.open) {
+        renderPalette(commandPaletteInput ? commandPaletteInput.value : "");
+      }
+      if (shortcutsModal && !shortcutsModal.hidden) {
+        renderShortcutList();
+      }
+    }).catch(function () {
+      state.shortcuts.loaded = true;
+    });
+  }
+
+  function renderShortcutList() {
+    if (!shortcutList) { return; }
+    shortcutList.textContent = "";
+    var shortcuts = state.shortcuts.shortcuts.length ? state.shortcuts.shortcuts : DEFAULT_SHORTCUTS;
+    for (var i = 0; i < shortcuts.length; i += 1) {
+      var item = shortcuts[i];
+      var li = makeEl("li", "shortcut-row");
+      li.appendChild(makeEl("kbd", "shortcut-keys", item.keys || ""));
+      li.appendChild(makeEl("span", "shortcut-desc", item.desc || ""));
+      shortcutList.appendChild(li);
+    }
+  }
+
+  function openShortcutsModal() {
+    if (!shortcutsModal) { return; }
+    renderShortcutList();
+    shortcutsModal.hidden = false;
+    if (!state.shortcuts.loaded) {
+      loadDesktopMeta();
+    }
+  }
+
+  function closeShortcutsModal() {
+    if (shortcutsModal) {
+      shortcutsModal.hidden = true;
+    }
+  }
+
+  function renderPalette(query) {
+    if (!commandPaletteList) { return; }
+    var q = String(query || "").trim().toLowerCase();
+    var all = state.shortcuts.palette.length ? state.shortcuts.palette : paletteFallback();
+    var filtered = [];
+    for (var i = 0; i < all.length; i += 1) {
+      var item = all[i];
+      var hay = [item.title || "", item.keywords || "", item.desc || "", item.id || ""].join(" ").toLowerCase();
+      if (!q || hay.indexOf(q) !== -1) {
+        filtered.push(item);
+      }
+    }
+    state.palette.items = filtered;
+    if (state.palette.activeIndex >= filtered.length) {
+      state.palette.activeIndex = filtered.length ? filtered.length - 1 : 0;
+    }
+    if (state.palette.activeIndex < 0) {
+      state.palette.activeIndex = 0;
+    }
+    commandPaletteList.textContent = "";
+    if (!filtered.length) {
+      commandPaletteList.appendChild(makeEl("li", "palette-empty", "没有匹配的页签或动作"));
+      return;
+    }
+    for (var j = 0; j < filtered.length; j += 1) {
+      var entry = filtered[j];
+      var li = makeEl("li", "palette-row");
+      var btn = makeEl("button", "palette-item" + (j === state.palette.activeIndex ? " is-active" : ""));
+      btn.type = "button";
+      btn.dataset.paletteId = entry.id || "";
+      btn.appendChild(makeEl("span", "palette-title", entry.title || entry.id || ""));
+      if (entry.desc) {
+        btn.appendChild(makeEl("span", "palette-desc", entry.desc));
+      }
+      li.appendChild(btn);
+      commandPaletteList.appendChild(li);
+    }
+  }
+
+  function openCommandPalette() {
+    if (!commandPaletteModal) { return; }
+    state.palette.open = true;
+    state.palette.activeIndex = 0;
+    commandPaletteModal.hidden = false;
+    if (commandPaletteInput) {
+      commandPaletteInput.value = "";
+      renderPalette("");
+      commandPaletteInput.focus();
+    } else {
+      renderPalette("");
+    }
+    if (!state.shortcuts.loaded) {
+      loadDesktopMeta();
+    }
+  }
+
+  function closeCommandPalette() {
+    if (commandPaletteModal) {
+      commandPaletteModal.hidden = true;
+    }
+    state.palette.open = false;
+  }
+
+  function runCurrentTemplateFromPalette() {
+    return api("/api/templates").then(function (data) {
+      var templates = Array.isArray(data.templates) ? data.templates : [];
+      if (!templates.length) {
+        toast("还没有任务模板，请先到自动化页签新建模板");
+        return null;
+      }
+      var chosen = null;
+      if (state.automation.selectedTemplateId) {
+        for (var i = 0; i < templates.length; i += 1) {
+          if (templates[i].id === state.automation.selectedTemplateId) {
+            chosen = templates[i];
+            break;
+          }
+        }
+      }
+      if (!chosen) {
+        for (var j = 0; j < templates.length; j += 1) {
+          if (templates[j].enabled) {
+            chosen = templates[j];
+            break;
+          }
+        }
+      }
+      if (!chosen) { chosen = templates[0]; }
+      return apiJson("/api/templates/run", "POST", { id: chosen.id }).then(function (res) {
+        toast("已立即运行模板：" + (chosen.name || chosen.id) + (res && res.task_id ? "（任务 " + String(res.task_id).slice(0, 8) + "）" : ""));
+        loadTaskOverview();
+        if (state.activeId) {
+          loadSessionTasks(state.activeId);
+          loadMessages(state.activeId).catch(function () {});
+        }
+        return res;
+      });
+    }).catch(function (err) {
+      toast("运行模板失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function stopAnyActiveTask() {
+    var tid = "";
+    if (state.task && isTaskActive(state.task.status)) {
+      tid = state.task.id;
+    }
+    if (!tid && state.computer.tasks) {
+      for (var i = 0; i < state.computer.tasks.length; i += 1) {
+        if (isTaskActive(state.computer.tasks[i].status)) {
+          tid = state.computer.tasks[i].id;
+          break;
+        }
+      }
+    }
+    if (!tid && state.overviewTasks) {
+      for (var j = 0; j < state.overviewTasks.length; j += 1) {
+        if (isTaskActive(state.overviewTasks[j].status)) {
+          tid = state.overviewTasks[j].id;
+          break;
+        }
+      }
+    }
+    if (!tid) {
+      toast("当前没有可停止的任务");
+      return;
+    }
+    apiJson("/api/tasks/" + encodeURIComponent(tid) + "/stop", "POST", {}).then(function (data) {
+      toast("已停止当前任务");
+      if (state.task && state.task.id === tid && data && data.task) {
+        state.task = data.task;
+        renderTask();
+      }
+      refreshAfterTaskAction(tid);
+    }).catch(function (err) {
+      toast("停止失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function executePaletteAction(actionId) {
+    closeCommandPalette();
+    if (!actionId) { return; }
+    if (actionId === "new_session") {
+      newSessionBtn.click();
+      return;
+    }
+    if (actionId === "toggle_split") {
+      setSplitEnabled(!state.split.enabled);
+      return;
+    }
+    if (actionId === "toggle_design") {
+      if (!viewVisibleSomewhere("browser")) {
+        if (state.split.enabled) {
+          splitSetView("left", "browser");
+        } else {
+          setView("browser");
+        }
+      }
+      browserSetDesignMode(!state.browser.designMode);
+      toast(state.browser.designMode ? "已打开设计模式" : "已退出设计模式");
+      return;
+    }
+    if (actionId === "toggle_autoscroll") {
+      toggleAutoScroll();
+      return;
+    }
+    if (actionId === "run_template") {
+      runCurrentTemplateFromPalette();
+      return;
+    }
+    if (actionId === "stop_task") {
+      stopAnyActiveTask();
+      return;
+    }
+    if (actionId === "voice_input") {
+      toggleVoiceInput();
+      return;
+    }
+    if (actionId === "show_shortcuts") {
+      openShortcutsModal();
+      return;
+    }
+    if (actionId.indexOf("switch_tab:") === 0) {
+      switchMainTab(actionId.slice("switch_tab:".length));
+    }
+  }
+
+  function switchMainTab(view) {
+    if (!isSplitView(view) && view !== "sessions" && view !== "task") {
+      return;
+    }
+    if (state.split.enabled && workspace.classList.contains("is-split") && isSplitView(view)) {
+      splitSetView("left", view);
+      state.view = view;
+      workspace.dataset.view = view;
+      var tabs = tabbar.querySelectorAll(".tab-btn");
+      for (var i = 0; i < tabs.length; i += 1) {
+        var active = tabs[i].dataset.view === view;
+        tabs[i].classList.toggle("is-active", active);
+        tabs[i].setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      return;
+    }
+    setView(view);
+  }
+
+  function toggleAutoScroll() {
+    state.autoScroll = !state.autoScroll;
+    saveAutoScrollPref();
+    if (state.autoScroll) {
+      feedScroll.scrollTop = feedScroll.scrollHeight;
+      toast("已开启自动滚动");
+    } else {
+      toast("已关闭自动滚动");
+    }
+  }
+
+  function handleEscape() {
+    if (commandPaletteModal && !commandPaletteModal.hidden) {
+      closeCommandPalette();
+      return true;
+    }
+    if (shortcutsModal && !shortcutsModal.hidden) {
+      closeShortcutsModal();
+      return true;
+    }
+    if (dangerConfirmModal && !dangerConfirmModal.hidden) {
+      dangerAction(false);
+      return true;
+    }
+    if (rawModal && !rawModal.hidden) {
+      closeRawViewer();
+      return true;
+    }
+    if (mapReportModal && !mapReportModal.hidden) {
+      mapReportModal.hidden = true;
+      return true;
+    }
+    if (state.browser.designMode) {
+      browserExitDesignMode();
+      return true;
+    }
+    return false;
+  }
+
+  function desktopShortcutKeydown(event) {
+    var key = event.key || "";
+    var lower = key.toLowerCase();
+    var mod = event.ctrlKey || event.metaKey;
+    var target = event.target || {};
+    var tag = String(target.tagName || "").toUpperCase();
+    var editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable === true;
+
+    if (mod && !event.shiftKey && !event.altKey && lower === "k") {
+      event.preventDefault();
+      openCommandPalette();
+      return;
+    }
+    if (mod && key === "Enter") {
+      if (state.palette.open) {
+        return;
+      }
+      if (target === messageInput || (composer && composer.contains && composer.contains(target))) {
+        event.preventDefault();
+        sendMessage();
+        return;
+      }
+    }
+    if (mod && event.shiftKey && !event.altKey && lower === "s") {
+      event.preventDefault();
+      toggleAutoScroll();
+      return;
+    }
+    if (mod && (key === "\\" || event.code === "Backslash")) {
+      event.preventDefault();
+      setSplitEnabled(!state.split.enabled);
+      return;
+    }
+    if (mod && !event.shiftKey && !event.altKey && /^[1-9]$/.test(key)) {
+      if (editable) {
+        return;
+      }
+      var def = MAIN_TAB_DEFS[Number(key) - 1];
+      if (def) {
+        event.preventDefault();
+        switchMainTab(def.view);
+      }
+      return;
+    }
+    if (key === "Escape") {
+      if (handleEscape()) {
+        event.preventDefault();
+      }
+    }
+  }
+
+  // ---------- 语音输入 ----------
+
+  function getSpeechRecognitionCtor() {
+    if (typeof window === "undefined") { return null; }
+    return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  }
+
+  function updateVoiceMicButton() {
+    if (!voiceMicBtn) { return; }
+    var listening = !!state.speech.mode;
+    voiceMicBtn.disabled = !!state.speech.busy;
+    voiceMicBtn.classList.toggle("is-listening", listening);
+    voiceMicBtn.setAttribute("aria-pressed", listening ? "true" : "false");
+    if (listening) {
+      voiceMicBtn.textContent = "正在听…";
+    } else if (state.speech.busy) {
+      voiceMicBtn.textContent = "识别中…";
+    } else {
+      voiceMicBtn.textContent = "语音";
+    }
+  }
+
+  function showVoiceMessage(text) {
+    if (!voiceMessage) { return; }
+    var msg = String(text || "");
+    voiceMessage.textContent = msg;
+    voiceMessage.hidden = !msg;
+  }
+
+  function insertVoiceText(text) {
+    var value = String(text || "").trim();
+    if (!value) { return; }
+    var current = messageInput.value || "";
+    if (current && !/\s$/.test(current)) {
+      current += " ";
+    }
+    messageInput.value = current + value;
+    messageInput.dispatchEvent(new Event("input"));
+    messageInput.focus();
+    try {
+      messageInput.setSelectionRange(messageInput.value.length, messageInput.value.length);
+    } catch (e) {
+      /* 某些浏览器不支持，忽略 */
+    }
+  }
+
+  function cleanupSpeechStream() {
+    var stream = state.speech.stream;
+    state.speech.stream = null;
+    if (stream && typeof stream.getTracks === "function") {
+      try {
+        var tracks = stream.getTracks();
+        for (var i = 0; i < tracks.length; i += 1) {
+          tracks[i].stop();
+        }
+      } catch (e) {
+        /* 忽略清理错误 */
+      }
+    }
+  }
+
+  function stopSpeechAll() {
+    var sp = state.speech;
+    if (sp.recognition) {
+      var rec = sp.recognition;
+      sp.recognition = null;
+      try {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        rec.stop();
+      } catch (e) {
+        /* 忽略 */
+      }
+    }
+    if (sp.recorder) {
+      var recorder = sp.recorder;
+      sp.abortRecorder = true;
+      sp.recorder = null;
+      try {
+        if (recorder.state !== "inactive") {
+          recorder.stop();
+        }
+      } catch (e) {
+        /* 忽略 */
+      }
+    }
+    cleanupSpeechStream();
+    sp.mode = "";
+    sp.chunks = [];
+    updateVoiceMicButton();
+  }
+
+  function startBrowserSpeech(RecCtor) {
+    var sp = state.speech;
+    try {
+      var rec = new RecCtor();
+      rec.lang = "zh-CN";
+      rec.interimResults = false;
+      rec.continuous = false;
+      rec.onresult = function (event) {
+        var text = "";
+        for (var i = event.resultIndex || 0; i < event.results.length; i += 1) {
+          var piece = event.results[i] && event.results[i][0] ? event.results[i][0].transcript : "";
+          text += piece || "";
+        }
+        text = text.trim();
+        if (text) {
+          insertVoiceText(text);
+          toast("语音输入完成，内容已放进输入框");
+        }
+      };
+      rec.onerror = function (ev) {
+        var code = ev && ev.error ? ev.error : "";
+        var msg = code === "not-allowed" || code === "service-not-allowed"
+          ? "麦克风权限被拒绝，请在浏览器里允许使用麦克风"
+          : "语音识别失败，请再试一次";
+        showVoiceMessage(msg);
+        toast(msg);
+        if (sp.recognition === rec) {
+          sp.recognition = null;
+          sp.mode = "";
+          updateVoiceMicButton();
+        }
+      };
+      rec.onend = function () {
+        if (sp.recognition === rec) {
+          sp.recognition = null;
+          sp.mode = "";
+          updateVoiceMicButton();
+        }
+      };
+      sp.mode = "browser";
+      sp.recognition = rec;
+      updateVoiceMicButton();
+      rec.start();
+    } catch (err) {
+      sp.mode = "";
+      sp.recognition = null;
+      updateVoiceMicButton();
+      var msg = "语音识别启动失败：" + (err && err.message ? err.message : "未知错误");
+      showVoiceMessage(msg);
+      toast(msg);
+    }
+  }
+
+  function transcribeVoiceBlob(blob) {
+    var sp = state.speech;
+    sp.busy = true;
+    updateVoiceMicButton();
+    var reader = new FileReader();
+    reader.onload = function () {
+      var result = String(reader.result || "");
+      var comma = result.indexOf(",");
+      var b64 = comma >= 0 ? result.slice(comma + 1) : result;
+      apiJson("/api/voice/transcribe", "POST", {
+        audio_base64: b64,
+        filename: "voice.webm"
+      }).then(function (data) {
+        sp.busy = false;
+        updateVoiceMicButton();
+        if (data && data.ok && data.text) {
+          insertVoiceText(String(data.text));
+          showVoiceMessage("");
+          toast("语音输入完成，内容已放进输入框");
+        } else {
+          var msg = (data && data.message) || "没有识别出文字，请再试一次";
+          showVoiceMessage(msg);
+          toast(msg);
+        }
+      }, function (err) {
+        sp.busy = false;
+        updateVoiceMicButton();
+        var msg = err && err.message ? err.message : "语音转写失败";
+        showVoiceMessage(msg);
+        toast(msg);
+      });
+    };
+    reader.onerror = function () {
+      sp.busy = false;
+      updateVoiceMicButton();
+      showVoiceMessage("读取录音失败，请再试一次");
+    };
+    reader.readAsDataURL(blob);
+  }
+
+  function startVoiceRecorder() {
+    var sp = state.speech;
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function" ||
+        typeof MediaRecorder === "undefined") {
+      var noMsg = "当前浏览器不支持录音，请用输入法里的语音输入";
+      showVoiceMessage(noMsg);
+      toast(noMsg);
+      return;
+    }
+    showVoiceMessage("");
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      sp.stream = stream;
+      sp.chunks = [];
+      sp.abortRecorder = false;
+      var options = {};
+      try {
+        if (typeof MediaRecorder.isTypeSupported === "function" &&
+            MediaRecorder.isTypeSupported("audio/webm")) {
+          options.mimeType = "audio/webm";
+        }
+      } catch (e) {
+        /* 忽略 */
+      }
+      var recorder = null;
+      try {
+        recorder = options.mimeType ? new MediaRecorder(stream, options) : new MediaRecorder(stream);
+      } catch (e) {
+        recorder = null;
+      }
+      if (!recorder) {
+        cleanupSpeechStream();
+        showVoiceMessage("当前浏览器不支持录音");
+        return;
+      }
+      sp.recorder = recorder;
+      recorder.ondataavailable = function (ev) {
+        if (ev.data && ev.data.size) {
+          sp.chunks.push(ev.data);
+        }
+      };
+      recorder.onstop = function () {
+        var chunks = sp.chunks.slice();
+        var mime = recorder.mimeType || "audio/webm";
+        var aborted = sp.abortRecorder;
+        sp.recorder = null;
+        sp.abortRecorder = false;
+        sp.chunks = [];
+        sp.mode = "";
+        cleanupSpeechStream();
+        updateVoiceMicButton();
+        if (aborted) {
+          return;
+        }
+        var blob = new Blob(chunks, { type: mime });
+        if (!blob.size) {
+          showVoiceMessage("没有录到声音，请再试一次");
+          return;
+        }
+        if (blob.size > 10 * 1024 * 1024) {
+          showVoiceMessage("录音太大，最大 10MB");
+          return;
+        }
+        transcribeVoiceBlob(blob);
+      };
+      recorder.onerror = function () {
+        sp.abortRecorder = true;
+        stopSpeechAll();
+        var msg = "录音失败，请检查麦克风权限";
+        showVoiceMessage(msg);
+        toast(msg);
+      };
+      sp.mode = "recorder";
+      updateVoiceMicButton();
+      recorder.start();
+    }).catch(function (err) {
+      sp.mode = "";
+      updateVoiceMicButton();
+      var msg = err && err.name === "NotAllowedError"
+        ? "麦克风权限被拒绝，请在系统或浏览器里允许使用麦克风"
+        : ("无法打开麦克风：" + (err && err.message ? err.message : "未知错误"));
+      showVoiceMessage(msg);
+      toast(msg);
+    });
+  }
+
+  function stopVoiceInput() {
+    var sp = state.speech;
+    if (sp.mode === "browser") {
+      stopSpeechAll();
+      return;
+    }
+    if (sp.mode === "recorder" && sp.recorder) {
+      sp.mode = "";
+      updateVoiceMicButton();
+      try {
+        sp.recorder.stop();
+      } catch (e) {
+        stopSpeechAll();
+      }
+      return;
+    }
+    stopSpeechAll();
+  }
+
+  function toggleVoiceInput() {
+    var sp = state.speech;
+    if (sp.mode) {
+      stopVoiceInput();
+      return;
+    }
+    if (sp.busy) {
+      toast("正在识别语音，请稍等");
+      return;
+    }
+    showVoiceMessage("");
+    var RecCtor = getSpeechRecognitionCtor();
+    if (RecCtor) {
+      startBrowserSpeech(RecCtor);
+    } else {
+      startVoiceRecorder();
+    }
+  }
+
+  // ---------- 手机（安卓模拟器） ----------
+
+  function viewVisibleSomewhere(view) {
+    if (state.split.enabled && workspace.classList.contains("is-split")) {
+      return state.split.left === view || state.split.right === view;
+    }
+    return state.view === view;
+  }
+
+  function phoneOnShow() {
+    if (!panelPhone) { return; }
+    renderPhonePage();
+    if (!state.phone.devices.length && !state.phone.loadingDevices) {
+      loadPhoneDevices();
+    } else {
+      state.phone.lastAt = 0;
+      phonePollTick();
+    }
+  }
+
+  function renderPhonePage() {
+    if (phoneStatus) {
+      if (state.phone.loadingDevices) {
+        phoneStatus.textContent = "正在检测 adb…";
+      } else if (!state.phone.ok) {
+        phoneStatus.textContent = state.phone.message || "没找到 adb，请装 Android 平台工具（platform-tools）并把路径填到设置里";
+      } else {
+        phoneStatus.textContent = state.phone.message || ("找到 " + state.phone.devices.length + " 台设备");
+      }
+    }
+    if (phoneDeviceSelect) {
+      phoneDeviceSelect.textContent = "";
+      var placeholder = makeEl("option", "", state.phone.devices.length ? "请选择设备" : "（还没有设备）");
+      placeholder.value = "";
+      phoneDeviceSelect.appendChild(placeholder);
+      for (var i = 0; i < state.phone.devices.length; i += 1) {
+        var dev = state.phone.devices[i];
+        var opt = makeEl("option", "", dev.serial + " · " + (dev.status_label || dev.state || "未知"));
+        opt.value = dev.serial;
+        phoneDeviceSelect.appendChild(opt);
+      }
+      phoneDeviceSelect.value = state.phone.serial || "";
+      phoneDeviceSelect.disabled = !state.phone.devices.length;
+    }
+    if (phoneEmulators) {
+      if (!state.phone.ok) {
+        phoneEmulators.textContent = "可用模拟器：找到 adb 后再检测";
+      } else if (state.phone.emulators && state.phone.emulators.length) {
+        phoneEmulators.textContent = "可用模拟器：" + state.phone.emulators.join("、");
+      } else {
+        phoneEmulators.textContent = "可用模拟器：无（装了 emulator 才会列出）";
+      }
+    }
+    if (phonePauseBtn) {
+      phonePauseBtn.textContent = state.phone.paused ? "继续画面" : "暂停画面";
+      phonePauseBtn.setAttribute("aria-pressed", state.phone.paused ? "true" : "false");
+    }
+    var hasSerial = !!state.phone.serial;
+    var keyBtns = [phoneKeyBackBtn, phoneKeyHomeBtn, phoneKeyAppSwitchBtn];
+    for (var k = 0; k < keyBtns.length; k += 1) {
+      if (keyBtns[k]) {
+        keyBtns[k].disabled = !hasSerial;
+      }
+    }
+    if (phoneScreenEmpty) {
+      if (!hasSerial) {
+        phoneScreenEmpty.hidden = false;
+        phoneScreenEmpty.textContent = state.phone.ok
+          ? "没有可用设备，请先启动安卓模拟器或连接手机。"
+          : (state.phone.message || "没找到 adb，请装 Android 平台工具（platform-tools）并把路径填到设置里");
+      } else if (!state.phone.screenUrl) {
+        phoneScreenEmpty.hidden = false;
+        phoneScreenEmpty.textContent = state.phone.lastError || "正在加载画面…点画面就是点手机。";
+      } else {
+        phoneScreenEmpty.hidden = true;
+      }
+    }
+    if (phoneScreenImg) {
+      phoneScreenImg.hidden = !hasSerial || !state.phone.screenUrl;
+    }
+  }
+
+  function loadPhoneDevices() {
+    if (state.phone.loadingDevices) {
+      return Promise.resolve();
+    }
+    state.phone.loadingDevices = true;
+    renderPhonePage();
+    return api("/api/android/devices").then(function (data) {
+      state.phone.loadingDevices = false;
+      state.phone.ok = !!(data && data.ok);
+      state.phone.message = (data && data.message) || "";
+      state.phone.adbPath = (data && data.adb_path) || "";
+      state.phone.devices = data && Array.isArray(data.devices) ? data.devices : [];
+      state.phone.emulators = data && Array.isArray(data.emulators)
+        ? data.emulators
+        : (data && Array.isArray(data.avds) ? data.avds : []);
+      if (state.phone.ok) {
+        var found = false;
+        for (var i = 0; i < state.phone.devices.length; i += 1) {
+          if (state.phone.devices[i].serial === state.phone.serial) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          state.phone.serial = state.phone.devices.length ? state.phone.devices[0].serial : "";
+        }
+      } else {
+        state.phone.serial = "";
+        state.phone.screenUrl = "";
+      }
+      renderPhonePage();
+      if (state.phone.serial) {
+        state.phone.lastAt = 0;
+        refreshPhoneScreen();
+      }
+    }).catch(function (err) {
+      state.phone.loadingDevices = false;
+      state.phone.ok = false;
+      state.phone.message = "加载安卓设备失败：" + (err && err.message ? err.message : "网络错误");
+      state.phone.devices = [];
+      state.phone.emulators = [];
+      state.phone.serial = "";
+      renderPhonePage();
+    });
+  }
+
+  function refreshPhoneScreen() {
+    var ph = state.phone;
+    if (!ph.serial || ph.busy) {
+      return;
+    }
+    var serial = ph.serial;
+    ph.busy = true;
+    ph.lastAt = Date.now();
+    if (typeof window.fetch !== "function") {
+      ph.busy = false;
+      return;
+    }
+    window.fetch("/api/android/screen?serial=" + encodeURIComponent(serial), { cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) {
+          return res.text().then(function (text) {
+            var data = {};
+            try { data = JSON.parse(text); } catch (e) { data = {}; }
+            throw new Error((data && data.error) || ("截屏失败（" + res.status + "）"));
+          });
+        }
+        return res.blob();
+      })
+      .then(function (blob) {
+        ph.busy = false;
+        if (ph.serial !== serial) {
+          return;
+        }
+        var url = URL.createObjectURL(blob);
+        if (ph.screenUrl) {
+          try { URL.revokeObjectURL(ph.screenUrl); } catch (e) { /* 忽略 */ }
+        }
+        ph.screenUrl = url;
+        ph.lastError = "";
+        if (phoneScreenImg) {
+          phoneScreenImg.hidden = false;
+          phoneScreenImg.src = url;
+        }
+        if (phoneScreenEmpty) {
+          phoneScreenEmpty.hidden = true;
+        }
+      })
+      .catch(function (err) {
+        ph.busy = false;
+        if (ph.serial !== serial) {
+          return;
+        }
+        ph.lastError = err && err.message ? err.message : "截屏失败";
+        renderPhonePage();
+      });
+  }
+
+  function phonePollTick() {
+    var ph = state.phone;
+    if (!viewVisibleSomewhere("phone")) {
+      return;
+    }
+    if (ph.paused || !ph.serial || ph.busy) {
+      return;
+    }
+    if (Date.now() - ph.lastAt < 900) {
+      return;
+    }
+    refreshPhoneScreen();
+  }
+
+  function phoneSendKey(keyName) {
+    if (!state.phone.serial) {
+      toast("请先选择安卓设备");
+      return;
+    }
+    apiJson("/api/android/key", "POST", {
+      serial: state.phone.serial,
+      key: keyName
+    }).then(function (data) {
+      toast((data && data.message) || "已发送按键");
+      state.phone.lastAt = 0;
+    }).catch(function (err) {
+      toast("发送按键失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function phoneScreenClick(event) {
+    if (!state.phone.serial || !phoneScreenImg) {
+      return;
+    }
+    if (!phoneScreenImg.naturalWidth || !phoneScreenImg.naturalHeight) {
+      return;
+    }
+    var rect = phoneScreenImg.getBoundingClientRect();
+    if (!rect.width || !rect.height) {
+      return;
+    }
+    var x = Math.round((event.clientX - rect.left) * phoneScreenImg.naturalWidth / rect.width);
+    var y = Math.round((event.clientY - rect.top) * phoneScreenImg.naturalHeight / rect.height);
+    if (x < 0 || y < 0 || x >= phoneScreenImg.naturalWidth || y >= phoneScreenImg.naturalHeight) {
+      return;
+    }
+    apiJson("/api/android/tap", "POST", {
+      serial: state.phone.serial,
+      x: x,
+      y: y
+    }).then(function (data) {
+      toast((data && data.message) || ("已点击 (" + x + ", " + y + ")"));
+      state.phone.lastAt = 0;
+    }).catch(function (err) {
+      toast("点击失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  // ---------- 电脑操作与高危命令确认 ----------
+
+  function computerOnShow() {
+    if (!panelComputer) { return; }
+    renderComputerPage();
+    loadComputerStatus();
+  }
+
+  function computerPollTick() {
+    if (!viewVisibleSomewhere("computer") || state.computer.loading) {
+      return;
+    }
+    if (Date.now() - state.computer.lastAt < 900) {
+      return;
+    }
+    loadComputerStatus(true);
+  }
+
+  function loadComputerStatus(silent, taskId) {
+    var comp = state.computer;
+    if (comp.loading) {
+      return Promise.resolve();
+    }
+    comp.loading = true;
+    comp.lastAt = Date.now();
+    var tid = taskId !== undefined ? taskId : comp.selectedId;
+    var url = "/api/computer/status" + (tid ? "?task_id=" + encodeURIComponent(tid) : "");
+    return api(url).then(function (data) {
+      comp.loading = false;
+      comp.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      comp.confirmEnabled = data.confirm_enabled !== false;
+      comp.patterns = Array.isArray(data.dangerous_patterns) ? data.dangerous_patterns : [];
+      comp.pendingConfirm = data.pending_confirm || null;
+      if (data.task && data.task.id) {
+        comp.selectedId = data.task.id;
+        comp.steps = Array.isArray(data.task.steps) ? data.task.steps : [];
+      } else if (data.steps) {
+        comp.steps = Array.isArray(data.steps) ? data.steps : [];
+      } else {
+        comp.steps = [];
+      }
+      if (computerHint && data.danger_confirm_hint) {
+        computerHint.textContent = data.danger_confirm_hint;
+      }
+      renderComputerPage();
+      var pc = comp.pendingConfirm;
+      if (pc && pc.task_id) {
+        showDangerConfirm(pc.task_id, pc.command || "", pc.title, pc.hint || pc.hint_text);
+      }
+    }).catch(function (err) {
+      comp.loading = false;
+      var msg = "加载电脑操作失败：" + (err && err.message ? err.message : "网络错误");
+      if (computerStatus) {
+        computerStatus.textContent = msg;
+      }
+      if (!silent) {
+        toast(msg);
+      }
+    });
+  }
+
+  function computerActiveTask() {
+    var comp = state.computer;
+    if (comp.selectedId) {
+      for (var i = 0; i < comp.tasks.length; i += 1) {
+        if (comp.tasks[i].id === comp.selectedId && isTaskActive(comp.tasks[i].status)) {
+          return comp.tasks[i];
+        }
+      }
+    }
+    for (var j = 0; j < comp.tasks.length; j += 1) {
+      if (isTaskActive(comp.tasks[j].status)) {
+        return comp.tasks[j];
+      }
+    }
+    if (state.task && isTaskActive(state.task.status)) {
+      return state.task;
+    }
+    return null;
+  }
+
+  function renderComputerPage() {
+    if (!panelComputer) { return; }
+    var comp = state.computer;
+    comp.confirmEnabled = comp.confirmEnabled !== false;
+    if (computerConfirmToggle) {
+      computerConfirmToggle.checked = comp.confirmEnabled;
+    }
+    var waitingCount = 0;
+    for (var w = 0; w < comp.tasks.length; w += 1) {
+      if (comp.tasks[w].status === "waiting_confirm") {
+        waitingCount += 1;
+      }
+    }
+    if (computerStatus) {
+      computerStatus.textContent = "高危确认：" + (comp.confirmEnabled ? "已开启" : "已关闭") +
+        " · 最近任务 " + comp.tasks.length + " 个" +
+        (waitingCount ? " · 等待确认 " + waitingCount + " 个" : "");
+    }
+    if (computerTaskList) {
+      computerTaskList.textContent = "";
+      if (!comp.tasks.length) {
+        computerTaskList.appendChild(makeEl("div", "computer-empty", "还没有任务"));
+      } else {
+        for (var i = 0; i < comp.tasks.length; i += 1) {
+          var t = comp.tasks[i];
+          var btn = makeEl("button", "computer-task-item" + (t.id === comp.selectedId ? " is-selected" : ""));
+          btn.type = "button";
+          btn.dataset.taskId = t.id;
+          btn.appendChild(makeEl("span", "computer-task-title", t.title || t.prompt || "未命名任务"));
+          btn.appendChild(makeEl("span", "computer-task-status", t.status_label || taskStatusText(t.status)));
+          computerTaskList.appendChild(btn);
+        }
+      }
+    }
+    if (computerSelectedTask) {
+      var selected = null;
+      for (var s = 0; s < comp.tasks.length; s += 1) {
+        if (comp.tasks[s].id === comp.selectedId) {
+          selected = comp.tasks[s];
+          break;
+        }
+      }
+      if (!selected && comp.tasks.length) {
+        selected = comp.tasks[0];
+      }
+      if (selected) {
+        computerSelectedTask.textContent = (selected.title || selected.prompt || "未命名任务") +
+          " · " + (selected.status_label || taskStatusText(selected.status));
+      } else {
+        computerSelectedTask.textContent = "暂无任务";
+      }
+    }
+    if (computerSteps) {
+      computerSteps.textContent = "";
+      if (!comp.steps.length) {
+        computerSteps.appendChild(makeEl("li", "computer-step-empty", "这个任务还没有执行步骤"));
+      } else {
+        for (var k = 0; k < comp.steps.length; k += 1) {
+          var step = comp.steps[k];
+          var li = makeEl("li", "computer-step");
+          var head = makeEl("div", "computer-step-head");
+          head.appendChild(makeEl("span", "computer-step-time", step.time || ""));
+          head.appendChild(makeEl("span", "computer-step-action", step.action || "步骤"));
+          head.appendChild(makeEl("span", "computer-step-status " + (step.status === "waiting" ? "is-waiting" : ""), step.status_label || step.status || ""));
+          li.appendChild(head);
+          if (step.command) {
+            li.appendChild(makeEl("div", "computer-step-command", String(step.command)));
+          }
+          if (step.output) {
+            li.appendChild(makeEl("div", "computer-step-output", String(step.output).slice(0, 300)));
+          }
+          computerSteps.appendChild(li);
+        }
+      }
+    }
+    if (computerStopBtn) {
+      computerStopBtn.disabled = !computerActiveTask();
+    }
+  }
+
+  function refreshAfterTaskAction(tid) {
+    loadTaskOverview();
+    if (state.activeId) {
+      loadMessages(state.activeId).catch(function () {});
+    }
+    if (tid) {
+      refreshTask(tid);
+    }
+    if (viewVisibleSomewhere("computer")) {
+      loadComputerStatus(true);
+    }
+  }
+
+  function showDangerConfirm(taskId, command, title, hint) {
+    // taskId 由服务端状态给出；命令原文不截断，整段放进确认框
+    if (!dangerConfirmModal || !taskId) {
+      return;
+    }
+    if (!dangerConfirmModal.hidden && state.danger.taskId === taskId) {
+      if (command) {
+        dangerConfirmCommand.textContent = String(command);
+      }
+      return;
+    }
+    state.danger.taskId = taskId;
+    state.danger.command = String(command || "");
+    state.danger.busy = false;
+    if (dangerConfirmTitle) {
+      dangerConfirmTitle.textContent = title || "高危命令确认";
+    }
+    if (dangerConfirmHint) {
+      dangerConfirmHint.textContent = hint || "这个任务包含可能破坏文件或系统的命令，确认后才会真正执行。";
+    }
+    if (dangerConfirmCommand) {
+      dangerConfirmCommand.textContent = String(command || "");
+    }
+    if (dangerConfirmOkBtn) {
+      dangerConfirmOkBtn.disabled = false;
+    }
+    if (dangerConfirmCancelBtn) {
+      dangerConfirmCancelBtn.disabled = false;
+    }
+    dangerConfirmModal.hidden = false;
+  }
+
+  function hideDangerModal() {
+    if (dangerConfirmModal) {
+      dangerConfirmModal.hidden = true;
+    }
+    state.danger.taskId = "";
+    state.danger.command = "";
+    state.danger.busy = false;
+  }
+
+  function checkDangerFromTask(task) {
+    if (!task) {
+      return;
+    }
+    var meta = task.meta && typeof task.meta === "object" ? task.meta : {};
+    var pending = meta.pending_confirm && typeof meta.pending_confirm === "object" ? meta.pending_confirm : null;
+    if (task.status === "waiting_confirm") {
+      var command = pending && pending.command ? pending.command : (task.prompt || "");
+      showDangerConfirm(
+        task.id,
+        command,
+        pending ? pending.title : "",
+        pending ? pending.hint : ""
+      );
+    } else if (dangerConfirmModal && !dangerConfirmModal.hidden && state.danger.taskId === task.id) {
+      hideDangerModal();
+    }
+  }
+
+  function checkDangerFromOverview() {
+    var tasks = state.overviewTasks || [];
+    for (var i = 0; i < tasks.length; i += 1) {
+      var t = tasks[i];
+      if (t && t.status === "waiting_confirm") {
+        var meta = t.meta && typeof t.meta === "object" ? t.meta : {};
+        var pending = meta.pending_confirm && typeof meta.pending_confirm === "object" ? meta.pending_confirm : null;
+        showDangerConfirm(
+          t.id,
+          pending && pending.command ? pending.command : (t.prompt || ""),
+          pending ? pending.title : "",
+          pending ? pending.hint : ""
+        );
+        return;
+      }
+    }
+  }
+
+  function dangerAction(ok) {
+    if (!state.danger.taskId || state.danger.busy) {
+      return;
+    }
+    var tid = state.danger.taskId;
+    state.danger.busy = true;
+    if (dangerConfirmOkBtn) { dangerConfirmOkBtn.disabled = true; }
+    if (dangerConfirmCancelBtn) { dangerConfirmCancelBtn.disabled = true; }
+    apiJson("/api/tasks/" + encodeURIComponent(tid) + (ok ? "/confirm" : "/reject"), "POST", {})
+      .then(function (data) {
+        hideDangerModal();
+        toast(ok ? "已确认执行" : "已取消高危命令");
+        if (data && data.task && state.task && state.task.id === tid) {
+          state.task = data.task;
+          renderTask();
+        }
+        refreshAfterTaskAction(tid);
+      })
+      .catch(function (err) {
+        state.danger.busy = false;
+        if (dangerConfirmOkBtn) { dangerConfirmOkBtn.disabled = false; }
+        if (dangerConfirmCancelBtn) { dangerConfirmCancelBtn.disabled = false; }
+        toast((ok ? "确认失败：" : "取消失败：") + (err && err.message ? err.message : "网络错误"));
+        refreshAfterTaskAction(tid);
+      });
+  }
+
+  function stopComputerTask() {
+    var active = computerActiveTask();
+    if (!active) {
+      toast("当前没有可停止的任务");
+      return;
+    }
+    apiJson("/api/tasks/" + encodeURIComponent(active.id) + "/stop", "POST", {}).then(function (data) {
+      toast("已停止当前任务");
+      if (state.task && state.task.id === active.id && data && data.task) {
+        state.task = data.task;
+        renderTask();
+      }
+      refreshAfterTaskAction(active.id);
+    }).catch(function (err) {
+      toast("停止失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function desktop2BindEvents() {
+    if (splitToggleBtn) {
+      splitToggleBtn.addEventListener("click", function () {
+        setSplitEnabled(!state.split.enabled);
+      });
+    }
+    if (shortcutsBtn) {
+      shortcutsBtn.addEventListener("click", openShortcutsModal);
+    }
+    if (shortcutsCloseBtn) {
+      shortcutsCloseBtn.addEventListener("click", closeShortcutsModal);
+    }
+    if (shortcutsModal) {
+      shortcutsModal.addEventListener("click", function (event) {
+        if (event.target === shortcutsModal) {
+          closeShortcutsModal();
+        }
+      });
+    }
+    if (commandPaletteModal) {
+      commandPaletteModal.addEventListener("click", function (event) {
+        if (event.target === commandPaletteModal) {
+          closeCommandPalette();
+        }
+      });
+    }
+    if (commandPaletteInput) {
+      commandPaletteInput.addEventListener("input", function () {
+        state.palette.activeIndex = 0;
+        renderPalette(commandPaletteInput.value);
+      });
+      commandPaletteInput.addEventListener("keydown", function (event) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          if (state.palette.items.length) {
+            state.palette.activeIndex = (state.palette.activeIndex + 1) % state.palette.items.length;
+            renderPalette(commandPaletteInput.value);
+          }
+        } else if (event.key === "ArrowUp") {
+          event.preventDefault();
+          if (state.palette.items.length) {
+            state.palette.activeIndex = (state.palette.activeIndex - 1 + state.palette.items.length) % state.palette.items.length;
+            renderPalette(commandPaletteInput.value);
+          }
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          var item = state.palette.items[state.palette.activeIndex];
+          if (item) {
+            executePaletteAction(item.id);
+          }
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeCommandPalette();
+        }
+      });
+    }
+    if (commandPaletteList) {
+      commandPaletteList.addEventListener("click", function (event) {
+        var btn = event.target.closest("[data-palette-id]");
+        if (btn) {
+          executePaletteAction(btn.dataset.paletteId);
+        }
+      });
+    }
+    if (splitTabsLeft) {
+      splitTabsLeft.addEventListener("click", function (event) {
+        var btn = event.target.closest(".split-tab");
+        if (btn) {
+          splitSetView("left", btn.dataset.view);
+        }
+      });
+    }
+    if (splitTabsRight) {
+      splitTabsRight.addEventListener("click", function (event) {
+        var btn = event.target.closest(".split-tab");
+        if (btn) {
+          splitSetView("right", btn.dataset.view);
+        }
+      });
+    }
+    if (splitDivider) {
+      splitDivider.addEventListener("pointerdown", splitDividerDown);
+    }
+    if (voiceMicBtn) {
+      voiceMicBtn.addEventListener("click", toggleVoiceInput);
+    }
+    if (phoneOpenBtn) {
+      phoneOpenBtn.addEventListener("click", function () {
+        if (state.view === "phone") {
+          setView("chat");
+        } else {
+          setView("phone");
+        }
+      });
+    }
+    if (phoneBackBtn) {
+      phoneBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (phoneRefreshBtn) {
+      phoneRefreshBtn.addEventListener("click", function () { loadPhoneDevices(); });
+    }
+    if (phoneDeviceSelect) {
+      phoneDeviceSelect.addEventListener("change", function () {
+        state.phone.serial = phoneDeviceSelect.value || "";
+        state.phone.screenUrl = "";
+        state.phone.lastError = "";
+        state.phone.lastAt = 0;
+        renderPhonePage();
+        if (state.phone.serial) {
+          refreshPhoneScreen();
+        }
+      });
+    }
+    if (phonePauseBtn) {
+      phonePauseBtn.addEventListener("click", function () {
+        state.phone.paused = !state.phone.paused;
+        if (!state.phone.paused) {
+          state.phone.lastAt = 0;
+        }
+        renderPhonePage();
+        phonePollTick();
+      });
+    }
+    if (phoneScreenImg) {
+      phoneScreenImg.addEventListener("click", phoneScreenClick);
+    }
+    if (phoneKeyBackBtn) {
+      phoneKeyBackBtn.addEventListener("click", function () { phoneSendKey("back"); });
+    }
+    if (phoneKeyHomeBtn) {
+      phoneKeyHomeBtn.addEventListener("click", function () { phoneSendKey("home"); });
+    }
+    if (phoneKeyAppSwitchBtn) {
+      phoneKeyAppSwitchBtn.addEventListener("click", function () { phoneSendKey("appswitch"); });
+    }
+    if (computerOpenBtn) {
+      computerOpenBtn.addEventListener("click", function () {
+        if (state.view === "computer") {
+          setView("chat");
+        } else {
+          setView("computer");
+        }
+      });
+    }
+    if (computerBackBtn) {
+      computerBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (computerRefreshBtn) {
+      computerRefreshBtn.addEventListener("click", function () { loadComputerStatus(false); });
+    }
+    if (computerStopBtn) {
+      computerStopBtn.addEventListener("click", stopComputerTask);
+    }
+    if (computerConfirmToggle) {
+      computerConfirmToggle.addEventListener("change", function () {
+        var wanted = !!computerConfirmToggle.checked;
+        apiJson("/api/computer/setting", "POST", { confirm_dangerous: wanted }).then(function (data) {
+          state.computer.confirmEnabled = !!(data && data.confirm_enabled);
+          computerConfirmToggle.checked = state.computer.confirmEnabled;
+          toast((data && data.message) || (state.computer.confirmEnabled ? "已开启高危命令确认" : "已关闭高危命令确认"));
+        }).catch(function (err) {
+          computerConfirmToggle.checked = !wanted;
+          toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      });
+    }
+    if (computerTaskList) {
+      computerTaskList.addEventListener("click", function (event) {
+        var btn = event.target.closest("[data-task-id]");
+        if (!btn) {
+          return;
+        }
+        state.computer.selectedId = btn.dataset.taskId || "";
+        state.computer.steps = [];
+        loadComputerStatus(false, state.computer.selectedId);
+      });
+    }
+    if (dangerConfirmOkBtn) {
+      dangerConfirmOkBtn.addEventListener("click", function () { dangerAction(true); });
+    }
+    if (dangerConfirmCancelBtn) {
+      dangerConfirmCancelBtn.addEventListener("click", function () { dangerAction(false); });
+    }
+    document.addEventListener("keydown", desktopShortcutKeydown);
+  }
+
   function setView(view) {
-    if (["sessions", "chat", "task", "files", "browser", "git", "map", "automation", "settings"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "files", "browser", "git", "map", "automation", "phone", "computer", "settings"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
     workspace.dataset.view = view;
+    if (state.split.enabled && workspace.classList.contains("is-split") && isSplitView(view) &&
+        state.split.left !== view && state.split.right !== view) {
+      state.split.left = view;
+      applySplitLayout();
+      saveSplitState();
+    }
     var tabs = tabbar.querySelectorAll(".tab-btn");
     for (var i = 0; i < tabs.length; i += 1) {
       var active = tabs[i].dataset.view === view;
@@ -5697,6 +7586,8 @@
     var onAutomation = view === "automation";
     var onFiles = view === "files";
     var onBrowser = view === "browser";
+    var onPhone = view === "phone";
+    var onComputer = view === "computer";
     if (filesOpenBtn) {
       filesOpenBtn.classList.toggle("is-active", onFiles);
       filesOpenBtn.setAttribute("aria-pressed", onFiles ? "true" : "false");
@@ -5708,6 +7599,14 @@
     if (automationOpenBtn) {
       automationOpenBtn.classList.toggle("is-active", onAutomation);
       automationOpenBtn.setAttribute("aria-pressed", onAutomation ? "true" : "false");
+    }
+    if (phoneOpenBtn) {
+      phoneOpenBtn.classList.toggle("is-active", onPhone);
+      phoneOpenBtn.setAttribute("aria-pressed", onPhone ? "true" : "false");
+    }
+    if (computerOpenBtn) {
+      computerOpenBtn.classList.toggle("is-active", onComputer);
+      computerOpenBtn.setAttribute("aria-pressed", onComputer ? "true" : "false");
     }
     gitOpenBtn.classList.toggle("is-active", onGit);
     gitOpenBtn.setAttribute("aria-pressed", onGit ? "true" : "false");
@@ -5766,6 +7665,12 @@
     }
     if (onBrowser) {
       syncBrowserControls();
+    }
+    if (onPhone) {
+      phoneOnShow();
+    }
+    if (onComputer) {
+      computerOnShow();
     }
   }
 
@@ -6381,12 +8286,20 @@
   }
 
   function boot() {
+    loadDesktopPrefs();
     renderAll();
     mapBindEvents();
     filesBindEvents();
     browserBindEvents();
     automationBindEvents();
+    desktop2BindEvents();
     setView("chat");
+    loadDesktopMeta();
+    if (state.split.enabled) {
+      applySplitLayout();
+    } else {
+      splitSyncButton();
+    }
     autoResize();
     checkHealth();
     loadVoiceSetting();
