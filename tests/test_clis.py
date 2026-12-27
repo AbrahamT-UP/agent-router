@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import os
@@ -42,6 +43,7 @@ class ClisTestBase(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def use_bin_only(self):

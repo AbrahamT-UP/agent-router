@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import os
 import shutil
 import sys
@@ -83,6 +84,7 @@ class VoiceHomeMixin:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = old
+        gc.collect()
         self.tmp.cleanup()
 
 

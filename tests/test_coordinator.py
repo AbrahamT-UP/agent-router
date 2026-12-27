@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import os
 import shutil
 import tempfile
@@ -76,6 +77,7 @@ class CoordinatorTest(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        gc.collect()
         self.tmp.cleanup()
 
     def run_group(self, text: str, model_fn, **kwargs) -> dict:

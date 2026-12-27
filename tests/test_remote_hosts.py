@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import http.client
+import gc
 import io
 import json
 import os
@@ -196,6 +197,7 @@ class _TempHomeMixin:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        gc.collect()
         self.tmp.cleanup()
 
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import http.client
+import gc
 import json
 import os
 import re
@@ -318,6 +319,7 @@ class GitHostAdapterTest(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        gc.collect()
         self.tmp.cleanup()
 
     def github_issue(self, number: int) -> dict:
@@ -819,6 +821,7 @@ class GitWebApiTest(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        gc.collect()
         self.tmp.cleanup()
 
     # ---------- 测试工具 ----------

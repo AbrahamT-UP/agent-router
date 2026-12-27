@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import gc
 import json
 import os
 import signal
@@ -48,6 +49,7 @@ class LifecycleTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     # ---- 1) 单实例 ----

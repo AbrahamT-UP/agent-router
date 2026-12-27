@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import gc
 import os
 import sys
 import tempfile
@@ -27,6 +28,7 @@ class LogsTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def test_default_dir_is_data_dir_logs(self):

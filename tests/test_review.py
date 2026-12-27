@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import http.client
+import gc
 import json
 import os
 import re
@@ -100,6 +101,7 @@ class ReviewTest(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        gc.collect()
         self.tmp.cleanup()
 
     # ---------- 测试工具 ----------

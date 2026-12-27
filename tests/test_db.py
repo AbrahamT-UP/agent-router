@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import gc
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ class DbTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
         os.environ.pop("AGENT_ROUTER_HOME", None)
+        gc.collect()
         self.tmp.cleanup()
 
     def test_tables_and_version(self):

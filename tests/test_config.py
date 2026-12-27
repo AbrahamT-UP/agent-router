@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import os
 import sys
 import tempfile
@@ -21,6 +22,7 @@ class ConfigTest(unittest.TestCase):
 
     def tearDown(self):
         os.environ.pop("AGENT_ROUTER_HOME", None)
+        gc.collect()
         self.tmp.cleanup()
 
     def test_first_load_creates_config_with_defaults(self):

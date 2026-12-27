@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import os
 import re
 import shlex
@@ -181,6 +182,7 @@ class MobileWebTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def _install_fake_claude(self):
@@ -696,6 +698,7 @@ class MigrationTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def test_migrate_v7_database_to_v8_keeps_data(self):
@@ -769,6 +772,7 @@ class NotificationsTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def _make_task(self, title: str, status: str, **fields) -> str:

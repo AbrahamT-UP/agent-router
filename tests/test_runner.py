@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import gc
 import sys
 import tempfile
 import textwrap
@@ -40,6 +41,7 @@ class RunnerTest(unittest.TestCase):
         self.fake.write_text(FAKE, encoding="utf-8")
 
     def tearDown(self):
+        gc.collect()
         self.tmp.cleanup()
 
     def test_resolve_cli(self):

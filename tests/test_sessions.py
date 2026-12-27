@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import os
 import shlex
@@ -70,6 +71,7 @@ class SessionsApiTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def _start_server(self):

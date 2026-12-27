@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import gc
 import json
 import os
 import re
@@ -315,6 +316,7 @@ class CompressStorageTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def test_original_lookup_and_stats(self):
@@ -492,6 +494,7 @@ class ShimTest(unittest.TestCase):
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        gc.collect()
         self.tmp.cleanup()
 
     def _env(self, task_id="t_shim"):
@@ -653,6 +656,7 @@ class CompressWebTest(unittest.TestCase):
                 os.environ.pop("AGENT_ROUTER_HOME", None)
             else:
                 os.environ["AGENT_ROUTER_HOME"] = self._old_home
+            gc.collect()
             self.tmp.cleanup()
 
     def request(self, method, path, payload=None):
@@ -814,6 +818,7 @@ class CompressIntegrationTest(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        gc.collect()
         self.tmp.cleanup()
 
     def wait_task(self, tid, timeout=15.0):

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import gc
 import os
 import shutil
 import subprocess
@@ -76,6 +77,7 @@ class ParallelTest(unittest.TestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+        gc.collect()
         self.tmp.cleanup()
 
     # ---------- 测试用目录 ----------

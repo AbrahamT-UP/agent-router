@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import os
@@ -165,6 +166,7 @@ class ProviderTestBase(unittest.TestCase):
             _restore_env(name, old)
         for name, old in self._old_key_env.items():
             _restore_env(name, old)
+        gc.collect()
         self.tmp.cleanup()
 
     def run_main(self, argv: list[str]) -> tuple[int, str, str]:
