@@ -12195,12 +12195,22 @@
     if (understandConclusions) {
       understandConclusions.textContent = "";
       var shown = 0;
-      for (var i = 0; i < items.length && shown < 12; i += 1) {
-        var it = items[i];
-        if (!it || it.kind === "unknown") { continue; }
+      var conclusionItems = items.filter(function (it) {
+        return it && it.kind !== "unknown";
+      });
+      conclusionItems.sort(function (a, b) {
+        var ac = Array.isArray(a.chain) && a.chain.length ? 0 : 1;
+        var bc = Array.isArray(b.chain) && b.chain.length ? 0 : 1;
+        return ac - bc;
+      });
+      for (var i = 0; i < conclusionItems.length && shown < 12; i += 1) {
+        var it = conclusionItems[i];
         var li = makeEl("li", "understand-conclusion");
         li.appendChild(makeEl("span", "understand-tag " + understandKindClass(it.kind), understandKindLabel(it.kind)));
         li.appendChild(document.createTextNode(" " + (it.title || "")));
+        if (Array.isArray(it.chain) && it.chain.length) {
+          li.appendChild(makeEl("div", "understand-chain-step", "调用链：" + it.chain.join(" → ")));
+        }
         understandConclusions.appendChild(li);
         shown += 1;
       }

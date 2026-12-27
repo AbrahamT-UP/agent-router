@@ -430,9 +430,11 @@ def _extract_path_expr(arg: str, file: SourceFile, depth: int = 0) -> tuple[str,
     m = re.fullmatch(r"(['\"])([^'\"]+)\1", arg)
     if m:
         return m.group(2), m.group(2)
-    m = re.search(r"(['\"])([^'\"]+)\1", arg)
-    if m:
-        return m.group(2), m.group(2)
+    literals = re.findall(r"(['\"])([^'\"]+)\1", arg)
+    if literals:
+        # 像 path.join(app.getPath('userData'), 'notes.txt') 取最后一个字面量当文件名
+        label = literals[-1][1]
+        return label, label
     if re.search(r"(__dirname|process\.cwd|\$HOME|homedir)", arg):
         return _truncate(arg, 120), _truncate(arg, 120)
     return _truncate(arg, 120), _truncate(arg, 120)
@@ -691,11 +693,13 @@ def _find_button_for_selector(buttons: list[dict], selector_id: str, var_name: s
 
 
 def _var_bindings(files: list[SourceFile]) -> list[tuple[SourceFile, str, str]]:
-    """找 const btn = document.getElementById('btn') 这类变量绑定。"""
+    """找 const btn = document.getElementById('btn') / $('#btn') 这类变量绑定。"""
     pat = re.compile(
-        r"(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:document\s*\.\s*)?"
+        r"(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:"
+        r"(?:document\s*\.\s*)?"
         r"(?:getElementById\s*\(\s*(['\"])([^'\"]+)\2\s*\)|"
-        r"querySelector\s*\(\s*(['\"])#([^'\"\s]+)\4\s*\))"
+        r"querySelector\s*\(\s*(['\"])#([^'\"\s]+)\4\s*\))|"
+        r"(?:\$|jQuery)\s*\(\s*(['\"])#([^'\"\s]+)\6\s*\))"
     )
     out: list[tuple[SourceFile, str, str]] = []
     for file in files:
@@ -703,10 +707,249 @@ def _var_bindings(files: list[SourceFile]) -> list[tuple[SourceFile, str, str]]:
             continue
         for m in pat.finditer(file.text):
             var = m.group(1)
-            target_id = m.group(3) or m.group(5) or ""
+            target_id = m.group(3) or m.group(5) or m.group(7) or ""
             if target_id:
                 out.append((file, var, target_id))
     return out
+
+
+def _split_top_level(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """按顶层逗号切分区间（忽略字符串、注释和括号内部）。"""
+    segments: list[tuple[int, int]] = []
+    seg_start = start
+    depth = 0
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch in ("'", '"', "`"):
+            i = min(_skip_string(text, i), end)
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i + 2, end)
+            i = end if j < 0 else j + 1
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2, end)
+            i = end if j < 0 else j + 2
+            continue
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            segments.append((seg_start, i))
+            seg_start = i + 1
+        i += 1
+    if seg_start < end:
+        segments.append((seg_start, end))
+    return segments
+
+
+def _find_bridge_methods(files: list[SourceFile]) -> dict[tuple[str, str], dict]:
+    """解析 contextBridge.exposeInMainWorld('api', { fn: (...) => ipcRenderer.send('chan', ...) })。
+
+    建立 (对象名, 方法名) → {channel, ipc_method, file, line, pos} 映射。
+    """
+    methods: dict[tuple[str, str], dict] = {}
+    bridge_re = re.compile(
+        r"contextBridge\s*\.\s*exposeInMainWorld\s*\(\s*(['\"])([^'\"]+)\1\s*,"
+    )
+    ipc_in_value = re.compile(
+        r"\bipcRenderer\s*\.\s*(send|sendSync|invoke|sendTo)\s*"
+        r"\(\s*(['\"`])([^'\"`]+)\2"
+    )
+    for file in files:
+        if file.kind != "js":
+            continue
+        for m in bridge_re.finditer(file.text):
+            api_name = m.group(2)
+            brace = _skip_ws_comments(file.text, m.end())
+            if brace >= len(file.text) or file.text[brace] != "{":
+                continue
+            brace_end = _match_pair(file.text, brace)
+            if brace_end < 0:
+                continue
+            for seg_start, seg_end in _split_top_level(file.text, brace + 1, brace_end):
+                lead = _skip_ws_comments(file.text, seg_start)
+                if lead >= seg_end:
+                    continue
+                km = re.match(
+                    r"(?:async\s+)?(?:(['\"])([^'\"]+)\1|([A-Za-z_$][\w$]*))\s*",
+                    file.text[lead:seg_end],
+                )
+                if not km:
+                    continue
+                method_name = km.group(2) or km.group(3) or ""
+                if not method_name:
+                    continue
+                after = lead + km.end()
+                next_pos = _skip_ws_comments(file.text, after)
+                if next_pos < seg_end and file.text[next_pos] == ":":
+                    value_start = next_pos + 1
+                elif next_pos < seg_end and file.text[next_pos] == "(":
+                    value_start = next_pos  # 方法简写：fn(args) { ... }
+                else:
+                    continue
+                im = ipc_in_value.search(file.text, value_start, seg_end)
+                if not im:
+                    continue
+                key = (api_name, method_name)
+                if key in methods:
+                    continue
+                methods[key] = {
+                    "api": api_name,
+                    "method": method_name,
+                    "channel": im.group(3),
+                    "ipc_method": im.group(1),
+                    "file": file,
+                    "line": _line_of(file.text, im.start()),
+                    "pos": im.start(),
+                }
+    return methods
+
+
+def _find_bridge_sends(
+    file: SourceFile,
+    start: int,
+    end: int,
+    bridge_methods: dict[tuple[str, str], dict],
+) -> list[dict]:
+    """在渲染进程代码区间里找 window.api.fn(...) / api.fn(...) 调用。"""
+    out: list[dict] = []
+    if not bridge_methods:
+        return out
+    region = file.text[start:end]
+    for (api_name, method_name), info in bridge_methods.items():
+        api_esc = re.escape(api_name)
+        method_esc = re.escape(method_name)
+        patterns = (
+            rf"\bwindow\s*\.\s*{api_esc}\s*\.\s*{method_esc}\s*\(",
+            rf"(?<![\w$.]){api_esc}\s*\.\s*{method_esc}\s*\(",
+        )
+        seen: set[int] = set()
+        for pat in patterns:
+            for mm in re.finditer(pat, region):
+                abs_pos = start + mm.start()
+                if abs_pos in seen:
+                    continue
+                seen.add(abs_pos)
+                line = _line_of(file.text, abs_pos)
+                out.append(
+                    {
+                        "bridge": True,
+                        "api": api_name,
+                        "bridge_method": method_name,
+                        "display": f"window.{api_name}.{method_name}",
+                        "ipc_method": info["ipc_method"],
+                        "channel": info["channel"],
+                        "bridge_file": info["file"],
+                        "bridge_line": info["line"],
+                        "file": file,
+                        "line": line,
+                        "pos": abs_pos,
+                        "snippet": _snippet_of(file, line),
+                    }
+                )
+    out.sort(key=lambda item: item["pos"])
+    return out
+
+
+def _find_sends(
+    file: SourceFile,
+    start: int,
+    end: int,
+    bridge_methods: dict[tuple[str, str], dict],
+) -> list[dict]:
+    """直接 ipcRenderer 调用 + contextBridge 暴露的 window.api.* 调用。"""
+    sends: list[dict] = []
+    for item in _find_ipc_sends(file, start, end):
+        item = dict(item)
+        item["bridge"] = False
+        sends.append(item)
+    sends.extend(_find_bridge_sends(file, start, end, bridge_methods))
+    sends.sort(key=lambda item: item.get("pos", 0))
+    return sends
+
+
+def _find_local_calls(file: SourceFile, start: int, end: int) -> list[tuple[str, int]]:
+    """找区间里调用的本地函数名（忽略 obj.method(...) 与关键字）。"""
+    pat = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(")
+    skip = {
+        "if", "for", "while", "switch", "catch", "function", "return", "typeof",
+        "new", "await", "async", "do", "else", "try", "with", "throw", "var",
+        "let", "const", "class", "super", "this", "import", "require",
+    }
+    out: list[tuple[str, int]] = []
+    for m in pat.finditer(file.text, start, end):
+        name = m.group(1)
+        if name in skip:
+            continue
+        out.append((name, m.start()))
+    return out
+
+
+def _scan_effects(
+    files: list[SourceFile],
+    body_file: SourceFile,
+    body_start: int,
+    body_end: int,
+    bridge_methods: dict[tuple[str, str], dict],
+    max_depth: int = 3,
+) -> dict:
+    """扫描一段处理函数体（含它调用到的本地小函数）里的写文件、IPC 发送和本地存储。"""
+    writes: list[dict] = []
+    sends: list[dict] = []
+    storages: list[dict] = []
+    seen_effects: set[tuple] = set()
+    seen_funcs: set[tuple] = set()
+
+    def visit(file: SourceFile, start: int, end: int, call_path: list[dict], depth: int) -> None:
+        for w in _find_writes(file, start, end):
+            key = ("w", file.rel, w["line"], w["fn"], w["path"])
+            if key in seen_effects:
+                continue
+            seen_effects.add(key)
+            item = dict(w)
+            item["call_path"] = list(call_path)
+            writes.append(item)
+        for s in _find_sends(file, start, end, bridge_methods):
+            key = ("s", file.rel, s["line"], s.get("channel"), s.get("display") or s.get("method"))
+            if key in seen_effects:
+                continue
+            seen_effects.add(key)
+            item = dict(s)
+            item["call_path"] = list(call_path)
+            sends.append(item)
+        for st in _find_storage(file, start, end):
+            key = ("st", file.rel, st["line"], st["method"], st["key"])
+            if key in seen_effects:
+                continue
+            seen_effects.add(key)
+            item = dict(st)
+            item["call_path"] = list(call_path)
+            storages.append(item)
+        if depth >= max_depth:
+            return
+        for name, pos in _find_local_calls(file, start, end):
+            resolved = _find_function_body(name, files)
+            if not resolved:
+                continue
+            f_file, f_start, f_end = resolved
+            fkey = (name, f_file.rel, f_start)
+            if fkey in seen_funcs:
+                continue
+            seen_funcs.add(fkey)
+            call_info = {
+                "name": name,
+                "file": file,
+                "line": _line_of(file.text, pos),
+                "def_file": f_file,
+                "def_line": _line_of(f_file.text, f_start),
+            }
+            visit(f_file, f_start, f_end, call_path + [call_info], depth + 1)
+
+    visit(body_file, body_start, body_end, [], 0)
+    return {"writes": writes, "sends": sends, "storages": storages}
 
 
 def _find_writes(file: SourceFile, start: int, end: int) -> list[dict]:
@@ -715,12 +958,13 @@ def _find_writes(file: SourceFile, start: int, end: int) -> list[dict]:
         r"\b(writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|writeSync)\s*\("
     )
     out: list[dict] = []
-    for m in fn_re.finditer(file.text, start, end):
+    text = file.text
+    for m in fn_re.finditer(text, start, end):
         open_paren = m.end() - 1
-        close_paren = _match_pair(file.text, open_paren)
+        close_paren = _match_pair(text, open_paren)
         if close_paren < 0:
             close_paren = end
-        args = file.text[open_paren + 1:close_paren]
+        args = text[open_paren + 1:close_paren]
         first = _first_arg(args)
         expr, label = _extract_path_expr(first, file)
         fn = m.group(1)
@@ -732,11 +976,94 @@ def _find_writes(file: SourceFile, start: int, end: int) -> list[dict]:
                 "path": label,
                 "expr": expr,
                 "file": file,
-                "line": _line_of(file.text, m.start()),
+                "line": _line_of(text, m.start()),
                 "pos": m.start(),
-                "snippet": _snippet_of(file, _line_of(file.text, m.start())),
+                "snippet": _snippet_of(file, _line_of(text, m.start())),
             }
         )
+
+    def add_store_or_db(pos: int, close_end: int, fn: str, label: str, expr: str) -> None:
+        if pos < start or pos >= end:
+            return
+        if any(item["pos"] == pos and item["fn"] == fn for item in out):
+            return
+        line = _line_of(text, pos)
+        out.append(
+            {
+                "op": "write",
+                "fn": fn,
+                "path": label,
+                "expr": _truncate(expr, 120),
+                "file": file,
+                "line": line,
+                "pos": pos,
+                "snippet": _snippet_of(file, line),
+            }
+        )
+
+    # electron-store: const store = new Store(...); store.set('key', value)
+    store_vars: set[str] = set()
+    for m in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+(?:ElectronStore|Store)\s*\(",
+        text,
+    ):
+        store_vars.add(m.group(1))
+    for var in store_vars:
+        for m in re.compile(r"\b" + re.escape(var) + r"\s*\.\s*set\s*\(").finditer(text, start, end):
+            open_paren = m.end() - 1
+            close_paren = _match_pair(text, open_paren)
+            if close_paren < 0:
+                close_paren = end
+            args = text[open_paren + 1:close_paren]
+            add_store_or_db(
+                m.start(), close_paren, "store.set", "electron-store",
+                f"{var}.set({_truncate(args, 80)})",
+            )
+    for m in re.compile(
+        r"\bnew\s+(?:ElectronStore|Store)\s*\([^)]*\)\s*\.\s*set\s*\("
+    ).finditer(text, start, end):
+        add_store_or_db(
+            m.start(), m.end(), "store.set", "electron-store",
+            _truncate(m.group(0), 80),
+        )
+
+    # better-sqlite3: const db = new Database('app.db'); db.prepare('INSERT ...').run(...) / db.exec(...)
+    db_vars: dict[str, str] = {}
+    for m in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Database\s*\(\s*(?:([`'\"])([^`'\"]+)\2)?",
+        text,
+    ):
+        db_vars[m.group(1)] = m.group(3) or "SQLite 数据库"
+    for var, db_label in db_vars.items():
+        esc = re.escape(var)
+        # db.prepare(...).run(...)
+        for m in re.compile(r"\b" + esc + r"\s*\.\s*prepare\s*\(").finditer(text, start, end):
+            p = m.end() - 1
+            close_p = _match_pair(text, p)
+            if close_p < 0:
+                continue
+            tail = _skip_ws_comments(text, close_p + 1)
+            run_m = re.match(r"\.\s*(run|get|all)\s*\(", text[tail:])
+            if run_m:
+                stmt = text[p + 1:close_p]
+                if run_m.group(1) == "run" or re.search(
+                    r"\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", stmt, re.I
+                ):
+                    add_store_or_db(
+                        tail if tail < end else m.start(), close_p, "better-sqlite3.run",
+                        db_label, _truncate(text[m.start():tail + len(run_m.group(0))], 80),
+                    )
+        # db.run(...) / db.exec(...)
+        for m in re.compile(r"\b" + esc + r"\s*\.\s*(run|exec)\s*\(").finditer(text, start, end):
+            open_paren = m.end() - 1
+            close_p = _match_pair(text, open_paren)
+            if close_p < 0:
+                close_p = end
+            add_store_or_db(
+                m.start(), close_p, f"better-sqlite3.{m.group(1)}", db_label,
+                _truncate(text[m.start():close_p + 1], 80),
+            )
+    out.sort(key=lambda item: item["pos"])
     return out
 
 
@@ -847,82 +1174,150 @@ def _find_storage(file: SourceFile, start: int, end: int) -> list[dict]:
     return out
 
 
+def _selector_from_prefix(prefix: str, file: SourceFile,
+                          var_bindings: list[tuple[SourceFile, str, str]]) -> tuple[str, str]:
+    """从绑定调用前面的接收者文本推断按钮 id / 变量名。"""
+    tail = prefix[-400:]
+    direct = re.search(
+        r"(?:getElementById|querySelector)\s*\(\s*(['\"])(#?)([^'\"]+)\1\s*\)\s*$",
+        tail,
+    )
+    if direct:
+        raw_id = direct.group(3).strip()
+        if raw_id.startswith("#"):
+            raw_id = raw_id[1:]
+        if raw_id and not raw_id.startswith("."):
+            return raw_id, ""
+    jq = re.search(
+        r"(?:\$|jQuery)\s*\(\s*(['\"])#([^'\"\s]+)\1\s*\)\s*$",
+        tail,
+    )
+    if jq:
+        return jq.group(2).strip(), ""
+    var_m = re.search(r"([A-Za-z_$][\w$]*)\s*$", tail)
+    if not var_m:
+        return "", ""
+    var_name = var_m.group(1)
+    if var_name in ("document", "window", "body"):
+        return "", ""
+    found_id = ""
+    for bind_file, var, tid in var_bindings:
+        if var == var_name and (bind_file is file or not found_id):
+            found_id = tid
+            if bind_file is file:
+                break
+    return found_id, var_name
+
+
 def _find_click_handlers(files: list[SourceFile], buttons: list[dict],
                          var_bindings: list[tuple[SourceFile, str, str]]):
-    """找出 click 监听及其回调体，返回 (items, broken_notes)。"""
-    click_re = re.compile(r"\.\s*addEventListener\s*\(\s*(['\"])click\1\s*,", re.I)
+    """找出 click 监听及其回调体，返回 (items, broken_notes)。
+
+    支持 addEventListener('click', ...)、$('#id').click(fn) /
+    $('#id').on('click', fn)、el.onclick = fn。
+    """
+    binding_res = (
+        (re.compile(r"\.\s*addEventListener\s*\(\s*(['\"])click\1\s*,", re.I), "click_listener"),
+        (re.compile(r"\.\s*on\s*\(\s*(['\"])click\1\s*,", re.I), "jquery_on"),
+        (re.compile(r"\.\s*click\s*\(", re.I), "jquery_click"),
+        (re.compile(r"\.\s*onclick\s*=\s*", re.I), "onclick_prop"),
+    )
     out: list[dict] = []
     broken: list[dict] = []
     for file in files:
         if file.kind != "js":
             continue
-        for m in click_re.finditer(file.text):
-            prefix = file.text[max(0, m.start() - 400):m.start()]
-            selector_id = ""
-            var_name = ""
-            direct = re.search(
-                r"(?:getElementById|querySelector)\s*\(\s*(['\"])(#?)([^'\"]+)\1\s*\)\s*$",
-                prefix,
-            )
-            if direct:
-                raw_id = direct.group(3).strip()
-                if raw_id.startswith("#"):
-                    raw_id = raw_id[1:]
-                if raw_id and not raw_id.startswith("."):
-                    selector_id = raw_id
-            else:
-                var_m = re.search(r"([A-Za-z_$][\w$]*)\s*$", prefix)
-                if var_m:
-                    var_name = var_m.group(1)
-                    if var_name in ("document", "window", "body"):
-                        continue
-                    # 优先查同文件变量定义，再查其它文件
-                    found_id = ""
-                    for bind_file, var, tid in var_bindings:
-                        if var == var_name and (bind_file is file or not found_id):
-                            found_id = tid
-                            if bind_file is file:
-                                break
-                    if found_id:
-                        selector_id = found_id
-            button = _find_button_for_selector(buttons, selector_id, var_name)
-            if button is None:
-                continue
-            parsed = _parse_callback_at(file.text, m.end())
-            if not parsed:
-                continue
-            if parsed[0] == "broken":
-                broken.append({"file": file, "line": _line_of(file.text, m.start())})
-                continue
-            body_file = file
-            body_start = body_end = -1
-            if parsed[0] in ("body", "expr"):
-                body_start, body_end = parsed[1], parsed[2]
-            elif parsed[0] == "ref":
-                resolved = _find_function_body(parsed[1], files)
-                if not resolved:
-                    out.append(
-                        {
-                            "file": file,
-                            "handler_line": _line_of(file.text, m.start()),
-                            "button": button,
-                            "body_file": None,
-                            "body_start": -1,
-                            "body_end": -1,
-                            "ref_name": parsed[1],
-                        }
-                    )
+        seen_bindings: set[int] = set()
+        for click_re, kind in binding_res:
+            for m in click_re.finditer(file.text):
+                if kind == "jquery_click" and file.text[max(0, m.start() - 10):m.start()].rstrip().endswith("addEventListener("):
                     continue
-                body_file, body_start, body_end = resolved
+                key = m.start()
+                if key in seen_bindings:
+                    continue
+                prefix = file.text[max(0, m.start() - 400):m.start()]
+                selector_id, var_name = _selector_from_prefix(prefix, file, var_bindings)
+                button = _find_button_for_selector(buttons, selector_id, var_name)
+                if button is None:
+                    continue
+                parsed = _parse_callback_at(file.text, m.end())
+                if not parsed:
+                    continue
+                if parsed[0] == "broken":
+                    broken.append({"file": file, "line": _line_of(file.text, m.start())})
+                    continue
+                seen_bindings.add(key)
+                body_file = file
+                body_start = body_end = -1
+                if parsed[0] in ("body", "expr"):
+                    body_start, body_end = parsed[1], parsed[2]
+                elif parsed[0] == "ref":
+                    resolved = _find_function_body(parsed[1], files)
+                    if not resolved:
+                        out.append(
+                            {
+                                "file": file,
+                                "handler_line": _line_of(file.text, m.start()),
+                                "button": button,
+                                "body_file": None,
+                                "body_start": -1,
+                                "body_end": -1,
+                                "ref_name": parsed[1],
+                                "handler_kind": kind,
+                            }
+                        )
+                        continue
+                    body_file, body_start, body_end = resolved
+                out.append(
+                    {
+                        "file": file,
+                        "handler_line": _line_of(file.text, m.start()),
+                        "button": button,
+                        "body_file": body_file,
+                        "body_start": body_start,
+                        "body_end": body_end,
+                        "ref_name": "",
+                        "handler_kind": kind,
+                    }
+                )
+    # HTML 内联 onclick="fn()" / onclick="window.api.save(...)"
+    for button in buttons:
+        code = (button.get("onclick") or "").strip()
+        if not code:
+            continue
+        m_call = re.search(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(", code)
+        resolved = _find_function_body(m_call.group(1), files) if m_call else None
+        if resolved:
+            func_file, f_start, f_end = resolved
             out.append(
                 {
-                    "file": file,
-                    "handler_line": _line_of(file.text, m.start()),
+                    "file": button["file"],
+                    "handler_line": button["line"],
                     "button": button,
-                    "body_file": body_file,
-                    "body_start": body_start,
-                    "body_end": body_end,
+                    "body_file": func_file,
+                    "body_start": f_start,
+                    "body_end": f_end,
                     "ref_name": "",
+                    "handler_kind": "inline_onclick",
+                    "inline_call": {
+                        "name": m_call.group(1),
+                        "file": func_file,
+                        "line": _line_of(func_file.text, f_start),
+                    },
+                }
+            )
+        else:
+            out.append(
+                {
+                    "file": button["file"],
+                    "handler_line": button["line"],
+                    "button": button,
+                    "body_file": None,
+                    "body_start": -1,
+                    "body_end": -1,
+                    "ref_name": "",
+                    "handler_kind": "inline_onclick",
+                    "inline_code": code,
                 }
             )
     return out, broken
@@ -1330,152 +1725,273 @@ def analyze(target: str) -> dict:
 
     # ---------- 按钮 → 函数 → 写文件 的调用链 ----------
     var_bindings = _var_bindings(files)
+    bridge_methods = _find_bridge_methods(files)
     click_handlers, click_broken = _find_click_handlers(files, buttons, var_bindings)
     chains: list[dict] = []
+    main_effects_cache: dict[tuple, dict] = {}
+
+    def _main_effects(handler: dict) -> dict:
+        if handler.get("body_file") is None:
+            return {"writes": [], "sends": [], "storages": []}
+        key = (
+            handler["body_file"].rel,
+            handler.get("body_start", -1),
+            handler.get("body_end", -1),
+        )
+        cached = main_effects_cache.get(key)
+        if cached is None:
+            cached = _scan_effects(
+                files,
+                handler["body_file"],
+                handler["body_start"],
+                handler["body_end"],
+                bridge_methods,
+                max_depth=2,
+            )
+            main_effects_cache[key] = cached
+        return cached
+
+    def _call_steps(call_path: list[dict]) -> list[str]:
+        return [
+            f"调用 {c['name']}()（{c['file'].rel}:{c['line']}）"
+            for c in (call_path or [])
+        ]
+
+    def _new_button_step(button: dict) -> str:
+        bid = button.get("id") or ""
+        label = button.get("label") or bid or "按钮"
+        if bid:
+            return f"点 #{bid}（{button['file'].rel}:{button['line']}）"
+        return f"点按钮「{label}」（{button['file'].rel}:{button['line']}）"
+
+    def _write_label(w: dict) -> str:
+        if str(w.get("fn") or "").startswith("better-sqlite3"):
+            return f"{w['path']}（better-sqlite3）"
+        return str(w["path"])
+
+    def _send_steps(send: dict, chan: str) -> list[str]:
+        steps = _call_steps(send.get("call_path") or [])
+        if send.get("bridge"):
+            steps.append(
+                f"window.{send['api']}.{send['bridge_method']}（{send['file'].rel}:{send['line']}）"
+            )
+            bf = send.get("bridge_file")
+            if bf is not None:
+                steps.append(f"通道 {chan}（{bf.rel}:{send.get('bridge_line')}）")
+        else:
+            steps.append(
+                f"ipcRenderer.{send['method']}('{chan}')（{send['file'].rel}:{send['line']}）"
+            )
+        return steps
+
     for handler in click_handlers:
         button = handler["button"]
         btn_label = button.get("label") or button.get("id") or "按钮"
         btn_rel = button["file"].rel
         btn_line = button["line"]
         btn_step = f"点按钮「{btn_label}」（{btn_rel} 第 {btn_line} 行）"
-        if handler.get("body_file") is None:
-            ref = handler.get("ref_name") or "处理函数"
-            add_item(
-                "inferred",
-                f"点按钮「{btn_label}」会调用 {ref}()（推断）",
-                f"{handler['file'].rel} 第 {handler['handler_line']} 行给按钮「{btn_label}」绑定了 click，"
-                f"但没找到 {ref}() 的函数定义，无法确认它后面做了什么；推理依据只有绑定这一处代码。",
-                _source_at_line(handler["file"], handler["handler_line"]),
-            )
-            continue
-        body_file: SourceFile = handler["body_file"]
-        body_start = handler["body_start"]
-        body_end = handler["body_end"]
+        new_btn_step = _new_button_step(button)
+        button_source = _source_at_line(button["file"], btn_line)
         handler_file = handler["file"]
         handler_line = handler["handler_line"]
+        body_file: SourceFile | None = handler.get("body_file")
+        if body_file is None:
+            inline_code = handler.get("inline_code") or ""
+            if inline_code:
+                temp_file = SourceFile(
+                    button["file"].rel, inline_code, kind="js", url=button["file"].url
+                )
+                effects = _scan_effects(files, temp_file, 0, len(inline_code), bridge_methods)
+                for bucket in ("writes", "sends", "storages"):
+                    for item in effects[bucket]:
+                        item["file"] = button["file"]
+                        item["line"] = btn_line
+                        item["pos"] = 0
+                        item["call_path"] = []
+                body_file = temp_file
+            else:
+                ref = handler.get("ref_name") or "处理函数"
+                add_item(
+                    "inferred",
+                    f"点按钮「{btn_label}」会调用 {ref}()（推断）",
+                    f"{handler['file'].rel} 第 {handler_line} 行给按钮「{btn_label}」绑定了 click，"
+                    f"但没找到 {ref}() 的函数定义，无法确认它后面做了什么；推理依据只有绑定这一处代码。",
+                    _source_at_line(handler["file"], handler_line),
+                )
+                continue
+        else:
+            effects = _scan_effects(
+                files,
+                body_file,
+                handler["body_start"],
+                handler["body_end"],
+                bridge_methods,
+            )
 
-        writes = _find_writes(body_file, body_start, body_end)
-        sends = _find_ipc_sends(body_file, body_start, body_end)
-        storages = _find_storage(body_file, body_start, body_end)
+        writes = effects["writes"]
+        sends = effects["sends"]
+        storages = effects["storages"]
+        lead_steps: list[str] = []
+        inline_call = handler.get("inline_call")
+        if inline_call:
+            lead_steps.append(
+                f"调用 {inline_call['name']}()（{inline_call['file'].rel}:{inline_call['line']}）"
+            )
 
         # ① 渲染进程直接写文件
         for w in writes:
-            chain = [
-                btn_step,
-                f"调用 {body_file.rel} 第 {handler_line} 行的 click 处理函数",
-                f"写文件 {w['path']}：{body_file.rel} 第 {w['line']} 行调用 {w['fn']}({_truncate(w['expr'], 60)})",
-            ]
-            title = f"点按钮「{btn_label}」→ 调用 {w['fn']} → 写 {w['path']}（{body_file.rel} 第 {w['line']} 行）"
+            w_file = w.get("file") or body_file
+            w_line = w["line"]
+            # 旧格式（兼容原有“第 N 行”报告）
+            if inline_call:
+                legacy_chain = [
+                    f"点按钮「{btn_label}」（{btn_rel} 第 {btn_line} 行 onclick）",
+                    f"调用 {inline_call['name']}()（{inline_call['file'].rel} 第 {inline_call['line']} 行，{inline_call['file'].rel}:{inline_call['line']}）",
+                    f"写文件 {w['path']}：{w_file.rel} 第 {w_line} 行调用 {w['fn']}({_truncate(w['expr'], 60)})（{w_file.rel}:{w_line}）",
+                ]
+            else:
+                legacy_chain = [
+                    btn_step,
+                    f"调用 {body_file.rel} 第 {handler_line} 行的 click 处理函数",
+                    f"写文件 {w['path']}：{w_file.rel} 第 {w_line} 行调用 {w['fn']}({_truncate(w['expr'], 60)})（{w_file.rel}:{w_line}）",
+                ]
+            title = f"点按钮「{btn_label}」→ 调用 {w['fn']} → 写 {w['path']}（{w_file.rel} 第 {w_line} 行）"
             detail = (
                 f"从 {btn_rel} 第 {btn_line} 行的按钮「{btn_label}」出发，"
                 f"{body_file.rel} 第 {handler_line} 行绑定 click，"
-                f"同一文件第 {w['line']} 行调用 {w['fn']} 写文件 {w['path']}。"
+                f"同一文件第 {w_line} 行调用 {w['fn']} 写文件 {w['path']}。"
             )
-            chains.append({"title": title, "detail": detail, "source": _source_at_line(body_file, w["line"]), "chain": chain})
-            add_item("evidence", title, detail, _source_at_line(body_file, w["line"]), chain)
+            src_legacy = _source_at_line(w_file, w_line)
+            chains.append({"title": title, "detail": detail, "source": src_legacy, "chain": legacy_chain})
+            add_item("evidence", title, detail, src_legacy, legacy_chain)
+            # 新格式（file:line，source 用触发按钮那一行）
+            write_label = _write_label(w)
+            new_chain = [new_btn_step] + lead_steps + _call_steps(w.get("call_path") or [])
+            new_chain.append(f"写 {write_label}（{w_file.rel}:{w_line}）")
+            new_title = f"{new_btn_step} → 调用 {w['fn']} → 写 {write_label}（{w_file.rel}:{w_line}）"
+            new_detail = (
+                f"从 {btn_rel}:{btn_line} 的按钮「{btn_label}」出发，"
+                f"{w_file.rel}:{w_line} 调用 {w['fn']} 写文件 {write_label}。"
+            )
+            chains.append({"title": new_title, "detail": new_detail, "source": button_source, "chain": new_chain})
+            add_item("evidence", new_title, new_detail, button_source, new_chain)
 
         # ② 渲染进程通过 IPC 发给主进程，再看主进程处理体
         for send in sends:
             chan = send["channel"]
+            send_file = send.get("file") or body_file
+            send_line = send["line"]
             matched = [h for h in ipc_handlers if h["channel"] == chan]
             if not matched:
-                chain = [
-                    btn_step,
-                    f"调用 {body_file.rel} 第 {handler_line} 行的 click 处理函数",
-                    f"调用 ipcRenderer.{send['method']}('{chan}')（{body_file.rel} 第 {send['line']} 行）",
-                ]
-                title = f"点按钮「{btn_label}」→ 调用 ipcRenderer.{send['method']}('{chan}')（没找到主进程接收）"
+                new_chain = [new_btn_step] + lead_steps + _send_steps(send, chan)
+                send_name = send.get("display") or f"ipcRenderer.{send['method']}('{chan}')"
+                title = f"{new_btn_step} → {send_name}（没找到主进程接收）"
                 detail = (
-                    f"按钮「{btn_label}」的 click 处理函数在 {body_file.rel} 第 {send['line']} 行发 IPC 消息 '{chan}'，"
+                    f"按钮「{btn_label}」的 click 处理函数在 {send_file.rel}:{send_line} 发 IPC 消息 '{chan}'，"
                     "但没有找到主进程 ipcMain 对应处理代码，后续落点未知。"
                 )
-                add_item("inferred", title, detail, _source_at_line(body_file, send["line"]), chain)
+                add_item("inferred", title, detail, button_source, new_chain)
                 continue
             for h in matched:
                 h_file: SourceFile = h["file"]
                 h_line = h["line"]
-                h_writes: list[dict] = []
-                if h.get("body_file") is not None:
-                    h_writes = _find_writes(h["body_file"], h["body_start"], h["body_end"])
+                h_effects = _main_effects(h)
+                h_writes = h_effects["writes"]
                 if not h_writes:
-                    chain = [
-                        btn_step,
-                        f"调用 ipcRenderer.{send['method']}('{chan}')（{body_file.rel} 第 {send['line']} 行）",
-                        f"主进程 {h_file.rel} 第 {h_line} 行 监听 ipcMain.{h['method']}('{chan}')",
-                    ]
-                    title = f"点按钮「{btn_label}」→ 调用 ipcRenderer.{send['method']}('{chan}') → 主进程接收（没看到写文件）"
+                    new_chain = [new_btn_step] + lead_steps + _send_steps(send, chan)
+                    new_chain.append(f"主进程 ipcMain.{h['method']}('{chan}')（{h_file.rel}:{h_line}）")
+                    title = f"{new_btn_step} → 通道 {chan} → 主进程接收（没看到写文件）"
                     detail = (
-                        f"按钮「{btn_label}」触发 {body_file.rel} 第 {send['line']} 行的 ipcRenderer.{send['method']}('{chan}')，"
-                        f"主进程 {h_file.rel} 第 {h_line} 行 ipcMain.{h['method']}('{chan}') 接收，但处理体里没找到写文件调用。"
+                        f"按钮「{btn_label}」触发 {send_file.rel}:{send_line} 的 IPC 消息 '{chan}'，"
+                        f"主进程 {h_file.rel}:{h_line} 用 ipcMain.{h['method']}('{chan}') 接收，但处理体里没找到写文件调用。"
                     )
-                    add_item(
-                        "inferred",
-                        title,
-                        detail,
-                        _source_at_line(h_file, h_line),
-                        chain,
-                    )
+                    add_item("inferred", title, detail, button_source, new_chain)
+                    if not send.get("bridge"):
+                        legacy_chain = [
+                            btn_step,
+                            f"调用 ipcRenderer.{send['method']}('{chan}')（{send_file.rel} 第 {send_line} 行）",
+                            f"主进程 {h_file.rel} 第 {h_line} 行 监听 ipcMain.{h['method']}('{chan}')",
+                        ]
+                        legacy_title = (
+                            f"点按钮「{btn_label}」→ 调用 ipcRenderer.{send['method']}('{chan}') "
+                            "→ 主进程接收（没看到写文件）"
+                        )
+                        add_item(
+                            "inferred", legacy_title,
+                            f"{send_file.rel} 第 {send_line} 行发 IPC，主进程 {h_file.rel} 第 {h_line} 行接收，但没看到写文件。",
+                            _source_at_line(h_file, h_line), legacy_chain,
+                        )
                     continue
                 for w in h_writes:
-                    w_file = h["body_file"] or h_file
-                    chain = [
-                        btn_step,
-                        f"调用 ipcRenderer.{send['method']}('{chan}')（{body_file.rel} 第 {send['line']} 行）",
-                        f"主进程 {h_file.rel} 第 {h_line} 行 监听 ipcMain.{h['method']}('{chan}')",
-                        f"写文件 {w['path']}：{w_file.rel} 第 {w['line']} 行调用 {w['fn']}({_truncate(w['expr'], 60)})",
-                    ]
-                    title = (
-                        f"点按钮「{btn_label}」→ 调用 ipcRenderer.{send['method']}('{chan}') "
-                        f"→ 写 {w['path']}（{w_file.rel} 第 {w['line']} 行）"
+                    w_file = w.get("file") or h_file
+                    w_line = w["line"]
+                    main_steps: list[str] = []
+                    if h_file.rel != w_file.rel or h_line != w_line:
+                        main_steps.append(
+                            f"主进程 ipcMain.{h['method']}('{chan}')（{h_file.rel}:{h_line}）"
+                        )
+                    main_steps.extend(_call_steps(w.get("call_path") or []))
+                    write_label = _write_label(w)
+                    new_chain = (
+                        [new_btn_step]
+                        + lead_steps
+                        + _send_steps(send, chan)
+                        + main_steps
+                        + [f"写 {write_label}（{w_file.rel}:{w_line}）"]
                     )
-                    detail = (
+                    new_title = (
+                        f"{new_btn_step} → 通道 {chan} → 写 {write_label}（{w_file.rel}:{w_line}）"
+                    )
+                    new_detail = (
+                        f"从 {btn_rel}:{btn_line} 的按钮「{btn_label}」出发："
+                        + "；".join(new_chain)
+                        + "。"
+                    )
+                    chains.append({"title": new_title, "detail": new_detail, "source": button_source, "chain": new_chain})
+                    add_item("evidence", new_title, new_detail, button_source, new_chain)
+
+                    if send.get("bridge"):
+                        continue
+                    # 旧格式（直接 ipcRenderer.send/invoke，兼容原有测试）
+                    legacy_chain = [
+                        btn_step,
+                        *[
+                            f"调用 {c['name']}()（{c['file'].rel} 第 {c['line']} 行，{c['file'].rel}:{c['line']}）"
+                            for c in (send.get("call_path") or [])
+                        ],
+                        f"调用 ipcRenderer.{send['method']}('{chan}')（{send_file.rel} 第 {send_line} 行，{send_file.rel}:{send_line}）",
+                        f"主进程 {h_file.rel} 第 {h_line} 行 监听 ipcMain.{h['method']}('{chan}')（{h_file.rel}:{h_line}）",
+                        f"写文件 {w['path']}：{w_file.rel} 第 {w_line} 行调用 {w['fn']}({_truncate(w['expr'], 60)})（{w_file.rel}:{w_line}）",
+                    ]
+                    legacy_title = (
+                        f"点按钮「{btn_label}」→ 调用 ipcRenderer.{send['method']}('{chan}') "
+                        f"→ 写 {w['path']}（{w_file.rel} 第 {w_line} 行）"
+                    )
+                    legacy_detail = (
                         f"从 {btn_rel} 第 {btn_line} 行的按钮「{btn_label}」出发："
                         f"{handler_file.rel} 第 {handler_line} 行监听 click，"
-                        f"{body_file.rel} 第 {send['line']} 行调用 ipcRenderer.{send['method']}('{chan}')，"
+                        f"{send_file.rel} 第 {send_line} 行调用 ipcRenderer.{send['method']}('{chan}')，"
                         f"主进程 {h_file.rel} 第 {h_line} 行用 ipcMain.{h['method']}('{chan}') 接收，"
-                        f"{w_file.rel} 第 {w['line']} 行调用 {w['fn']} 写文件 {w['path']}。"
+                        f"{w_file.rel} 第 {w_line} 行调用 {w['fn']} 写文件 {w['path']}。"
                     )
-                    src = _source_at_line(w_file, w["line"])
-                    chains.append({"title": title, "detail": detail, "source": src, "chain": chain})
-                    add_item("evidence", title, detail, src, chain)
+                    src_legacy = _source_at_line(w_file, w_line)
+                    chains.append({"title": legacy_title, "detail": legacy_detail, "source": src_legacy, "chain": legacy_chain})
+                    add_item("evidence", legacy_title, legacy_detail, src_legacy, legacy_chain)
 
-        # ③ localStorage / electron-store
+        # ③ localStorage 等浏览器存储
         for st in storages:
+            st_file = st.get("file") or body_file
             chain = [
                 btn_step,
                 f"调用 {body_file.rel} 第 {handler_line} 行的 click 处理函数",
-                f"调用 localStorage.{st['method']}('{st['key']}')（{body_file.rel} 第 {st['line']} 行）",
+                f"调用 localStorage.{st['method']}('{st['key']}')（{st_file.rel} 第 {st['line']} 行）",
             ]
             title = f"点按钮「{btn_label}」→ 调用 localStorage.{st['method']} → {st['key'] or '本地存储'}"
             detail = (
-                f"按钮「{btn_label}」的 click 处理函数在 {body_file.rel} 第 {st['line']} 行"
+                f"按钮「{btn_label}」的 click 处理函数在 {st_file.rel} 第 {st['line']} 行"
                 f"操作浏览器本地存储 localStorage.{st['method']}('{st['key']}')。"
             )
-            add_item("evidence", title, detail, _source_at_line(body_file, st["line"]), chain)
-
-    # onclick 属性直接绑定的按钮：找函数体里的写文件 / IPC
-    for button in buttons:
-        code = button.get("onclick") or ""
-        if not code.strip():
-            continue
-        m_call = re.search(r"([A-Za-z_$][\w$]*)\s*\(", code)
-        if not m_call:
-            continue
-        resolved = _find_function_body(m_call.group(1), files)
-        if not resolved:
-            continue
-        func_file, f_start, f_end = resolved
-        btn_label = button.get("label") or button.get("id") or "按钮"
-        btn_step = f"点按钮「{btn_label}」（{button['file'].rel} 第 {button['line']} 行 onclick）"
-        for w in _find_writes(func_file, f_start, f_end):
-            chain = [
-                btn_step,
-                f"调用 {m_call.group(1)}()（{func_file.rel} 第 {f_start and _line_of(func_file.text, f_start) or 1} 行）",
-                f"写文件 {w['path']}：{func_file.rel} 第 {w['line']} 行调用 {w['fn']}",
-            ]
-            title = f"点按钮「{btn_label}」→ 调用 {m_call.group(1)}() → 写 {w['path']}（{func_file.rel} 第 {w['line']} 行）"
-            detail = f"按钮「{btn_label}」通过 onclick 调用 {m_call.group(1)}()，在 {func_file.rel} 第 {w['line']} 行写文件 {w['path']}。"
-            add_item("evidence", title, detail, _source_at_line(func_file, w["line"]), chain)
+            add_item("evidence", title, detail, _source_at_line(st_file, st["line"]), chain)
 
     # 语法/括号不配对的中文提示
     broken_locations = click_broken + ipc_broken

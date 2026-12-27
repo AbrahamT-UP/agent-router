@@ -381,6 +381,185 @@ class UnderstandApiTest(unittest.TestCase):
         self.assertEqual(report["target_kind"], "single_file")
         self.assertTrue(any("单独输出.txt" in it["title"] for it in report["items"]))
 
+    # ---- T36：contextBridge + 箭头函数 + 跨行 handler + invoke/handle ----
+
+    def _make_app(self, name: str, files: dict[str, str]) -> Path:
+        folder = self.root / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "version": "1.0.0",
+                    "main": "main.js",
+                    "dependencies": {"electron": "^30.0.0"},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        for rel, text in files.items():
+            (folder / rel).write_text(text, encoding="utf-8")
+        return folder
+
+    def test_context_bridge_exposed_method_chain(self):
+        html = (
+            "<!doctype html>\n"
+            "<html lang=\"zh-CN\">\n"
+            "<head><meta charset=\"utf-8\"><title>记事本</title></head>\n"
+            "<body>\n"
+            "  <textarea id=\"note\"></textarea>\n"
+            "  <button id=\"saveBtn\">保存</button>\n"
+            "  <script src=\"renderer.js\"></script>\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        renderer = (
+            "const btn = document.getElementById('saveBtn');\n"
+            "btn.addEventListener('click', () => { window.api.save(document.getElementById('note').value); });\n"
+        )
+        preload = (
+            "const { contextBridge, ipcRenderer } = require('electron');\n"
+            "contextBridge.exposeInMainWorld('api', { save: (t) => ipcRenderer.send('save-note', t) });\n"
+        )
+        main = (
+            "const { app, ipcMain } = require('electron');\n"
+            "const fs = require('fs');\n"
+            "const path = require('path');\n"
+            "const os = require('os');\n"
+            "\n"
+            "ipcMain.on('save-note', (event, text) => { fs.writeFileSync(path.join(app.getPath('userData'), 'notes.txt'), text, 'utf-8'); });\n"
+        )
+        app_dir = self._make_app(
+            "t36-bridge",
+            {"index.html": html, "renderer.js": renderer, "preload.js": preload, "main.js": main},
+        )
+        status, data, raw = self._run(str(app_dir))
+        self.assertEqual(status, 200, raw)
+        report = data["report"]
+        candidates = [
+            it for it in report["items"]
+            if it.get("chain")
+            and any("saveBtn" in step for step in it["chain"])
+            and any("save-note" in step for step in it["chain"])
+            and any("notes.txt" in step for step in it["chain"])
+        ]
+        self.assertTrue(candidates, f"没找到 contextBridge 链：{report['items']}")
+        item = candidates[0]
+        joined = " → ".join(item["chain"])
+        self.assertIn("saveBtn", joined)
+        self.assertIn("index.html:6", joined)
+        self.assertIn("renderer.js:2", joined)
+        self.assertIn("preload.js:2", joined)
+        self.assertIn("main.js:6", joined)
+        self.assertIn("save-note", joined)
+        self.assertIn("notes.txt", joined)
+        self.assertEqual(item["source"]["file"], "index.html")
+        self.assertEqual(item["source"]["line"], 6)
+        self.assertEqual(len(report["chains"]), len([c for c in report["chains"] if c.get("chain")]))
+        self.assertTrue(any("save-note" in " ".join(c["chain"]) for c in report["chains"]))
+
+    def test_ipc_renderer_invoke_and_ipc_main_handle_chain(self):
+        html = (
+            "<!doctype html>\n"
+            "<html><body>\n"
+            "<button id=\"loadBtn\">加载</button>\n"
+            "<script src=\"renderer.js\"></script>\n"
+            "</body></html>\n"
+        )
+        renderer = (
+            "const b = document.getElementById('loadBtn');\n"
+            "b.addEventListener('click', () => {\n"
+            "  window.api.load('q')\n"
+            "    .then((x) => console.log(x));\n"
+            "});\n"
+        )
+        preload = (
+            "const { contextBridge, ipcRenderer } = require('electron');\n"
+            "contextBridge.exposeInMainWorld('api', {\n"
+            "  load: async (q) => ipcRenderer.invoke('load-data', q)\n"
+            "});\n"
+        )
+        main = (
+            "const { ipcMain } = require('electron');\n"
+            "const fs = require('fs');\n"
+            "const path = require('path');\n"
+            "ipcMain.handle('load-data', async (event, q) => {\n"
+            "  const out = path.join(__dirname, 'cache.json');\n"
+            "  fs.writeFileSync(out, JSON.stringify({ q }));\n"
+            "  return out;\n"
+            "});\n"
+        )
+        app_dir = self._make_app(
+            "t36-invoke",
+            {"index.html": html, "renderer.js": renderer, "preload.js": preload, "main.js": main},
+        )
+        status, data, raw = self._run(str(app_dir))
+        self.assertEqual(status, 200, raw)
+        report = data["report"]
+        candidates = [
+            it for it in report["items"]
+            if it.get("chain")
+            and any("loadBtn" in step for step in it["chain"])
+            and any("load-data" in step for step in it["chain"])
+            and any("cache.json" in step for step in it["chain"])
+        ]
+        self.assertTrue(candidates, f"没找到 invoke/handle 链：{report['items']}")
+        joined = " → ".join(candidates[0]["chain"])
+        self.assertIn("loadBtn", joined)
+        self.assertIn("renderer.js:3", joined)
+        self.assertIn("preload.js:3", joined)
+        self.assertIn("main.js:6", joined)
+        self.assertIn("load-data", joined)
+        self.assertIn("cache.json", joined)
+        self.assertEqual(candidates[0]["source"]["file"], "index.html")
+        self.assertEqual(candidates[0]["source"]["line"], 3)
+
+    def test_direct_ipc_renderer_send_in_click_handler_chain(self):
+        html = (
+            "<!doctype html>\n"
+            "<html><body>\n"
+            "<button id=\"sendBtn\">直接发送</button>\n"
+            "<script src=\"renderer.js\"></script>\n"
+            "</body></html>\n"
+        )
+        renderer = (
+            "const s = document.getElementById('sendBtn');\n"
+            "s.addEventListener('click', function () {\n"
+            "  ipcRenderer.send('direct-chan', 'hi');\n"
+            "});\n"
+        )
+        main = (
+            "const { ipcMain } = require('electron');\n"
+            "const fs = require('fs');\n"
+            "ipcMain.on('direct-chan', (e, d) => {\n"
+            "  fs.appendFile('out.log', d, () => {});\n"
+            "});\n"
+        )
+        app_dir = self._make_app(
+            "t36-direct",
+            {"index.html": html, "renderer.js": renderer, "main.js": main},
+        )
+        status, data, raw = self._run(str(app_dir))
+        self.assertEqual(status, 200, raw)
+        report = data["report"]
+        candidates = [
+            it for it in report["items"]
+            if it.get("chain")
+            and any("sendBtn" in step for step in it["chain"])
+            and any("direct-chan" in step for step in it["chain"])
+            and any("out.log" in step for step in it["chain"])
+        ]
+        self.assertTrue(candidates, f"没找到直接 ipcRenderer.send 链：{report['items']}")
+        joined = " → ".join(candidates[0]["chain"])
+        self.assertIn("sendBtn", joined)
+        self.assertIn("renderer.js:3", joined)
+        self.assertIn("main.js:4", joined)
+        self.assertIn("direct-chan", joined)
+        self.assertIn("out.log", joined)
+        self.assertEqual(candidates[0]["source"]["file"], "index.html")
+        self.assertEqual(candidates[0]["source"]["line"], 3)
+
     # ---- 9. 前端页面与脚本入口齐备 ----
 
     def test_ui_has_understand_panel_gate_tabs_and_api(self):
