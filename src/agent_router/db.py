@@ -101,6 +101,13 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        2,
+        """
+        -- T6：消息增加附件字段（JSON 数组，记录上传附件的 id、文件名、大小等）
+        ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+        """,
+    ),
 ]
 
 
@@ -156,25 +163,65 @@ def create_session(conn: sqlite3.Connection, title: str = "") -> str:
     return sid
 
 
-def rename_session(conn: sqlite3.Connection, session_id: str, title: str) -> None:
+def get_session(conn: sqlite3.Connection, session_id: str) -> dict | None:
+    """取一个未删除的会话。"""
+    r = conn.execute(
+        "SELECT id, title, created_at, updated_at FROM sessions WHERE id=? AND deleted_at IS NULL",
+        (session_id,),
+    ).fetchone()
+    return dict(r) if r else None
+
+
+def rename_session(conn: sqlite3.Connection, session_id: str, title: str) -> bool:
+    """改会话名；返回是否真的改到了（会话不存在或已删除时为 False）。"""
     with conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE sessions SET title=?, updated_at=? WHERE id=? AND deleted_at IS NULL",
             (title, now_ms(), session_id),
         )
+    return cur.rowcount > 0
 
 
-def delete_session(conn: sqlite3.Connection, session_id: str) -> None:
+def delete_session(conn: sqlite3.Connection, session_id: str, hard: bool = False) -> bool:
+    """默认软删除（兼容旧逻辑）；hard=True 时连消息一起彻底删掉。"""
     with conn:
-        conn.execute("UPDATE sessions SET deleted_at=? WHERE id=?", (now_ms(), session_id))
+        if hard:
+            conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
+            cur = conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
+            return cur.rowcount > 0
+        cur = conn.execute(
+            "UPDATE sessions SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
+            (now_ms(), session_id),
+        )
+    return cur.rowcount > 0
 
 
 def list_sessions(conn: sqlite3.Connection, include_deleted: bool = False) -> list[dict]:
-    sql = "SELECT id, title, created_at, updated_at FROM sessions"
+    sql = (
+        "SELECT id, title, created_at, updated_at,"
+        " (SELECT COUNT(*) FROM messages m WHERE m.session_id = sessions.id) AS message_count,"
+        " (SELECT m.content FROM messages m WHERE m.session_id = sessions.id"
+        "  ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS preview"
+        " FROM sessions"
+    )
     if not include_deleted:
         sql += " WHERE deleted_at IS NULL"
-    sql += " ORDER BY updated_at DESC"
-    return [dict(r) for r in conn.execute(sql)]
+    sql += " ORDER BY updated_at DESC, created_at DESC"
+    out = []
+    for r in conn.execute(sql):
+        d = dict(r)
+        if d.get("preview") is None:
+            d["preview"] = ""
+        out.append(d)
+    return out
+
+
+def count_messages(conn: sqlite3.Connection, session_id: str) -> int:
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?", (session_id,)
+        ).fetchone()[0]
+    )
 
 
 def add_message(
@@ -185,14 +232,21 @@ def add_message(
     tokens_in: int = 0,
     tokens_out: int = 0,
     meta: dict | None = None,
+    attachments: list[dict] | None = None,
 ) -> str:
+    if role not in ("user", "assistant"):
+        raise ValueError(f"消息角色不对：{role}")
     mid = new_id("m_")
     ts = now_ms()
     with conn:
         conn.execute(
-            "INSERT INTO messages(id, session_id, role, content, created_at, tokens_in, tokens_out, meta)"
-            " VALUES(?,?,?,?,?,?,?,?)",
-            (mid, session_id, role, content, ts, tokens_in, tokens_out, json.dumps(meta or {}, ensure_ascii=False)),
+            "INSERT INTO messages(id, session_id, role, content, created_at, tokens_in, tokens_out, meta, attachments)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                mid, session_id, role, content, ts, tokens_in, tokens_out,
+                json.dumps(meta or {}, ensure_ascii=False),
+                json.dumps(attachments or [], ensure_ascii=False),
+            ),
         )
         conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (ts, session_id))
     return mid
@@ -200,7 +254,7 @@ def add_message(
 
 def list_messages(conn: sqlite3.Connection, session_id: str) -> list[dict]:
     rows = conn.execute(
-        "SELECT id, role, content, created_at, tokens_in, tokens_out, meta FROM messages"
+        "SELECT id, role, content, attachments, created_at, tokens_in, tokens_out, meta FROM messages"
         " WHERE session_id=? ORDER BY created_at, rowid",
         (session_id,),
     )
@@ -208,6 +262,11 @@ def list_messages(conn: sqlite3.Connection, session_id: str) -> list[dict]:
     for r in rows:
         d = dict(r)
         d["meta"] = json.loads(d["meta"] or "{}")
+        try:
+            atts = json.loads(d.get("attachments") or "[]")
+        except (TypeError, ValueError):
+            atts = []
+        d["attachments"] = atts if isinstance(atts, list) else []
         out.append(d)
     return out
 

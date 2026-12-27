@@ -327,6 +327,9 @@ def _cmd_ui(args) -> int:
 
     try:
         server = web.create_server(host=host, port=port)
+    except ValueError as exc:
+        print(f"出错：{exc}", file=sys.stderr)
+        return 1
     except OSError as exc:
         print(
             f"出错：界面服务启动失败（{host}:{port}）：{exc}。可以用 --port 换一个端口。",

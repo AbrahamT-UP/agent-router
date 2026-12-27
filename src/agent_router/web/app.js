@@ -1,19 +1,28 @@
-/* agent router 公开版界面脚本：纯原生 JS，无框架、无外部依赖 */
+/* agent router 公开版界面脚本：纯原生 JS，无框架、无外部依赖
+ * T6：会话与消息接真实后端（/api/sessions），所有用户文本一律用 textContent 渲染。 */
 (function () {
   "use strict";
+
+  var STORAGE_KEY = "agent-router.activeSessionId";
+  var MAX_FILE_BYTES = 20 * 1024 * 1024;
 
   var workspace = document.getElementById("workspace");
   var sessionList = document.getElementById("sessionList");
   var sessionCount = document.getElementById("sessionCount");
+  var sessionItemTemplate = document.getElementById("sessionItemTemplate");
   var searchInput = document.getElementById("searchInput");
   var newSessionBtn = document.getElementById("newSessionBtn");
   var chatTitle = document.getElementById("chatTitle");
   var chatSub = document.getElementById("chatSub");
+  var panelChat = document.getElementById("panel-chat");
   var feedScroll = document.getElementById("feedScroll");
   var messageFeed = document.getElementById("messageFeed");
   var composer = document.getElementById("composer");
   var messageInput = document.getElementById("messageInput");
+  var sendBtn = document.getElementById("sendBtn");
   var attachBtn = document.getElementById("attachBtn");
+  var fileInput = document.getElementById("fileInput");
+  var pendingFiles = document.getElementById("pendingFiles");
   var tabbar = document.getElementById("tabbar");
   var toastEl = document.getElementById("toast");
   var versionText = document.getElementById("versionText");
@@ -24,34 +33,15 @@
   var taskDesc = document.getElementById("taskDesc");
   var stepList = document.getElementById("stepList");
 
-  var nextId = 3;
   var toastTimer = null;
 
   var state = {
-    activeId: "s1",
+    sessions: [],
+    activeId: null,
+    messages: [],
+    pending: [],
+    sending: false,
     view: "chat",
-    sessions: [
-      {
-        id: "s1",
-        title: "欢迎使用工作台",
-        summary: "三栏布局与基本操作说明",
-        time: "刚刚",
-        messages: [
-          { role: "agent", text: "你好，欢迎使用 agent router 工作台。左侧管理会话，中间聊天，右侧查看任务进度。", time: "刚刚" },
-          { role: "owner", text: "你好，我想整理一下今天的任务。", time: "刚刚" },
-          { role: "agent", text: "收到。当前是界面演示版，后续版本会接入真实模型，并在这里返回结果。", time: "刚刚" }
-        ]
-      },
-      {
-        id: "s2",
-        title: "今天的任务",
-        summary: "整理待办事项与进度",
-        time: "10:24",
-        messages: [
-          { role: "agent", text: "这里是会话示例，可以新建、改名或删除左侧的会话。", time: "10:24" }
-        ]
-      }
-    ],
     task: {
       status: "当前任务：暂无进行中的任务",
       desc: "在聊天区发送消息后，这里会显示任务状态和步骤进度。",
@@ -60,6 +50,8 @@
       done: 0
     }
   };
+
+  // ---------- 小工具 ----------
 
   function findSession(id) {
     for (var i = 0; i < state.sessions.length; i += 1) {
@@ -71,14 +63,60 @@
   }
 
   function activeSession() {
-    return findSession(state.activeId);
+    return state.activeId ? findSession(state.activeId) : null;
   }
 
-  function nowTime() {
-    var d = new Date();
-    var hh = String(d.getHours()).padStart(2, "0");
-    var mm = String(d.getMinutes()).padStart(2, "0");
-    return hh + ":" + mm;
+  function readStoredId() {
+    try {
+      return window.localStorage.getItem(STORAGE_KEY) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveActiveId(id) {
+    try {
+      if (id) {
+        window.localStorage.setItem(STORAGE_KEY, id);
+      } else {
+        window.localStorage.removeItem(STORAGE_KEY);
+      }
+    } catch (e) {
+      /* 隐私模式下 localStorage 不可用，忽略即可 */
+    }
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function formatTime(ms) {
+    if (!ms) {
+      return "";
+    }
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) {
+      return "";
+    }
+    var now = new Date();
+    var sameDay = d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (sameDay) {
+      return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    }
+    return (d.getMonth() + 1) + "/" + d.getDate();
+  }
+
+  function formatSize(bytes) {
+    var n = Number(bytes) || 0;
+    if (n < 1024) {
+      return n + " B";
+    }
+    if (n < 1024 * 1024) {
+      return (n / 1024).toFixed(1) + " KB";
+    }
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
   }
 
   function toast(text) {
@@ -103,6 +141,72 @@
     return el;
   }
 
+  // ---------- 后端接口 ----------
+
+  function api(path, options) {
+    if (typeof window.fetch !== "function") {
+      return Promise.reject(new Error("当前浏览器不支持 fetch"));
+    }
+    return window.fetch(path, options || {}).then(function (res) {
+      return res.text().then(function (text) {
+        var data = {};
+        if (text) {
+          try {
+            data = JSON.parse(text);
+          } catch (e) {
+            data = {};
+          }
+        }
+        if (!res.ok) {
+          var msg = data && data.error ? data.error : ("请求失败（" + res.status + "）");
+          throw new Error(msg);
+        }
+        return data;
+      });
+    });
+  }
+
+  function apiJson(path, method, payload) {
+    return api(path, {
+      method: method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {})
+    });
+  }
+
+  function updateSessionLocal(session) {
+    if (!session || !session.id) {
+      return;
+    }
+    var existing = findSession(session.id);
+    if (!existing) {
+      state.sessions.unshift(session);
+      return;
+    }
+    existing.title = session.title;
+    existing.created_at = session.created_at;
+    existing.updated_at = session.updated_at;
+    if (typeof session.preview === "string") {
+      existing.preview = session.preview;
+    }
+    if (typeof session.message_count === "number") {
+      existing.message_count = session.message_count;
+    }
+  }
+
+  // ---------- 渲染 ----------
+
+  function pickActiveId() {
+    if (state.activeId && findSession(state.activeId)) {
+      return state.activeId;
+    }
+    var stored = readStoredId();
+    if (stored && findSession(stored)) {
+      return stored;
+    }
+    return state.sessions.length ? state.sessions[0].id : null;
+  }
+
   function renderSessions() {
     var query = searchInput.value.trim().toLowerCase();
     sessionList.textContent = "";
@@ -111,41 +215,34 @@
       if (!query) {
         return true;
       }
-      return s.title.toLowerCase().indexOf(query) !== -1 ||
-        s.summary.toLowerCase().indexOf(query) !== -1;
+      var title = (s.title || "新会话").toLowerCase();
+      var preview = (s.preview || "").toLowerCase();
+      return title.indexOf(query) !== -1 || preview.indexOf(query) !== -1;
     });
 
     if (visible.length === 0) {
-      sessionList.appendChild(makeEl("li", "empty-state", query ? "没有找到匹配的会话" : "还没有会话，点击「新建」开始"));
+      sessionList.appendChild(makeEl(
+        "li",
+        "empty-state",
+        query ? "没有找到匹配的会话" : "还没有会话，点击「新建」开始"
+      ));
     }
 
     visible.forEach(function (session) {
-      var li = makeEl("li", "conv-item" + (session.id === state.activeId ? " active" : ""));
+      var frag = sessionItemTemplate.content.cloneNode(true);
+      var li = frag.querySelector(".conv-item");
       li.dataset.id = session.id;
-
-      var select = makeEl("button", "conv-select");
-      select.type = "button";
-      select.dataset.action = "select";
-
-      var line = makeEl("span", "conv-line");
-      line.appendChild(makeEl("span", "conv-title", session.title));
-      line.appendChild(makeEl("span", "conv-time", session.time));
-      select.appendChild(line);
-      select.appendChild(makeEl("span", "conv-sum", session.summary));
-
-      var acts = makeEl("div", "conv-acts");
-      var renameBtn = makeEl("button", "conv-act", "改名");
-      renameBtn.type = "button";
-      renameBtn.dataset.action = "rename";
-      var deleteBtn = makeEl("button", "conv-act danger", "删除");
-      deleteBtn.type = "button";
-      deleteBtn.dataset.action = "delete";
-      acts.appendChild(renameBtn);
-      acts.appendChild(deleteBtn);
-
-      li.appendChild(select);
-      li.appendChild(acts);
-      sessionList.appendChild(li);
+      if (session.id === state.activeId) {
+        li.classList.add("active");
+      }
+      li.querySelector(".conv-title").textContent = session.title || "新会话";
+      li.querySelector(".conv-time").textContent = formatTime(session.updated_at);
+      var summary = session.preview || "";
+      if (!summary) {
+        summary = session.message_count ? ("共 " + session.message_count + " 条消息") : "还没有消息";
+      }
+      li.querySelector(".conv-sum").textContent = summary;
+      sessionList.appendChild(frag);
     });
 
     sessionCount.textContent = String(state.sessions.length);
@@ -158,24 +255,47 @@
     if (!session) {
       chatTitle.textContent = "未选择会话";
       chatSub.textContent = "在左侧选择或新建一个会话";
-      messageFeed.appendChild(makeEl("div", "empty-state", "还没有会话，先在左侧点击「新建」，或直接在输入框发送消息。"));
+      messageFeed.appendChild(makeEl(
+        "div",
+        "empty-state",
+        "还没有会话，先在左侧点击「新建」，或直接在输入框发送消息。"
+      ));
       return;
     }
 
-    chatTitle.textContent = session.title;
-    chatSub.textContent = "共 " + session.messages.length + " 条消息 · 本地演示";
+    chatTitle.textContent = session.title || "新会话";
+    chatSub.textContent = "共 " + state.messages.length + " 条消息 · 本地保存";
 
-    messageFeed.appendChild(makeEl("div", "date-divider", "今天"));
-    session.messages.forEach(function (msg) {
-      var roleClass = msg.role === "owner" ? "owner" : "agent";
+    if (state.messages.length === 0) {
+      messageFeed.appendChild(makeEl("div", "empty-state", "还没有消息，在下方输入框发一条吧。"));
+      return;
+    }
+
+    messageFeed.appendChild(makeEl("div", "date-divider", "消息记录"));
+    state.messages.forEach(function (msg) {
+      var roleClass = msg.role === "user" ? "owner" : "agent";
       var item = makeEl("div", "msg " + roleClass);
 
       var meta = makeEl("div", "msg-meta");
       meta.appendChild(makeEl("span", "who", roleClass === "owner" ? "我" : "助手"));
-      meta.appendChild(makeEl("span", "time", msg.time || ""));
+      meta.appendChild(makeEl("span", "time", formatTime(msg.created_at)));
 
       var body = makeEl("div", "msg-body");
-      body.appendChild(makeEl("div", "msg-text", msg.text));
+      if (msg.content) {
+        body.appendChild(makeEl("div", "msg-text", msg.content));
+      }
+      if (Array.isArray(msg.attachments) && msg.attachments.length) {
+        var attWrap = makeEl("div", "msg-attachments");
+        msg.attachments.forEach(function (att) {
+          var name = att && att.name ? String(att.name) : "附件";
+          var chip = makeEl("span", "msg-attach", name);
+          if (att && att.size) {
+            chip.title = formatSize(att.size);
+          }
+          attWrap.appendChild(chip);
+        });
+        body.appendChild(attWrap);
+      }
 
       item.appendChild(meta);
       item.appendChild(body);
@@ -183,6 +303,26 @@
     });
 
     feedScroll.scrollTop = feedScroll.scrollHeight;
+  }
+
+  function renderPending() {
+    pendingFiles.textContent = "";
+    if (!state.pending.length) {
+      pendingFiles.hidden = true;
+      return;
+    }
+    pendingFiles.hidden = false;
+    state.pending.forEach(function (att, index) {
+      var chip = makeEl("span", "pending-chip");
+      chip.appendChild(makeEl("span", "pending-name", att.name));
+      chip.appendChild(makeEl("span", "pending-size", formatSize(att.size)));
+      var removeBtn = makeEl("button", "pending-remove", "×");
+      removeBtn.type = "button";
+      removeBtn.dataset.index = String(index);
+      removeBtn.title = "移除附件";
+      chip.appendChild(removeBtn);
+      pendingFiles.appendChild(chip);
+    });
   }
 
   function renderTask() {
@@ -205,23 +345,179 @@
   function renderAll() {
     renderSessions();
     renderChat();
+    renderPending();
     renderTask();
   }
 
-  function createSession(title) {
-    var id = "s" + String(nextId);
-    nextId += 1;
-    var session = {
-      id: id,
-      title: title || ("新会话 " + String(state.sessions.length + 1)),
-      summary: "还没有消息",
-      time: nowTime(),
-      messages: []
-    };
-    state.sessions.unshift(session);
-    state.activeId = id;
-    return session;
+  // ---------- 数据加载与操作 ----------
+
+  function loadSessions() {
+    return api("/api/sessions").then(function (data) {
+      state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      state.activeId = pickActiveId();
+      saveActiveId(state.activeId);
+      renderSessions();
+      return state.activeId;
+    });
   }
+
+  function loadMessages(id) {
+    if (!id) {
+      state.messages = [];
+      renderChat();
+      return Promise.resolve();
+    }
+    return api("/api/sessions/" + encodeURIComponent(id) + "/messages").then(function (data) {
+      if (state.activeId !== id) {
+        return;
+      }
+      state.messages = Array.isArray(data.messages) ? data.messages : [];
+      if (data.session) {
+        updateSessionLocal(data.session);
+      }
+      renderSessions();
+      renderChat();
+    });
+  }
+
+  function selectSession(id) {
+    state.activeId = id;
+    saveActiveId(id);
+    state.messages = [];
+    renderSessions();
+    renderChat();
+    loadMessages(id).catch(function (err) {
+      toast("加载消息失败：" + err.message);
+    });
+  }
+
+  function createSessionRemote() {
+    return apiJson("/api/sessions", "POST", {}).then(function (data) {
+      var session = data.session;
+      state.sessions.unshift(session);
+      state.activeId = session.id;
+      saveActiveId(session.id);
+      state.messages = [];
+      renderSessions();
+      renderChat();
+      return session;
+    });
+  }
+
+  function ensureActiveSession() {
+    var session = activeSession();
+    if (session) {
+      return Promise.resolve(session);
+    }
+    return createSessionRemote();
+  }
+
+  function setSending(flag) {
+    state.sending = flag;
+    sendBtn.disabled = flag;
+  }
+
+  function sendMessage() {
+    if (state.sending) {
+      return;
+    }
+    var text = messageInput.value.trim();
+    var attachments = state.pending.slice();
+    if (!text && attachments.length === 0) {
+      return;
+    }
+
+    setSending(true);
+    var targetId = null;
+
+    ensureActiveSession().then(function (session) {
+      targetId = session.id;
+      return apiJson(
+        "/api/sessions/" + encodeURIComponent(session.id) + "/messages",
+        "POST",
+        { content: text, attachments: attachments }
+      );
+    }).then(function (data) {
+      messageInput.value = "";
+      state.pending = [];
+      autoResize();
+      renderPending();
+
+      if (data.session) {
+        updateSessionLocal(data.session);
+      }
+      if (state.activeId === targetId) {
+        state.messages = state.messages.concat(Array.isArray(data.messages) ? data.messages : []);
+        renderChat();
+      }
+      state.task.status = "当前任务：消息已保存";
+      state.task.desc = "消息已写入本地数据库，自动回复将在后续版本接入模型后生成。";
+      state.task.dot = "is-done";
+      state.task.activeStep = -1;
+      state.task.done = 1;
+      renderTask();
+      return loadSessions();
+    }).then(function () {
+      setSending(false);
+    }, function (err) {
+      setSending(false);
+      toast(err && err.message ? err.message : "发送失败");
+    });
+  }
+
+  function readFileBase64(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () {
+        var result = String(reader.result || "");
+        var comma = result.indexOf(",");
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = function () {
+        reject(new Error("读取文件失败：" + file.name));
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function uploadOne(sessionId, file) {
+    if (file.size > MAX_FILE_BYTES) {
+      return Promise.reject(new Error("文件超过 20MB 上限：" + file.name));
+    }
+    return readFileBase64(file).then(function (b64) {
+      return apiJson(
+        "/api/sessions/" + encodeURIComponent(sessionId) + "/attachments",
+        "POST",
+        { name: file.name, data: b64 }
+      );
+    }).then(function (data) {
+      return data.attachment;
+    });
+  }
+
+  function uploadFiles(fileList) {
+    var files = Array.prototype.slice.call(fileList || []);
+    if (!files.length) {
+      return;
+    }
+    ensureActiveSession().then(function (session) {
+      var chain = Promise.resolve();
+      files.forEach(function (file) {
+        chain = chain.then(function () {
+          return uploadOne(session.id, file).then(function (att) {
+            state.pending.push(att);
+            renderPending();
+            toast("已添加附件：" + att.name);
+          });
+        });
+      });
+      return chain;
+    }).catch(function (err) {
+      toast(err && err.message ? err.message : "上传失败");
+    });
+  }
+
+  // ---------- 视图切换与输入框 ----------
 
   function setView(view) {
     if (["sessions", "chat", "task"].indexOf(view) === -1) {
@@ -245,77 +541,18 @@
     messageInput.style.height = Math.min(messageInput.scrollHeight, 128) + "px";
   }
 
-  function sendMessage() {
-    var text = messageInput.value.trim();
-    if (!text) {
-      return;
-    }
-
-    var session = activeSession();
-    if (!session) {
-      session = createSession("新会话");
-    }
-
-    var time = nowTime();
-    session.messages.push({ role: "owner", text: text, time: time });
-    session.summary = text.slice(0, 30);
-    session.time = time;
-
-    messageInput.value = "";
-    autoResize();
-
-    state.task.status = "当前任务：正在处理消息";
-    state.task.desc = "已收到你的消息，正在整理任务步骤（界面演示，尚未接入真实模型）。";
-    state.task.dot = "is-running";
-    state.task.activeStep = 0;
-    state.task.done = 0;
-
-    renderSessions();
-    renderChat();
-    renderTask();
-
-    var sessionId = session.id;
-    window.setTimeout(function () {
-      var target = findSession(sessionId);
-      if (!target) {
-        return;
-      }
-      target.messages.push({
-        role: "agent",
-        text: "已收到。这是界面演示版，后续会接入真实模型并在这里返回结果。",
-        time: nowTime()
-      });
-      target.summary = "已回复：" + text.slice(0, 24);
-      target.time = nowTime();
-
-      if (state.activeId === sessionId) {
-        state.task.status = "当前任务：已完成（演示）";
-        state.task.desc = "消息已处理完毕，任务面板和步骤条为占位展示。";
-        state.task.dot = "is-done";
-        state.task.activeStep = -1;
-        state.task.done = 1;
-        renderSessions();
-        renderChat();
-        renderTask();
-      }
-    }, 350);
-  }
+  // ---------- 事件绑定 ----------
 
   newSessionBtn.addEventListener("click", function () {
-    var session = createSession("");
-    renderSessions();
-    renderChat();
-    renderTask();
-    toast("已新建会话");
-    if (state.view !== "chat") {
-      setView("chat");
-    }
-    var title = window.prompt("给新会话起个名字：", session.title);
-    if (title && title.trim()) {
-      session.title = title.trim().slice(0, 40);
-      renderSessions();
-      renderChat();
-    }
+    createSessionRemote().then(function () {
+      toast("已新建会话");
+      if (state.view !== "chat") {
+        setView("chat");
+      }
+      messageInput.focus();
+    }).catch(function (err) {
+      toast("新建会话失败：" + err.message);
+    });
   });
 
   sessionList.addEventListener("click", function (event) {
@@ -331,9 +568,9 @@
     var action = actionEl.dataset.action;
 
     if (action === "select") {
-      state.activeId = session.id;
-      renderSessions();
-      renderChat();
+      if (state.activeId !== session.id) {
+        selectSession(session.id);
+      }
       if (state.view !== "chat") {
         setView("chat");
       }
@@ -341,30 +578,58 @@
     }
 
     if (action === "rename") {
-      var nextTitle = window.prompt("输入新的会话名称：", session.title);
-      if (nextTitle && nextTitle.trim()) {
-        session.title = nextTitle.trim().slice(0, 40);
-        renderSessions();
-        renderChat();
-        toast("已改名");
+      var nextTitle = window.prompt("输入新的会话名称：", session.title || "新会话");
+      if (nextTitle === null) {
+        return;
       }
+      nextTitle = nextTitle.trim();
+      if (!nextTitle) {
+        toast("会话名不能为空");
+        return;
+      }
+      apiJson("/api/sessions/" + encodeURIComponent(session.id), "PATCH", { title: nextTitle })
+        .then(function (data) {
+          if (data.session) {
+            updateSessionLocal(data.session);
+          } else {
+            session.title = nextTitle;
+          }
+          renderSessions();
+          renderChat();
+          toast("已改名");
+        })
+        .catch(function (err) {
+          toast("改名失败：" + err.message);
+        });
       return;
     }
 
     if (action === "delete") {
-      if (!window.confirm("确定删除会话「" + session.title + "」吗？")) {
+      if (!window.confirm("确定删除会话「" + (session.title || "新会话") + "」吗？")) {
         return;
       }
-      state.sessions = state.sessions.filter(function (s) {
-        return s.id !== session.id;
-      });
-      if (state.activeId === session.id) {
-        var next = state.sessions[0] || null;
-        state.activeId = next ? next.id : null;
-      }
-      renderSessions();
-      renderChat();
-      toast("已删除会话");
+      api("/api/sessions/" + encodeURIComponent(session.id), { method: "DELETE" })
+        .then(function () {
+          state.sessions = state.sessions.filter(function (s) {
+            return s.id !== session.id;
+          });
+          if (state.activeId === session.id) {
+            state.activeId = null;
+            state.messages = [];
+          }
+          state.activeId = pickActiveId();
+          saveActiveId(state.activeId);
+          renderSessions();
+          renderChat();
+          toast("已删除会话");
+          if (state.activeId) {
+            return loadMessages(state.activeId);
+          }
+          return null;
+        })
+        .catch(function (err) {
+          toast("删除失败：" + err.message);
+        });
     }
   });
 
@@ -384,7 +649,82 @@
   });
 
   attachBtn.addEventListener("click", function () {
-    toast("附件功能将在后续版本接入（占位按钮）");
+    fileInput.click();
+  });
+
+  fileInput.addEventListener("change", function () {
+    uploadFiles(fileInput.files);
+    fileInput.value = "";
+  });
+
+  pendingFiles.addEventListener("click", function (event) {
+    var btn = event.target.closest(".pending-remove");
+    if (!btn) {
+      return;
+    }
+    var index = Number(btn.dataset.index);
+    if (!isNaN(index) && index >= 0 && index < state.pending.length) {
+      state.pending.splice(index, 1);
+      renderPending();
+    }
+  });
+
+  // 拖拽文件到聊天区上传
+  function hasFiles(event) {
+    if (!event.dataTransfer) {
+      return false;
+    }
+    if (event.dataTransfer.files && event.dataTransfer.files.length) {
+      return true;
+    }
+    var types = event.dataTransfer.types || [];
+    for (var i = 0; i < types.length; i += 1) {
+      if (types[i] === "Files") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  panelChat.addEventListener("dragenter", function (event) {
+    if (hasFiles(event)) {
+      event.preventDefault();
+      panelChat.classList.add("is-dragover");
+    }
+  });
+  panelChat.addEventListener("dragover", function (event) {
+    if (hasFiles(event)) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
+      panelChat.classList.add("is-dragover");
+    }
+  });
+  panelChat.addEventListener("dragleave", function (event) {
+    if (!event.relatedTarget || !panelChat.contains(event.relatedTarget)) {
+      panelChat.classList.remove("is-dragover");
+    }
+  });
+  panelChat.addEventListener("drop", function (event) {
+    if (!hasFiles(event)) {
+      return;
+    }
+    event.preventDefault();
+    panelChat.classList.remove("is-dragover");
+    if (event.dataTransfer && event.dataTransfer.files) {
+      uploadFiles(event.dataTransfer.files);
+    }
+  });
+  // 防止文件拖到页面其他位置时浏览器直接打开文件
+  document.addEventListener("dragover", function (event) {
+    if (hasFiles(event)) {
+      event.preventDefault();
+    }
+  });
+  document.addEventListener("drop", function (event) {
+    if (hasFiles(event)) {
+      event.preventDefault();
+      panelChat.classList.remove("is-dragover");
+    }
   });
 
   tabbar.addEventListener("click", function (event) {
@@ -393,6 +733,8 @@
       setView(btn.dataset.view);
     }
   });
+
+  // ---------- 健康检查与启动 ----------
 
   function checkHealth() {
     if (typeof window.fetch !== "function") {
@@ -417,8 +759,22 @@
       });
   }
 
-  renderAll();
-  setView("chat");
-  autoResize();
-  checkHealth();
+  function boot() {
+    renderAll();
+    setView("chat");
+    autoResize();
+    checkHealth();
+    loadSessions()
+      .then(function (id) {
+        if (id) {
+          return loadMessages(id);
+        }
+        return null;
+      })
+      .catch(function (err) {
+        toast("加载会话失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  boot();
 })();

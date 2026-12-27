@@ -254,6 +254,49 @@ button:focus-visible{outline-offset:1px}
   color:#e5f2ea;
 }
 .msg-text{line-height:1.72;overflow-wrap:anywhere;font-size:12.5px;white-space:pre-wrap}
+.msg-attachments{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.msg-text + .msg-attachments{margin-top:7px}
+.msg-attach{
+  display:inline-flex;align-items:center;gap:4px;
+  max-width:100%;padding:2px 8px;
+  border:1px solid rgba(127,240,171,.22);border-radius:6px;
+  background:rgba(127,240,171,.06);color:#b9e9cc;
+  font-size:10.5px;line-height:1.6;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.msg.owner .msg-attach{border-color:rgba(127,240,171,.28);background:rgba(127,240,171,.09)}
+.msg.agent .msg-attach{border-color:#2b3731;background:#121815;color:#a9c9b6}
+
+/* 待发送附件 */
+.pending-files{
+  display:flex;flex-wrap:wrap;gap:6px;
+  margin-bottom:7px;padding:0 2px;
+}
+.pending-chip{
+  display:inline-flex;align-items:center;gap:6px;
+  max-width:100%;padding:3px 5px 3px 8px;
+  border:1px solid #2b3731;border-radius:7px;
+  background:#121815;color:#bed2c6;
+  font-size:10.5px;line-height:1.5;
+}
+.pending-name{max-width:180px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pending-size{font-family:var(--mono);font-size:9px;color:#66776e;white-space:nowrap}
+.pending-remove{
+  width:17px;height:17px;padding:0;border:0;border-radius:5px;
+  background:transparent;color:#7d9187;font-size:12px;line-height:1;cursor:pointer;
+}
+.pending-remove:hover{background:#222c27;color:#ffb3b3}
+
+/* 拖拽文件高亮 */
+.center-panel.is-dragover{position:relative;border-color:rgba(127,240,171,.5)}
+.center-panel.is-dragover::after{
+  content:"松开鼠标上传附件";
+  position:absolute;inset:0;z-index:20;
+  display:grid;place-items:center;
+  background:rgba(12,14,13,.78);color:var(--green);
+  font-size:13px;font-weight:600;letter-spacing:.04em;
+  pointer-events:none;
+}
 
 /* 输入区 */
 .composer{

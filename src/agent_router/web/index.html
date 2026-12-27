@@ -37,7 +37,7 @@
       <div class="pane-head">
         <div class="pane-title">
           <span>会话</span>
-          <span class="pane-count" id="sessionCount">2</span>
+          <span class="pane-count" id="sessionCount">0</span>
           <button type="button" class="new-btn" id="newSessionBtn">＋ 新建</button>
         </div>
         <label class="search">
@@ -48,77 +48,54 @@
           <input id="searchInput" type="search" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off">
         </label>
       </div>
-      <ul class="conv-list" id="sessionList">
-        <li class="conv-item active" data-id="s1">
-          <button type="button" class="conv-select" data-action="select">
-            <span class="conv-line">
-              <span class="conv-title">欢迎使用工作台</span>
-              <span class="conv-time">刚刚</span>
-            </span>
-            <span class="conv-sum">三栏布局与基本操作说明</span>
-          </button>
-          <div class="conv-acts">
-            <button type="button" class="conv-act" data-action="rename">改名</button>
-            <button type="button" class="conv-act danger" data-action="delete">删除</button>
-          </div>
-        </li>
-        <li class="conv-item" data-id="s2">
-          <button type="button" class="conv-select" data-action="select">
-            <span class="conv-line">
-              <span class="conv-title">今天的任务</span>
-              <span class="conv-time">10:24</span>
-            </span>
-            <span class="conv-sum">整理待办事项与进度</span>
-          </button>
-          <div class="conv-acts">
-            <button type="button" class="conv-act" data-action="rename">改名</button>
-            <button type="button" class="conv-act danger" data-action="delete">删除</button>
-          </div>
-        </li>
-      </ul>
+      <ul class="conv-list" id="sessionList"></ul>
     </aside>
+    <!-- 会话条目模板：脚本克隆后用 textContent 填内容，不用 innerHTML -->
+    <template id="sessionItemTemplate">
+      <li class="conv-item">
+        <button type="button" class="conv-select" data-action="select">
+          <span class="conv-line">
+            <span class="conv-title"></span>
+            <span class="conv-time"></span>
+          </span>
+          <span class="conv-sum"></span>
+        </button>
+        <div class="conv-acts">
+          <button type="button" class="conv-act" data-action="rename">改名</button>
+          <button type="button" class="conv-act danger" data-action="delete">删除</button>
+        </div>
+      </li>
+    </template>
 
     <!-- 中栏：聊天区 -->
     <section class="panel center-panel" id="panel-chat" aria-label="聊天">
       <div class="lane-head">
         <div class="lane-id">
-          <div class="lane-title" id="chatTitle">欢迎使用工作台</div>
-          <div class="lane-sub" id="chatSub">本地演示会话</div>
+          <div class="lane-title" id="chatTitle">未选择会话</div>
+          <div class="lane-sub" id="chatSub">在左侧选择或新建一个会话</div>
         </div>
         <div class="lane-side">
           <span class="lane-chip">本地</span>
         </div>
       </div>
       <div class="feed-scroll" id="feedScroll">
-        <div class="feed" id="messageFeed">
-          <div class="date-divider">今天</div>
-          <div class="msg agent">
-            <div class="msg-meta"><span class="who">助手</span><span class="time">刚刚</span></div>
-            <div class="msg-body"><div class="msg-text">你好，欢迎使用 agent router 工作台。左侧管理会话，中间聊天，右侧查看任务进度。</div></div>
-          </div>
-          <div class="msg owner">
-            <div class="msg-meta"><span class="who">我</span><span class="time">刚刚</span></div>
-            <div class="msg-body"><div class="msg-text">你好，我想整理一下今天的任务。</div></div>
-          </div>
-          <div class="msg agent">
-            <div class="msg-meta"><span class="who">助手</span><span class="time">刚刚</span></div>
-            <div class="msg-body"><div class="msg-text">收到。当前是界面演示版，后续版本会接入真实模型，并在这里返回结果。</div></div>
-          </div>
-        </div>
+        <div class="feed" id="messageFeed"></div>
       </div>
       <form class="composer" id="composer">
+        <div class="pending-files" id="pendingFiles" hidden></div>
         <div class="composer-toolbar">
           <div class="tool-left">
-            <button type="button" class="tool-btn" id="attachBtn" title="添加附件（占位）">
+            <button type="button" class="tool-btn" id="attachBtn" title="添加附件（可拖文件到此区域）">
               <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M8 10.6V2.4M8 2.4 5.1 5.3M8 2.4l2.9 2.9"/>
                 <path d="M2.7 10.2v2.4a1 1 0 0 0 1 1h8.6a1 1 0 0 0 1-1v-2.4"/>
               </svg>
               <span>附件</span>
             </button>
+            <input type="file" id="fileInput" multiple hidden aria-label="选择附件">
           </div>
           <div class="tool-right">
-            <span class="hint-text">Enter 发送 · Shift+Enter 换行</span>
+            <span class="hint-text">Enter 发送 · Shift+Enter 换行 · 可拖入文件</span>
           </div>
         </div>
         <div class="input-card">
