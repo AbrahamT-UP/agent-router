@@ -168,6 +168,27 @@
   var rawPos = document.getElementById("rawPos");
   var rawText = document.getElementById("rawText");
 
+  // T17 代码地图
+  var panelMap = document.getElementById("panel-map");
+  var mapDirInput = document.getElementById("mapDirInput");
+  var mapBuildBtn = document.getElementById("mapBuildBtn");
+  var mapSelect = document.getElementById("mapSelect");
+  var mapProgress = document.getElementById("mapProgress");
+  var mapProgressBar = document.getElementById("mapProgressBar");
+  var mapProgressText = document.getElementById("mapProgressText");
+  var mapHint = document.getElementById("mapHint");
+  var mapSearchInput = document.getElementById("mapSearchInput");
+  var mapSummary = document.getElementById("mapSummary");
+  var mapReportBtn = document.getElementById("mapReportBtn");
+  var mapCanvas = document.getElementById("mapCanvas");
+  var mapCanvasWrap = document.getElementById("mapCanvasWrap");
+  var mapEmpty = document.getElementById("mapEmpty");
+  var mapDetailBody = document.getElementById("mapDetailBody");
+  var mapBackBtn = document.getElementById("mapBackBtn");
+  var mapReportModal = document.getElementById("mapReportModal");
+  var mapReportCloseBtn = document.getElementById("mapReportCloseBtn");
+  var mapReportText = document.getElementById("mapReportText");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -243,6 +264,23 @@
       items: [],
       index: 0,
       loading: false
+    },
+    map: {
+      graph: null,
+      mapId: "",
+      maps: [],
+      listLoaded: false,
+      building: false,
+      pollTimer: null,
+      selectedId: null,
+      matchIds: {},
+      hoverId: null,
+      nodeById: {},
+      view: { scale: 1, tx: 60, ty: 60 },
+      dragging: false,
+      dragMoved: false,
+      lastX: 0,
+      lastY: 0
     }
   };
 
@@ -3336,8 +3374,720 @@
 
 
 
+  // ---------- T17 代码地图 ----------
+
+  function mapKindColor(kind) {
+    if (kind === "function") { return "#7ff0ab"; }
+    if (kind === "class") { return "#ffd23f"; }
+    if (kind === "file") { return "#6fb3ff"; }
+    if (kind === "module") { return "#c792ea"; }
+    return "#9aa8a0";
+  }
+
+  function mapKindName(kind) {
+    if (kind === "function") { return "函数"; }
+    if (kind === "class") { return "类"; }
+    if (kind === "file") { return "文件"; }
+    if (kind === "module") { return "模块"; }
+    return kind || "节点";
+  }
+
+  function mapEdgeName(kind) {
+    if (kind === "calls") { return "调用"; }
+    if (kind === "imports") { return "导入"; }
+    if (kind === "defines") { return "定义"; }
+    if (kind === "extends") { return "继承"; }
+    return kind || "关系";
+  }
+
+  function mapNodeLocation(node) {
+    if (!node) { return ""; }
+    if (node.kind === "module" || !node.file) {
+      return "外部模块 " + (node.name || "");
+    }
+    return node.file + ":" + (node.start_line || 0);
+  }
+
+  function mapGraph() {
+    return state.map.graph;
+  }
+
+  function mapNodes() {
+    var g = mapGraph();
+    return g && Array.isArray(g.nodes) ? g.nodes : [];
+  }
+
+  function mapEdges() {
+    var g = mapGraph();
+    return g && Array.isArray(g.edges) ? g.edges : [];
+  }
+
+  function mapLayout() {
+    var nodes = mapNodes();
+    var edges = mapEdges();
+    var groups = {};
+    nodes.forEach(function (n) {
+      var key = n.kind === "file" ? "__files__" : (n.file || ("__other_" + n.kind));
+      if (!groups[key]) { groups[key] = []; }
+      groups[key].push(n);
+    });
+    var keys = Object.keys(groups).sort();
+    var cols = Math.max(1, Math.ceil(Math.sqrt(keys.length)));
+    var cell = 230;
+    keys.forEach(function (key, gi) {
+      var gx = (gi % cols) * cell;
+      var gy = Math.floor(gi / cols) * cell;
+      var list = groups[key];
+      var radius = Math.max(22, Math.min(78, 14 * Math.sqrt(list.length)));
+      list.forEach(function (n, i) {
+        var angle = (i / Math.max(1, list.length)) * Math.PI * 2;
+        var r = list.length === 1 ? 0 : radius;
+        n._x = gx + Math.cos(angle) * r;
+        n._y = gy + Math.sin(angle) * r;
+      });
+    });
+    var degree = {};
+    edges.forEach(function (e) {
+      degree[e.from] = (degree[e.from] || 0) + 1;
+      degree[e.to] = (degree[e.to] || 0) + 1;
+    });
+    nodes.forEach(function (n) {
+      var base = (n.kind === "file" || n.kind === "class") ? 8 : 6;
+      n._r = Math.min(15, base + Math.sqrt(degree[n.id] || 0) * 1.3);
+    });
+    state.map.nodeById = {};
+    nodes.forEach(function (n) { state.map.nodeById[n.id] = n; });
+  }
+
+  function mapResize() {
+    if (!mapCanvas || !mapCanvasWrap) { return; }
+    var w = mapCanvasWrap.clientWidth || 800;
+    var h = mapCanvasWrap.clientHeight || 600;
+    var dpr = window.devicePixelRatio || 1;
+    mapCanvas.width = Math.max(1, Math.round(w * dpr));
+    mapCanvas.height = Math.max(1, Math.round(h * dpr));
+    mapDraw();
+  }
+
+  function mapToScreen(x, y) {
+    var v = state.map.view;
+    return [x * v.scale + v.tx, y * v.scale + v.ty];
+  }
+
+  function mapToWorld(sx, sy) {
+    var v = state.map.view;
+    return [(sx - v.tx) / v.scale, (sy - v.ty) / v.scale];
+  }
+
+  function mapDrawArrow(ctx, x1, y1, x2, y2, color, width) {
+    var dx = x2 - x1;
+    var dy = y2 - y1;
+    var len = Math.sqrt(dx * dx + dy * dy) || 1;
+    var ux = dx / len;
+    var uy = dy / len;
+    var size = Math.min(10, Math.max(5, width * 3.2));
+    var ax = x2 - ux * size * 1.8;
+    var ay = y2 - uy * size * 1.8;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(ax, ay);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - ux * size - uy * size * 0.5, y2 - uy * size + ux * size * 0.5);
+    ctx.lineTo(x2 - ux * size + uy * size * 0.5, y2 - uy * size - ux * size * 0.5);
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  function mapDraw() {
+    if (!mapCanvas) { return; }
+    var ctx = mapCanvas.getContext("2d");
+    if (!ctx) { return; }
+    var dpr = window.devicePixelRatio || 1;
+    var w = mapCanvas.width / dpr;
+    var h = mapCanvas.height / dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    var nodes = mapNodes();
+    var byId = state.map.nodeById || {};
+    var selectedId = state.map.selectedId;
+    var matchIds = state.map.matchIds || {};
+    var view = state.map.view;
+
+    mapEdges().forEach(function (e) {
+      var a = byId[e.from];
+      var b = byId[e.to];
+      if (!a || !b) { return; }
+      var p1 = mapToScreen(a._x, a._y);
+      var p2 = mapToScreen(b._x, b._y);
+      var dx = p2[0] - p1[0];
+      var dy = p2[1] - p1[1];
+      var len = Math.sqrt(dx * dx + dy * dy) || 1;
+      var x1 = p1[0] + (dx / len) * (a._r || 6) * view.scale;
+      var y1 = p1[1] + (dy / len) * (a._r || 6) * view.scale;
+      var x2 = p2[0] - (dx / len) * (b._r || 6) * view.scale;
+      var y2 = p2[1] - (dy / len) * (b._r || 6) * view.scale;
+      var hi = selectedId && (e.from === selectedId || e.to === selectedId);
+      var col = e.kind === "calls" ? "rgba(127,240,171," : (e.kind === "imports" ? "rgba(111,179,255," : "rgba(160,175,168,");
+      var alpha = hi ? "0.85)" : (selectedId ? "0.13)" : "0.34)");
+      mapDrawArrow(ctx, x1, y1, x2, y2, col + alpha, hi ? 1.8 : 0.9);
+    });
+
+    nodes.forEach(function (n) {
+      var p = mapToScreen(n._x, n._y);
+      var r = Math.max(3, (n._r || 6) * view.scale);
+      if (p[0] < -r || p[1] < -r || p[0] > w + r || p[1] > h + r) { return; }
+      var color = mapKindColor(n.kind);
+      if (matchIds[n.id]) {
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], r + 5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(255,210,63,0.28)";
+        ctx.fill();
+        ctx.strokeStyle = "#ffd23f";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      if (n.id === selectedId) {
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], r + 5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(127,240,171,0.22)";
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], r, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      if (n.kind === "file") {
+        ctx.strokeStyle = "#d9efff";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      var showLabel = view.scale >= 0.85 || n.id === selectedId || matchIds[n.id] || n.id === state.map.hoverId || n.kind === "file";
+      if (showLabel && view.scale >= 0.45) {
+        ctx.font = "11px sans-serif";
+        ctx.fillStyle = n.id === selectedId ? "#ffffff" : "#cfdcd4";
+        var label = n.qualname || n.name || "";
+        if (label.length > 26) { label = label.slice(0, 25) + "…"; }
+        ctx.fillText(label, p[0] + r + 4, p[1] + 4);
+      }
+    });
+  }
+
+  function mapHitTest(sx, sy) {
+    var wpt = mapToWorld(sx, sy);
+    var best = null;
+    var bestDist = Infinity;
+    mapNodes().forEach(function (n) {
+      var dx = n._x - wpt[0];
+      var dy = n._y - wpt[1];
+      var d = dx * dx + dy * dy;
+      var r = (n._r || 6) + 8 / state.map.view.scale;
+      if (d <= r * r && d < bestDist) {
+        best = n;
+        bestDist = d;
+      }
+    });
+    return best;
+  }
+
+  function mapRenderDetail(node) {
+    if (!mapDetailBody) { return; }
+    mapDetailBody.textContent = "";
+    if (!node) {
+      mapDetailBody.className = "map-detail-body map-detail-empty";
+      mapDetailBody.textContent = "点击图上的节点，这里会显示文件:行号、被谁调用、调用了谁和证据等级。";
+      return;
+    }
+    mapDetailBody.className = "map-detail-body";
+    function add(tag, cls, text) {
+      var el = document.createElement(tag);
+      if (cls) { el.className = cls; }
+      if (typeof text === "string") { el.textContent = text; }
+      mapDetailBody.appendChild(el);
+      return el;
+    }
+    add("div", "map-node-title", node.qualname || node.name || node.id);
+    add("div", "map-node-row", "类型：" + mapKindName(node.kind) + "（" + node.kind + "）");
+    var loc = mapNodeLocation(node);
+    if (node.end_line) { loc += "（第 " + node.start_line + "–" + node.end_line + " 行）"; }
+    add("div", "map-node-loc", loc);
+    if (node.lang) { add("div", "map-node-row", "语言：" + node.lang); }
+
+    var callers = [];
+    var callees = [];
+    var other = [];
+    var evidence = {};
+    mapEdges().forEach(function (e) {
+      if (e.kind === "calls" && e.to === node.id) {
+        var src = state.map.nodeById[e.from];
+        if (src) { callers.push({ node: src, edge: e }); evidence[e.label] = true; }
+      }
+      if (e.kind === "calls" && e.from === node.id) {
+        var dst = state.map.nodeById[e.to];
+        if (dst) { callees.push({ node: dst, edge: e }); evidence[e.label] = true; }
+      }
+      if (e.kind !== "calls" && (e.from === node.id || e.to === node.id)) {
+        other.push(e);
+        evidence[e.label] = true;
+      }
+    });
+
+    function addRelation(title, items) {
+      add("div", "map-node-row", title + "（" + items.length + "）：");
+      if (!items.length) {
+        add("div", "map-node-row", "（暂无）");
+        return;
+      }
+      var ul = add("ul", "map-node-list", "");
+      items.slice(0, 40).forEach(function (it) {
+        var li = document.createElement("li");
+        var target = it.node;
+        li.textContent = (target.qualname || target.name) + "（" + mapNodeLocation(target) +
+          " · 第 " + it.edge.line + " 行）";
+        var badge = document.createElement("span");
+        badge.className = "map-badge " + it.edge.label;
+        badge.textContent = it.edge.label;
+        li.appendChild(badge);
+        ul.appendChild(li);
+      });
+      if (items.length > 40) {
+        add("div", "map-node-row", "……还有 " + (items.length - 40) + " 个");
+      }
+    }
+    addRelation("被谁调用", callers);
+    addRelation("调用了谁", callees);
+    if (other.length) {
+      add("div", "map-node-row", "其他关系（" + other.length + "）：");
+      var ul2 = add("ul", "map-node-list", "");
+      other.slice(0, 30).forEach(function (e) {
+        var peer = state.map.nodeById[e.from === node.id ? e.to : e.from];
+        var dir = e.from === node.id ? "→" : "←";
+        var li = document.createElement("li");
+        li.textContent = mapEdgeName(e.kind) + " " + dir + " " +
+          (peer ? (peer.qualname || peer.name) : e.to) + "（第 " + e.line + " 行）";
+        var badge = document.createElement("span");
+        badge.className = "map-badge " + e.label;
+        badge.textContent = e.label;
+        li.appendChild(badge);
+        ul2.appendChild(li);
+      });
+    }
+    var evKeys = Object.keys(evidence);
+    if (evKeys.length) {
+      add("div", "map-node-row", "证据等级：" + evKeys.join(" / "));
+    }
+  }
+
+  function mapSelectNode(node, center) {
+    state.map.selectedId = node ? node.id : null;
+    mapRenderDetail(node);
+    if (node && center) {
+      var w = mapCanvasWrap.clientWidth || 800;
+      var h = mapCanvasWrap.clientHeight || 600;
+      state.map.view.tx = w / 2 - node._x * state.map.view.scale;
+      state.map.view.ty = h / 2 - node._y * state.map.view.scale;
+    }
+    mapDraw();
+  }
+
+  function mapShowHint(text) {
+    if (!mapHint) { return; }
+    if (text) {
+      mapHint.textContent = text;
+      mapHint.hidden = false;
+    } else {
+      mapHint.textContent = "";
+      mapHint.hidden = true;
+    }
+  }
+
+  function mapRenderSummary(extra) {
+    if (!mapSummary) { return; }
+    var g = mapGraph();
+    if (!g) {
+      mapSummary.textContent = "还没有加载地图";
+      return;
+    }
+    var s = g.summary || {};
+    var nodes = mapNodes().length;
+    var edges = mapEdges().length;
+    var parts = [
+      "文件 " + (s.files || 0),
+      "函数 " + (s.functions || 0),
+      "节点 " + nodes,
+      "边 " + edges,
+      g.treesitter ? "tree-sitter" : "正则解析"
+    ];
+    if (extra) { parts.unshift(extra); }
+    mapSummary.textContent = parts.join(" · ");
+  }
+
+  function mapLoadMap(id) {
+    if (!id) { return Promise.resolve(); }
+    return api("/api/map?id=" + encodeURIComponent(id)).then(function (data) {
+      if (!data || (!data.nodes && !(data.graph && data.graph.nodes))) {
+        throw new Error(data && data.message ? data.message : "地图数据为空");
+      }
+      var graph = {
+        nodes: data.nodes || (data.graph && data.graph.nodes) || [],
+        edges: data.edges || (data.graph && data.graph.edges) || [],
+        summary: data.summary || {},
+        project_dir: data.project_dir || "",
+        project_name: data.project_name || "",
+        built_at: data.built_at || "",
+        hint: data.hint || "",
+        treesitter: !!data.treesitter
+      };
+      state.map.graph = graph;
+      state.map.mapId = data.map_id || data.id || id;
+      state.map.selectedId = null;
+      state.map.matchIds = {};
+      state.map.hoverId = null;
+      state.map.view = { scale: 1, tx: 60, ty: 60 };
+      mapLayout();
+      if (mapEmpty) { mapEmpty.hidden = true; }
+      mapRenderSummary();
+      mapShowHint(graph.hint);
+      mapRenderDetail(null);
+      if (mapSelect) { mapSelect.value = state.map.mapId; }
+      window.setTimeout(mapResize, 0);
+      mapResize();
+      return data;
+    });
+  }
+
+  function mapLoadList(selectId) {
+    return api("/api/map/list").then(function (data) {
+      var maps = Array.isArray(data.maps) ? data.maps : (Array.isArray(data.items) ? data.items : []);
+      state.map.maps = maps;
+      state.map.listLoaded = true;
+      if (mapSelect) {
+        mapSelect.textContent = "";
+        var opt0 = document.createElement("option");
+        opt0.value = "";
+        opt0.textContent = maps.length ? "（选择已有地图）" : "（还没有）";
+        mapSelect.appendChild(opt0);
+        maps.forEach(function (m) {
+          var opt = document.createElement("option");
+          opt.value = m.id;
+          var label = (m.project_name || m.dir || m.id) + "（" +
+            (m.files || 0) + " 文件 / " + (m.nodes || 0) + " 节点）";
+          opt.textContent = label;
+          mapSelect.appendChild(opt);
+        });
+        if (selectId) {
+          mapSelect.value = selectId;
+        } else if (state.map.mapId) {
+          mapSelect.value = state.map.mapId;
+        }
+      }
+      if (!state.map.graph && maps.length) {
+        return mapLoadMap(selectId || maps[0].id);
+      }
+      if (selectId && selectId !== state.map.mapId) {
+        return mapLoadMap(selectId);
+      }
+      return null;
+    }).catch(function (err) {
+      if (mapProgressText) {
+        mapProgressText.textContent = "读取地图列表失败：" + (err && err.message ? err.message : "网络错误");
+      }
+    });
+  }
+
+  function mapPollBuild(buildId) {
+    if (state.map.pollTimer) {
+      window.clearTimeout(state.map.pollTimer);
+      state.map.pollTimer = null;
+    }
+    api("/api/map?id=" + encodeURIComponent(buildId)).then(function (data) {
+      var percent = typeof data.progress === "number" ? data.progress : 0;
+      if (mapProgress) { mapProgress.hidden = false; }
+      if (mapProgressBar) { mapProgressBar.style.width = Math.max(0, Math.min(100, percent)) + "%"; }
+      if (mapProgressText) { mapProgressText.textContent = data.message || "正在生成地图…"; }
+      if (data.status === "done") {
+        state.map.building = false;
+        if (mapBuildBtn) { mapBuildBtn.disabled = false; }
+        if (mapProgressBar) { mapProgressBar.style.width = "100%"; }
+        var res = data.result || {};
+        if (mapProgressText) {
+          mapProgressText.textContent = data.message || "地图生成完成";
+        }
+        var hint = res.hint || "";
+        if (hint) { mapShowHint(hint); }
+        var mapId = data.map_id || res.map_id || "";
+        var msg = res.message || "地图已生成";
+        toast("地图已生成：" + msg);
+        mapLoadList(mapId).then(function () {
+          if (mapId) { return mapLoadMap(mapId); }
+          return null;
+        }).catch(function (err) {
+          toast("加载地图失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+        return;
+      }
+      if (data.status === "failed") {
+        state.map.building = false;
+        if (mapBuildBtn) { mapBuildBtn.disabled = false; }
+        var errMsg = data.message || "地图生成失败";
+        if (mapProgressText) { mapProgressText.textContent = errMsg; }
+        toast(errMsg);
+        return;
+      }
+      state.map.pollTimer = window.setTimeout(function () { mapPollBuild(buildId); }, 350);
+    }).catch(function (err) {
+      if (mapProgressText) {
+        mapProgressText.textContent = "查询进度失败：" + (err && err.message ? err.message : "网络错误");
+      }
+      state.map.pollTimer = window.setTimeout(function () { mapPollBuild(buildId); }, 800);
+    });
+  }
+
+  function mapStartBuild() {
+    if (state.map.building) { return; }
+    var dir = mapDirInput ? mapDirInput.value.trim() : "";
+    if (!dir) {
+      toast("请填写项目目录");
+      if (mapDirInput) { mapDirInput.focus(); }
+      return;
+    }
+    state.map.building = true;
+    if (mapBuildBtn) { mapBuildBtn.disabled = true; }
+    if (mapProgress) { mapProgress.hidden = false; }
+    if (mapProgressBar) { mapProgressBar.style.width = "4%"; }
+    if (mapProgressText) { mapProgressText.textContent = "正在提交生成任务…"; }
+    apiJson("/api/map/build", "POST", { dir: dir }).then(function (data) {
+      var buildId = data.build_id || data.id;
+      if (!buildId) {
+        throw new Error(data.message || "后端没有返回 build 编号");
+      }
+      if (mapProgressText) { mapProgressText.textContent = data.message || "已开始生成地图…"; }
+      mapPollBuild(buildId);
+    }).catch(function (err) {
+      state.map.building = false;
+      if (mapBuildBtn) { mapBuildBtn.disabled = false; }
+      var msg = "生成失败：" + (err && err.message ? err.message : "网络错误");
+      if (mapProgressText) { mapProgressText.textContent = msg; }
+      toast(msg);
+    });
+  }
+
+  function mapLocalSearch(q) {
+    var keyword = (q || "").trim().toLowerCase();
+    var matches = [];
+    mapNodes().forEach(function (n) {
+      var hay = [n.name, n.qualname, n.file, n.id].filter(Boolean).join(" ").toLowerCase();
+      if (keyword && hay.indexOf(keyword) !== -1) {
+        matches.push({ id: n.id, name: n.name, qualname: n.qualname, file: n.file, line: n.start_line, kind_raw: n.kind });
+      }
+    });
+    return matches;
+  }
+
+  function mapApplySearch(q, matches) {
+    state.map.matchIds = {};
+    var firstNode = null;
+    (matches || []).forEach(function (m) {
+      if (!m || !m.id) { return; }
+      state.map.matchIds[m.id] = true;
+      if (!firstNode && state.map.nodeById[m.id]) {
+        firstNode = state.map.nodeById[m.id];
+      }
+    });
+    var count = Object.keys(state.map.matchIds).length;
+    if (firstNode) {
+      mapSelectNode(firstNode, true);
+    } else {
+      mapDraw();
+    }
+    mapRenderSummary("搜索「" + q + "」：" + count + " 个匹配");
+  }
+
+  function mapRunSearch() {
+    var q = mapSearchInput ? mapSearchInput.value.trim() : "";
+    if (!q) {
+      state.map.matchIds = {};
+      mapDraw();
+      mapRenderSummary();
+      return;
+    }
+    if (!state.map.mapId) {
+      toast("还没有加载地图");
+      return;
+    }
+    api("/api/map/search?q=" + encodeURIComponent(q) + "&id=" + encodeURIComponent(state.map.mapId))
+      .then(function (data) {
+        var matches = Array.isArray(data.matches) ? data.matches : [];
+        mapApplySearch(q, matches);
+        if (!matches.length) {
+          toast("没有找到匹配「" + q + "」的符号或文件");
+        }
+      })
+      .catch(function (err) {
+        var local = mapLocalSearch(q);
+        mapApplySearch(q, local);
+        toast("搜索接口出错，已在本地搜索：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function mapShowReport() {
+    if (!state.map.mapId) {
+      toast("还没有加载地图");
+      return;
+    }
+    var url = "/api/map/report?id=" + encodeURIComponent(state.map.mapId);
+    if (typeof window.fetch !== "function") {
+      toast("当前浏览器不支持打开报告");
+      return;
+    }
+    window.fetch(url).then(function (res) {
+      return res.text().then(function (text) {
+        if (!res.ok) {
+          var msg = "读取报告失败（" + res.status + "）";
+          try {
+            var parsed = JSON.parse(text);
+            if (parsed && parsed.error) { msg = parsed.error; }
+          } catch (e) { /* 保留通用中文提示 */ }
+          throw new Error(msg);
+        }
+        return text;
+      });
+    }).then(function (text) {
+      if (mapReportText) { mapReportText.textContent = text; }
+      if (mapReportModal) { mapReportModal.hidden = false; }
+    }).catch(function (err) {
+      toast(err && err.message ? err.message : "打开报告失败");
+    });
+  }
+
+  function mapBindEvents() {
+    if (mapBuildBtn) {
+      mapBuildBtn.addEventListener("click", mapStartBuild);
+    }
+    if (mapDirInput) {
+      mapDirInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          mapStartBuild();
+        }
+      });
+    }
+    if (mapSelect) {
+      mapSelect.addEventListener("change", function () {
+        if (!mapSelect.value) { return; }
+        mapLoadMap(mapSelect.value).catch(function (err) {
+          toast("加载地图失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      });
+    }
+    if (mapSearchInput) {
+      mapSearchInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          mapRunSearch();
+        }
+      });
+      mapSearchInput.addEventListener("input", function () {
+        if (!mapSearchInput.value.trim()) {
+          state.map.matchIds = {};
+          mapRenderSummary();
+          mapDraw();
+        }
+      });
+    }
+    if (mapReportBtn) {
+      mapReportBtn.addEventListener("click", mapShowReport);
+    }
+    if (mapBackBtn) {
+      mapBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (mapReportCloseBtn) {
+      mapReportCloseBtn.addEventListener("click", function () {
+        if (mapReportModal) { mapReportModal.hidden = true; }
+      });
+    }
+    if (mapReportModal) {
+      mapReportModal.addEventListener("click", function (event) {
+        if (event.target === mapReportModal) { mapReportModal.hidden = true; }
+      });
+    }
+    if (mapCanvas) {
+      mapCanvas.addEventListener("wheel", function (event) {
+        event.preventDefault();
+        if (!state.map.graph) { return; }
+        var rect = mapCanvas.getBoundingClientRect();
+        var sx = event.clientX - rect.left;
+        var sy = event.clientY - rect.top;
+        var before = mapToWorld(sx, sy);
+        var factor = event.deltaY < 0 ? 1.12 : 0.89;
+        state.map.view.scale = Math.max(0.15, Math.min(4.5, state.map.view.scale * factor));
+        state.map.view.tx = sx - before[0] * state.map.view.scale;
+        state.map.view.ty = sy - before[1] * state.map.view.scale;
+        mapDraw();
+      }, { passive: false });
+
+      mapCanvas.addEventListener("mousedown", function (event) {
+        if (!state.map.graph) { return; }
+        state.map.dragging = true;
+        state.map.dragMoved = false;
+        state.map.lastX = event.clientX;
+        state.map.lastY = event.clientY;
+        mapCanvas.classList.add("is-dragging");
+      });
+
+      window.addEventListener("mousemove", function (event) {
+        if (!state.map.graph) { return; }
+        if (!state.map.dragging) {
+          var rect = mapCanvas.getBoundingClientRect();
+          var ox = event.clientX - rect.left;
+          var oy = event.clientY - rect.top;
+          if (ox >= 0 && oy >= 0 && ox <= rect.width && oy <= rect.height) {
+            var hit = mapHitTest(ox, oy);
+            var hid = hit ? hit.id : null;
+            if (hid !== state.map.hoverId) {
+              state.map.hoverId = hid;
+              mapDraw();
+            }
+          }
+          return;
+        }
+        var dx = event.clientX - state.map.lastX;
+        var dy = event.clientY - state.map.lastY;
+        if (Math.abs(dx) + Math.abs(dy) > 2) { state.map.dragMoved = true; }
+        state.map.view.tx += dx;
+        state.map.view.ty += dy;
+        state.map.lastX = event.clientX;
+        state.map.lastY = event.clientY;
+        mapDraw();
+      });
+
+      window.addEventListener("mouseup", function (event) {
+        if (!state.map.dragging) { return; }
+        state.map.dragging = false;
+        mapCanvas.classList.remove("is-dragging");
+        if (!state.map.dragMoved) {
+          var rect = mapCanvas.getBoundingClientRect();
+          var ox = event.clientX - rect.left;
+          var oy = event.clientY - rect.top;
+          var node = mapHitTest(ox, oy);
+          mapSelectNode(node, false);
+        }
+      });
+    }
+    window.addEventListener("resize", function () {
+      if (state.view === "map") { mapResize(); }
+    });
+  }
+
   function setView(view) {
-    if (["sessions", "chat", "task", "git", "settings"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "git", "map", "settings"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -3384,6 +4134,17 @@
       loadRemoteHosts();
       loadCompressSetting();
       loadCompressStats();
+    }
+    if (view === "map") {
+      window.setTimeout(mapResize, 0);
+      mapResize();
+      if (!state.map.listLoaded) {
+        mapLoadList();
+      } else if (!state.map.graph && state.map.maps.length) {
+        mapLoadMap(state.map.maps[0].id).catch(function (err) {
+          toast("加载地图失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      }
     }
     if (view === "chat") {
       messageInput.focus();
@@ -4003,6 +4764,7 @@
 
   function boot() {
     renderAll();
+    mapBindEvents();
     setView("chat");
     autoResize();
     checkHealth();

@@ -571,6 +571,57 @@
         </div>
       </div>
     </section>
+
+    <!-- T17 代码地图页签：选目录生成图、进度条、画布、搜索与报告 -->
+    <section class="panel map-panel" id="panel-map" aria-label="代码地图">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">代码地图</div>
+          <div class="lane-sub">把项目的函数、类、导入和调用关系画成一张可点的图</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="mapBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="map-toolbar">
+        <label class="map-dir-field">
+          <span>项目目录</span>
+          <input id="mapDirInput" type="text" placeholder="填写或粘贴项目文件夹的完整路径" autocomplete="off" aria-label="项目目录">
+        </label>
+        <button type="button" class="task-btn primary" id="mapBuildBtn">生成/更新地图</button>
+        <label class="map-dir-field map-select-field">
+          <span>已生成的地图</span>
+          <select id="mapSelect" aria-label="已生成的地图">
+            <option value="">（还没有）</option>
+          </select>
+        </label>
+      </div>
+      <div class="map-progress-row">
+        <div class="map-progress" id="mapProgress" hidden>
+          <div class="map-progress-bar" id="mapProgressBar"></div>
+        </div>
+        <div class="map-progress-text" id="mapProgressText">选好项目目录后点「生成/更新地图」，也可以从右侧选一张已有的地图。</div>
+      </div>
+      <div class="map-hint" id="mapHint" hidden></div>
+      <div class="map-topline">
+        <label class="map-search">
+          <input id="mapSearchInput" type="search" placeholder="搜索符号或文件名，回车高亮" aria-label="搜索符号或文件名" autocomplete="off">
+        </label>
+        <span class="map-summary" id="mapSummary">还没有加载地图</span>
+        <button type="button" class="task-btn" id="mapReportBtn">打开 report.md 报告</button>
+      </div>
+      <div class="map-main">
+        <div class="map-canvas-wrap" id="mapCanvasWrap">
+          <canvas id="mapCanvas"></canvas>
+          <div class="map-canvas-tip">滚轮缩放 · 按住拖动 · 点节点看详情</div>
+          <div class="map-empty" id="mapEmpty">还没有加载地图。先在上面填项目目录并点「生成/更新地图」。</div>
+        </div>
+        <aside class="map-detail" id="mapDetail" aria-label="节点详情">
+          <div class="map-detail-title">节点详情</div>
+          <div class="map-detail-body map-detail-empty" id="mapDetailBody">点击图上的节点，这里会显示文件:行号、被谁调用、调用了谁和证据等级。</div>
+        </aside>
+      </div>
+    </section>
   </main>
 
   <nav class="tabbar" id="tabbar" aria-label="视图切换">
@@ -578,10 +629,20 @@
     <button type="button" class="tab-btn is-active" data-view="chat" aria-pressed="true">聊天</button>
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
     <button type="button" class="tab-btn" data-view="git" aria-pressed="false">Git</button>
+    <button type="button" class="tab-btn" data-view="map" aria-pressed="false">地图</button>
     <button type="button" class="tab-btn" data-view="settings" aria-pressed="false">设置</button>
   </nav>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="modal-backdrop" id="mapReportModal" hidden>
+  <div class="raw-modal map-report-modal" role="dialog" aria-modal="true" aria-labelledby="mapReportTitle">
+    <div class="raw-head">
+      <span class="task-section-title" id="mapReportTitle">report.md 报告</span>
+      <button type="button" class="task-btn" id="mapReportCloseBtn">关闭</button>
+    </div>
+    <pre class="map-report-text" id="mapReportText"></pre>
+  </div>
+</div>
 <div class="modal-backdrop" id="rawModal" hidden>
   <div class="raw-modal" role="dialog" aria-modal="true" aria-labelledby="rawTitle">
     <div class="raw-head">

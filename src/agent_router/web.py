@@ -71,6 +71,14 @@ T14b SSH 与云主机接口：
 T16 说话档位接口：
   GET    /api/voice                          当前档位与四档说明（?task_id= 查任务临时覆盖）
   POST   /api/voice                          改全局档位 {"level"}；带 task_id 只改该任务临时覆盖
+
+T17 代码地图接口：
+  POST   /api/map/build                      后台生成/更新地图 {"dir"}，返回 build_id 可轮询
+  GET    /api/map?id=<build_id 或 map_id>    查进度 / 取整张地图
+  GET    /api/map/list                       已生成的地图列表
+  GET    /api/map/search?q=<关键词>&id=      搜符号或文件名
+  GET    /api/map/report?id=<map_id>         取 report.md 中文报告
+  POST   /api/map/query                      查图 {"symbol"|"path"|"explain", "id"?}
 """
 
 from __future__ import annotations
@@ -81,11 +89,14 @@ import json
 import logging
 import mimetypes
 import re
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
+from . import codemap
 from . import compress
 from . import config as cfgmod
 from . import coordinator, db, executor, git_hosts, mobile, notifications, remote_hosts, review, voice
@@ -848,6 +859,22 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._remote_list_hosts()
             return
 
+        if path == "/api/map/list":
+            self._map_list()
+            return
+
+        if path == "/api/map":
+            self._map_get()
+            return
+
+        if path == "/api/map/search":
+            self._map_search()
+            return
+
+        if path == "/api/map/report":
+            self._map_report()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -1023,6 +1050,15 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/remote/probe-port" and method == "POST":
             self._remote_probe_port()
+            return
+
+        # ---------- T17 代码地图 ----------
+        if path == "/api/map/build" and method == "POST":
+            self._map_build_start()
+            return
+
+        if path == "/api/map/query" and method == "POST":
+            self._map_query_post()
             return
 
         self._api_error(404, "接口不存在")
@@ -3166,6 +3202,300 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
     # ---------- 请求体读取与大小限制 ----------
 
+    # ---------- T17 代码地图 ----------
+
+    def _map_list(self) -> None:
+        try:
+            maps = codemap.list_maps()
+        except Exception as exc:
+            self._api_error(500, f"读取地图列表失败：{exc}")
+            return
+        message = (
+            f"共 {len(maps)} 张代码地图。" if maps else "还没有生成过代码地图，可以用「生成/更新地图」建一张。"
+        )
+        self._send_json(
+            {
+                "ok": True,
+                "maps": maps,
+                "items": maps,
+                "projects": maps,
+                "count": len(maps),
+                "message": message,
+            }
+        )
+
+    def _map_get(self) -> None:
+        params = parse_qs(urlsplit(self.path).query)
+        mid = (params.get("id") or [""])[0].strip()
+        if not mid:
+            self._api_error(400, "缺少地图编号 id")
+            return
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", mid):
+            self._api_error(400, "地图编号格式不对")
+            return
+        with self.server.map_lock:
+            record = self.server.map_builds.get(mid)
+            if record is not None:
+                payload = dict(record)
+        if record is not None:
+            payload["ok"] = True
+            payload["id"] = mid
+            payload["build_id"] = mid
+            if payload.get("status") == "done" and isinstance(payload.get("result"), dict):
+                payload.setdefault("map_id", payload["result"].get("map_id", ""))
+            self._send_json(payload)
+            return
+        graph = codemap.load_graph(map_id=mid)
+        if graph is None:
+            self._api_error(404, "没有找到这张地图，可能还没生成或已被删除。")
+            return
+        payload = dict(graph)
+        payload["ok"] = True
+        payload["id"] = mid
+        payload["map_id"] = mid
+        payload["message"] = f"已加载「{graph.get('project_name', '')}」的代码地图。"
+        payload["report_url"] = f"/api/map/report?id={mid}"
+        payload["graph"] = {
+            "nodes": graph.get("nodes") or [],
+            "edges": graph.get("edges") or [],
+        }
+        self._send_json(payload)
+
+    def _map_search(self) -> None:
+        params = parse_qs(urlsplit(self.path).query)
+        q = (params.get("q") or [""])[0].strip()
+        if not q:
+            self._api_error(400, "请输入要搜索的符号或文件名")
+            return
+        mid = (params.get("id") or params.get("map_id") or [""])[0].strip()
+        graph = None
+        if mid:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", mid):
+                self._api_error(400, "地图编号格式不对")
+                return
+            graph = codemap.load_graph(map_id=mid)
+            if graph is None:
+                self._api_error(404, "没有找到这张地图，可能还没生成或已被删除。")
+                return
+        else:
+            maps = codemap.list_maps()
+            if maps:
+                graph = codemap.load_graph(map_id=maps[0]["id"])
+        if graph is None:
+            self._api_error(404, "还没有生成任何代码地图，请先点「生成/更新地图」。")
+            return
+        result = codemap.search(q, graph=graph)
+        result["ok"] = True
+        result["map_id"] = mid or codemap._hash_project(
+            Path(graph.get("project_dir") or ".")
+        )
+        self._send_json(result)
+
+    def _map_report(self) -> None:
+        params = parse_qs(urlsplit(self.path).query)
+        mid = (params.get("id") or [""])[0].strip()
+        if not mid:
+            self._api_error(400, "缺少地图编号 id")
+            return
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", mid):
+            self._api_error(400, "地图编号格式不对")
+            return
+        report_path = codemap.projects_root() / mid / "report.md"
+        try:
+            text = report_path.read_text(encoding="utf-8")
+        except OSError:
+            self._api_error(404, "还没有生成这张地图的报告。")
+            return
+        raw = text.encode("utf-8")
+        self._send_bytes(
+            200,
+            "text/markdown; charset=utf-8",
+            raw,
+            send_body=True,
+            cache_control="no-store",
+        )
+
+    def _map_build_start(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        raw_dir = data.get("dir") or data.get("project_dir")
+        if not isinstance(raw_dir, str) or not raw_dir.strip():
+            self._api_error(400, "请填写项目目录")
+            return
+        try:
+            p = Path(raw_dir.strip()).expanduser().resolve()
+        except OSError as exc:
+            self._api_error(400, f"项目目录不对：{exc}")
+            return
+        if not p.exists():
+            self._api_error(404, f"项目目录不存在：{p}")
+            return
+        if not p.is_dir():
+            self._api_error(400, f"这不是一个目录：{p}")
+            return
+        with self.server.map_lock:
+            self.server.map_seq += 1
+            build_id = f"build_{self.server.map_seq}_{int(time.time() * 1000)}"
+            record = {
+                "id": build_id,
+                "build_id": build_id,
+                "dir": str(p),
+                "project_dir": str(p),
+                "project_name": p.name,
+                "map_id": codemap._hash_project(p),
+                "status": "running",
+                "progress": 0,
+                "message": "已开始生成地图",
+                "started_at": time.time(),
+                "finished_at": None,
+                "result": None,
+            }
+            self.server.map_builds[build_id] = record
+            # 最多保留最近 50 条构建记录，防止内存无限增长
+            if len(self.server.map_builds) > 50:
+                oldest = sorted(
+                    self.server.map_builds.items(), key=lambda kv: kv[1].get("started_at", 0)
+                )[: len(self.server.map_builds) - 50]
+                for key, val in oldest:
+                    if val.get("status") != "running":
+                        self.server.map_builds.pop(key, None)
+        thread = threading.Thread(
+            target=self._run_map_build,
+            args=(build_id, p),
+            name=f"codemap-build-{build_id}",
+            daemon=True,
+        )
+        thread.start()
+        self._send_json(
+            {
+                "ok": True,
+                "build_id": build_id,
+                "id": build_id,
+                "map_id": record["map_id"],
+                "status": "running",
+                "progress": 0,
+                "message": "已开始生成地图，正在后台解析…",
+            }
+        )
+
+    def _run_map_build(self, build_id: str, p: Path) -> None:
+        def on_progress(event: dict) -> None:
+            percent = int(event.get("percent", 0) or 0)
+            msg = event.get("message") or "正在生成地图…"
+            with self.server.map_lock:
+                rec = self.server.map_builds.get(build_id)
+                if rec is None:
+                    return
+                rec["progress"] = percent
+                rec["message"] = msg
+                rec["stage"] = event.get("stage", "")
+                if event.get("map_id"):
+                    rec["map_id"] = event["map_id"]
+
+        try:
+            result = codemap.build_map(p, progress=on_progress)
+            with self.server.map_lock:
+                rec = self.server.map_builds.get(build_id)
+                if rec is not None:
+                    rec["status"] = "done"
+                    rec["progress"] = 100
+                    rec["result"] = result
+                    rec["map_id"] = result.get("map_id", rec.get("map_id", ""))
+                    rec["finished_at"] = time.time()
+                    rec["message"] = "地图生成完成：" + result.get("message", "")
+        except Exception as exc:
+            with self.server.map_lock:
+                rec = self.server.map_builds.get(build_id)
+                if rec is not None:
+                    rec["status"] = "failed"
+                    rec["error"] = f"生成失败：{exc}"
+                    rec["message"] = f"生成失败：{exc}"
+                    rec["finished_at"] = time.time()
+
+    def _map_query_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        # 选地图：优先显式 id/map_id，其次 dir/project_dir，再退回最近一张
+        graph = None
+        mid = ""
+        explicit_id = data.get("id") or data.get("map_id")
+        if isinstance(explicit_id, str) and explicit_id.strip():
+            mid = explicit_id.strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", mid):
+                self._api_error(400, "地图编号格式不对")
+                return
+            graph = codemap.load_graph(map_id=mid)
+            if graph is None:
+                self._api_error(404, "没有找到这张地图，可能还没生成或已被删除。")
+                return
+        else:
+            raw_dir = data.get("dir") or data.get("project_dir")
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                p = Path(raw_dir.strip()).expanduser()
+                if not p.is_dir():
+                    self._api_error(404, f"项目目录不存在：{p}")
+                    return
+                mid = codemap._hash_project(p.resolve())
+                graph = codemap.load_graph(project_dir=p)
+                if graph is None:
+                    self._api_error(404, "还没有为这个目录生成地图，请先生成/更新地图。")
+                    return
+            else:
+                maps = codemap.list_maps()
+                if not maps:
+                    self._api_error(404, "还没有生成任何代码地图，请先生成/更新地图。")
+                    return
+                mid = maps[0]["id"]
+                graph = codemap.load_graph(map_id=mid)
+                if graph is None:
+                    self._api_error(404, "地图文件读不了，请重新生成。")
+                    return
+
+        mode = str(data.get("type") or data.get("mode") or data.get("action") or "").strip().lower()
+        want_explain = ("explain" in data and data.get("explain") is not None) or mode == "explain"
+        want_path = ("path" in data and data.get("path") is not None) or (
+            "from" in data and "to" in data
+        ) or mode == "path"
+        if want_explain:
+            sym = data.get("explain")
+            if (not isinstance(sym, str) or not sym.strip()) and not data.get("explain"):
+                sym = data.get("symbol") or data.get("q") or data.get("name")
+            if not isinstance(sym, str) or not sym.strip():
+                self._api_error(400, "请提供要解释的符号名")
+                return
+            result = codemap.explain(sym.strip(), graph=graph)
+        elif want_path:
+            raw_path = data.get("path")
+            a = b = ""
+            if isinstance(raw_path, (list, tuple)) and len(raw_path) >= 2:
+                a, b = str(raw_path[0]), str(raw_path[1])
+            elif isinstance(raw_path, dict):
+                a = str(raw_path.get("from") or raw_path.get("a") or "")
+                b = str(raw_path.get("to") or raw_path.get("b") or "")
+            elif isinstance(raw_path, str) and raw_path.strip():
+                parts = [x for x in re.split(r"\s*(?:->|→|=>|,|\s)\s*", raw_path.strip()) if x]
+                if len(parts) >= 2:
+                    a, b = parts[0], parts[1]
+            if (not a or not b) and data.get("from") and data.get("to"):
+                a, b = str(data["from"]), str(data["to"])
+            if (not a or not b) and data.get("a") and data.get("b"):
+                a, b = str(data["a"]), str(data["b"])
+            if not a.strip() or not b.strip():
+                self._api_error(400, "请提供路径的起点和终点，例如 {\"path\": [\"main\", \"helper\"]}")
+                return
+            result = codemap.path(a.strip(), b.strip(), graph=graph)
+        else:
+            sym = data.get("symbol") or data.get("q") or data.get("name") or data.get("query")
+            if not isinstance(sym, str) or not sym.strip():
+                self._api_error(400, "请提供 symbol、path 或 explain 参数")
+                return
+            result = codemap.query(sym.strip(), graph=graph)
+        result["map_id"] = mid
+        result.setdefault("ok", True)
+        self._send_json(result)
+
     def _read_body(self, limit: int) -> bytes | None:
         if self.headers.get("Transfer-Encoding"):
             self._api_error(400, "不支持分块传输")
@@ -3322,6 +3652,10 @@ class UIServer(ThreadingHTTPServer):
         # T14b：远程主机 runner / 端口探测可注入（测试注入假的，绝不真连网）
         self._remote_runner = None
         self.remote_probe = None
+        # T17 代码地图：后台构建任务登记表
+        self.map_builds: dict[str, dict] = {}
+        self.map_lock = threading.Lock()
+        self.map_seq = 0
         super().__init__(server_address, handler_cls)
 
     @property
