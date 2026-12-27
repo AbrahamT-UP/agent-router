@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import procs
+
 # 只读模式默认放行的工具（照抄 cc.sh 的老经验）
 DEFAULT_ALLOWED_TOOLS = (
     "Bash(bash:*),Bash(sh:*),Bash(python3:*),Bash(ls:*),Bash(cat:*),"
@@ -123,6 +125,40 @@ def _popen_group_kwargs() -> dict:
     return {"start_new_session": True}
 
 
+def spawn_process(
+    argv: list[str],
+    *,
+    cwd: str | None = None,
+    env: dict | None = None,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    **kwargs,
+) -> subprocess.Popen:
+    """按独立进程组起一个子进程，并登记到全局登记表里。
+
+    退出清理时 lifecycle 会统一调用 terminate，确保不留孤儿进程。
+    """
+    popen_kwargs = _popen_group_kwargs()
+    popen_kwargs.update(kwargs)
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            **popen_kwargs,
+        )
+    except FileNotFoundError as exc:
+        raise RunnerError(f"启动失败，找不到命令：{argv[0]}") from exc
+    except OSError as exc:
+        raise RunnerError(f"启动失败：{exc}") from exc
+    procs.register(proc)
+    return proc
+
+
 def terminate(proc: subprocess.Popen, timeout: float = 5.0) -> None:
     """停掉进程（含它下面的子子孙孙）。"""
     if proc.poll() is not None:
@@ -160,25 +196,18 @@ def run_process(
 ) -> RunResult:
     """跑一条命令，收全文；可选逐行回调、超时。"""
     started = time.monotonic()
-    kwargs = _popen_group_kwargs()
-    try:
-        proc = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            **kwargs,
-        )
-    except FileNotFoundError as exc:
-        raise RunnerError(f"启动失败，找不到命令：{argv[0]}") from exc
-    except OSError as exc:
-        raise RunnerError(f"启动失败：{exc}") from exc
+    proc = spawn_process(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
 
     lines: list[str] = []
     timed_out = False
@@ -212,6 +241,7 @@ def run_process(
     finally:
         if proc.poll() is None:
             terminate(proc)
+        procs.unregister(proc)
     reader.join(timeout=5)
     if proc.stdout is not None:
         try:

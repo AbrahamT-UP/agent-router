@@ -47,6 +47,12 @@ DEFAULTS: dict = {
         "auto_model": False,   # 按任务自动挑模型
     },
     "ui": {"language": "zh", "theme": "dark"},
+    # 日志：数据目录 logs/ 下，按大小滚动（默认 5MB x 3 份）
+    "log": {
+        "max_bytes": 5 * 1024 * 1024,
+        "backup_count": 3,
+        "level": "INFO",
+    },
 }
 
 
