@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from . import config as cfgmod
-from . import db, executor, qrcode_svg
+from . import db, executor, qrcode_svg, voice
 
 WEB_M_PATH = Path(__file__).resolve().parent / "web" / "m.html"
 DEFAULT_MOBILE_PORT = 8788
@@ -284,12 +284,25 @@ def build_mobile_status(db_path, session_id: str | None = None) -> dict:
                 "title": session.get("title") or "新会话",
                 "updated_at": session.get("updated_at") or 0,
             }
+        try:
+            voice_level = voice.get_level()
+        except Exception:
+            voice_level = voice.DEFAULT_LEVEL
+        voice_name = voice.level_name(voice_level)
         return {
             "ok": True,
             "tasks": active,
             "session": session,
             "messages": messages,
             "server_time": now,
+            # T16：手机页读全局说话档位
+            "voice_level": voice_level,
+            "voice_name": voice_name,
+            "voice": {
+                "level": voice_level,
+                "name": voice_name,
+                "levels": voice.levels_info(),
+            },
         }
     finally:
         conn.close()

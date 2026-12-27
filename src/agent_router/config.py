@@ -42,7 +42,7 @@ DEFAULTS: dict = {
     # 功能开关（做对应任务时用得上）
     "features": {
         "compress": True,      # J 省 token 引擎
-        "style": "normal",     # T16 说话档位: normal / brief / caveman / wenyan
+        "style": "normal",     # T16 说话档位: normal / brief / terse / wenyan
         "code_map": True,      # K 代码地图
         "auto_model": False,   # 按任务自动挑模型
     },

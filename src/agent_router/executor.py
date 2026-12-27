@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import compress
 from . import config as cfgmod
-from . import db, notifications, remote_hosts, runner, workspace
+from . import db, notifications, remote_hosts, runner, voice, workspace
 
 # 权限模式：对外接受中文或英文，内部统一成这两个值
 MODE_READONLY = "readonly"
@@ -774,7 +774,6 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
             # 排队期间被取消/删除的任务不再启动
             if task.get("status") != "queued":
                 return
-            db.update_task(conn, task_id, status="running", started_at=db.now_ms(), error="")
         finally:
             conn.close()
 
@@ -782,6 +781,25 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         cli = task.get("cli") or "claude"
         mode = task.get("mode") or MODE_READONLY
         task_meta = dict(task.get("meta") or {})
+        # T16：确定本次任务的说话档位（任务记录临时覆盖优先，否则全局设置）
+        try:
+            voice_level = voice.resolve_level(task_meta)
+        except Exception:
+            voice_level = voice.DEFAULT_LEVEL
+        task_meta["voice_level"] = voice_level
+        launch_prompt = voice.apply_prompt(prompt, voice_level)
+        conn = _open(db_path)
+        try:
+            db.update_task(
+                conn,
+                task_id,
+                status="running",
+                started_at=db.now_ms(),
+                error="",
+                meta=task_meta,
+            )
+        finally:
+            conn.close()
         continue_session = bool(task_meta.get("continue_session"))
         reuse_workdir = bool(task_meta.get("reuse_workdir"))
         raw_base = (task.get("base_dir") or task.get("workdir") or "").strip()
@@ -949,7 +967,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                             remote_cmd, is_stream = remote_hosts.build_remote_cli_command(
                                 cli,
                                 cli_path,
-                                prompt,
+                                launch_prompt,
                                 mode,
                                 continue_=continue_session,
                             )
@@ -960,7 +978,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
             else:
                 try:
                     argv, is_stream = build_command(
-                        cli, prompt, mode, continue_=continue_session
+                        cli, launch_prompt, mode, continue_=continue_session
                     )
                 except Exception as exc:
                     status = "failed"
@@ -1105,6 +1123,13 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                         )
                     except Exception:
                         pass
+
+            # T16：助手回复落库前按说话档位做本地兜底精简（normal / 文言档不动）
+            if voice_level != "normal":
+                try:
+                    answer = voice.fallback_compact(answer, voice_level)
+                except Exception:
+                    pass
 
         # T14b：远程命令跑完后把远端目录打包拉回，覆盖本地工作副本（供 T10 收集改动）
         if remote_host is not None and remote_uploaded and actual_workdir and remote_ran:
@@ -1282,6 +1307,8 @@ def retry_task(
             return None
         meta = dict(old.get("meta") or {})
         meta["retry_of"] = task_id
+        # T16：重试按当前全局档位重新解析，不沿用上一次落进任务记录的生效档位
+        meta.pop("voice_level", None)
         original_dir = old.get("base_dir") or old.get("workdir") or ""
         new_id = db.create_task(
             conn,

@@ -67,6 +67,10 @@ T14b SSH 与云主机接口：
   POST   /api/remote/init-run                执行初始化（体 {"id","items":[...],"confirm":true}）
   POST   /api/remote/run                     在远端跑一条命令（体 {"id","remote_dir","cmd"}）
   POST   /api/remote/probe-port              纯 socket 测端口（体 {"address","port"}，超时 3 秒）
+
+T16 说话档位接口：
+  GET    /api/voice                          当前档位与四档说明（?task_id= 查任务临时覆盖）
+  POST   /api/voice                          改全局档位 {"level"}；带 task_id 只改该任务临时覆盖
 """
 
 from __future__ import annotations
@@ -84,7 +88,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import __version__
 from . import compress
 from . import config as cfgmod
-from . import coordinator, db, executor, git_hosts, mobile, notifications, remote_hosts, review
+from . import coordinator, db, executor, git_hosts, mobile, notifications, remote_hosts, review, voice
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -370,12 +374,18 @@ def make_message_finalizer(db_path, message_id: str):
         if not message_id:
             return
         content = _task_finished_text(task)
+        task_meta = task.get("meta") if isinstance(task.get("meta"), dict) else {}
+        try:
+            msg_voice = voice.resolve_level(task_meta)
+        except Exception:
+            msg_voice = voice.DEFAULT_LEVEL
         meta = {
             "task_id": task.get("id", ""),
             "status": task.get("status", ""),
             "pending": False,
             "cost_usd": task.get("cost_usd", 0),
             "num_turns": task.get("num_turns", 0),
+            "voice_level": msg_voice,
         }
         conn = db.connect(db_path)
         try:
@@ -454,12 +464,21 @@ def post_chat_message_flow(
             remote_host_id=remote_host_id,
             remote_dir=remote_dir,
         )
+        try:
+            pending_voice = voice.resolve_level(merged_meta)
+        except Exception:
+            pending_voice = voice.DEFAULT_LEVEL
         assistant_mid = db.add_message(
             conn,
             session_id,
             "assistant",
             TASK_PENDING_TEXT,
-            meta={"placeholder": True, "pending": True, "task_id": tid},
+            meta={
+                "placeholder": True,
+                "pending": True,
+                "task_id": tid,
+                "voice_level": pending_voice,
+            },
         )
         db.update_task(conn, tid, assistant_message_id=assistant_mid)
         new_ids = {user_mid, assistant_mid}
@@ -604,12 +623,18 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             if not message_id:
                 return
             content = _task_finished_text(task)
+            task_meta = task.get("meta") if isinstance(task.get("meta"), dict) else {}
+            try:
+                msg_voice = voice.resolve_level(task_meta)
+            except Exception:
+                msg_voice = voice.DEFAULT_LEVEL
             meta = {
                 "task_id": task.get("id", ""),
                 "status": task.get("status", ""),
                 "pending": False,
                 "cost_usd": task.get("cost_usd", 0),
                 "num_turns": task.get("num_turns", 0),
+                "voice_level": msg_voice,
             }
             conn = db.connect(self._db_path())
             try:
@@ -802,6 +827,10 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._compress_setting_get()
             return
 
+        if path == "/api/voice":
+            self._voice_get()
+            return
+
         if path == "/api/mobile/status":
             self._mobile_status()
             return
@@ -889,6 +918,10 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         # ---------- T15 省 token 引擎 ----------
         if method == "POST" and path == "/api/compress/setting":
             self._compress_setting_post()
+            return
+
+        if method == "POST" and path == "/api/voice":
+            self._voice_post()
             return
 
         m = _MESSAGES_PATH_RE.match(path)
@@ -1210,6 +1243,18 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if len(remote_command) > 4000 or "\x00" in remote_command:
             self._api_error(400, "远程命令不合法（太长或包含空字节）")
             return
+        # T16：可选本次任务临时说话档位覆盖（存任务记录 meta，不改全局设置）
+        task_meta: dict = {}
+        if "voice_level" in data and data.get("voice_level") not in (None, ""):
+            raw_voice = data.get("voice_level")
+            if not isinstance(raw_voice, str):
+                self._api_error(400, "voice_level 必须是字符串")
+                return
+            try:
+                task_meta["voice_level"] = voice.normalize_level(raw_voice, strict=True)
+            except ValueError as exc:
+                self._api_error(400, str(exc))
+                return
         db_path = self._db_path()
         if remote_host_id:
             conn = db.connect(db_path)
@@ -1232,6 +1277,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 remote_host_id=remote_host_id,
                 remote_dir=remote_dir,
                 remote_command=remote_command,
+                task_meta=task_meta or None,
             )
         except ChatFlowError as exc:
             self._api_error(exc.status, str(exc))
@@ -1290,6 +1336,8 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 return
             meta = dict(old.get("meta") or {})
             meta["retry_of"] = tid
+            # T16：重试按当前全局档位重新解析，不沿用旧任务落库的生效档位
+            meta.pop("voice_level", None)
             if retry_cmd:
                 meta["remote_command"] = retry_cmd
             original_dir = old.get("base_dir") or old.get("workdir") or ""
@@ -1310,12 +1358,21 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             assistant_mid = ""
             sid = old.get("session_id")
             if sid and db.get_session(conn, sid):
+                try:
+                    retry_voice = voice.resolve_level(meta)
+                except Exception:
+                    retry_voice = voice.DEFAULT_LEVEL
                 assistant_mid = db.add_message(
                     conn,
                     sid,
                     "assistant",
                     TASK_PENDING_TEXT,
-                    meta={"placeholder": True, "pending": True, "task_id": new_tid},
+                    meta={
+                        "placeholder": True,
+                        "pending": True,
+                        "task_id": new_tid,
+                        "voice_level": retry_voice,
+                    },
                 )
                 db.update_task(conn, new_tid, assistant_message_id=assistant_mid)
             new_task = db.get_task(conn, new_tid)
@@ -1447,6 +1504,98 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         payload = {"ok": True, "task_id": tid}
         payload.update(snap)
         self._send_json(payload)
+
+    # ---------- T16 说话档位接口 ----------
+
+    def _voice_get(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        task_id = ((query.get("task_id") or [""])[0] or "").strip()
+        if len(task_id) > 128 or "\x00" in task_id:
+            self._api_error(400, "task_id 不合法")
+            return
+        level = voice.get_level()
+        if task_id:
+            conn = self._connect()
+            try:
+                task = db.get_task(conn, task_id)
+            finally:
+                conn.close()
+            if not task:
+                self._api_error(404, "任务不存在")
+                return
+            level = voice.resolve_level(task.get("meta") or {})
+        payload = {
+            "ok": True,
+            "level": level,
+            "name": voice.level_name(level),
+            "levels": voice.levels_info(),
+        }
+        if task_id:
+            payload["task_id"] = task_id
+        self._send_json(payload)
+
+    def _voice_post(self) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=False)
+        if data is None:
+            return
+        if "level" not in data or data.get("level") in (None, ""):
+            self._api_error(400, "缺少 level 参数")
+            return
+        raw_level = data.get("level")
+        if not isinstance(raw_level, str):
+            self._api_error(400, "level 必须是字符串")
+            return
+        try:
+            level = voice.normalize_level(raw_level, strict=True)
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+        task_id = data.get("task_id", "")
+        if task_id is None:
+            task_id = ""
+        if not isinstance(task_id, str):
+            self._api_error(400, "task_id 必须是字符串")
+            return
+        task_id = task_id.strip()
+        if len(task_id) > 128 or "\x00" in task_id:
+            self._api_error(400, "task_id 不合法")
+            return
+        if task_id:
+            # 按任务临时覆盖：只改任务记录里的 meta，不动全局设置
+            conn = self._connect()
+            try:
+                task = db.get_task(conn, task_id)
+                if not task:
+                    self._api_error(404, "任务不存在")
+                    return
+                meta = dict(task.get("meta") or {})
+                meta["voice_level"] = level
+                db.update_task(conn, task_id, meta=meta)
+            finally:
+                conn.close()
+            self._send_json(
+                {
+                    "ok": True,
+                    "task_id": task_id,
+                    "level": level,
+                    "name": voice.level_name(level),
+                    "levels": voice.levels_info(),
+                }
+            )
+            return
+        try:
+            saved = voice.set_level(level)
+        except Exception as exc:
+            self._api_error(400, f"保存说话档位失败：{exc}")
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "level": saved,
+                "name": voice.level_name(saved),
+                "levels": voice.levels_info(),
+            }
+        )
 
     # ---------- T10 diff 审查接口 ----------
 

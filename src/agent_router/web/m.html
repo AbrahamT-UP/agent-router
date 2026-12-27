@@ -125,6 +125,7 @@ button{cursor:pointer}
         <span>正在跑的任务</span>
         <span class="muted" id="taskSummary">0 个</span>
       </div>
+      <div class="muted" id="voiceBadge" style="margin:-4px 0 8px"></div>
       <div id="taskList"></div>
     </section>
 
@@ -164,6 +165,7 @@ button{cursor:pointer}
   var connBadge = document.getElementById("connBadge");
   var taskList = document.getElementById("taskList");
   var taskSummary = document.getElementById("taskSummary");
+  var voiceBadge = document.getElementById("voiceBadge");
   var sessionTitle = document.getElementById("sessionTitle");
   var messageList = document.getElementById("messageList");
   var replyForm = document.getElementById("replyForm");
@@ -301,6 +303,7 @@ button{cursor:pointer}
     state.messages = Array.isArray(data.messages) ? data.messages : [];
     state.sessionId = data.session && data.session.id ? data.session.id : null;
     sessionTitle.textContent = data.session ? (data.session.title || "新会话") : "";
+    voiceBadge.textContent = data.voice_name ? ("说话：" + data.voice_name) : "";
     renderTasks();
     renderMessages();
   }

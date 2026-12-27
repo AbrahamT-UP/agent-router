@@ -334,6 +334,22 @@ button:focus-visible{outline-offset:1px}
 }
 .coord-toggle:hover{color:#cfded5;background:#1a211d;border-color:#27322c}
 .coord-toggle input{accent-color:#7ff0ab;margin:0;cursor:pointer}
+.voice-picker{
+  display:inline-flex;align-items:center;gap:2px;
+  margin-left:4px;padding:0 5px 0 7px;height:27px;
+  border:1px solid transparent;border-radius:6px;
+  color:#788a80;font-size:10.5px;line-height:1;white-space:nowrap;
+  flex:0 1 auto;min-width:0;max-width:100%;
+  transition:color .12s,background .12s,border-color .12s;
+}
+.voice-picker:hover,.voice-picker:focus-within{color:#cfded5;background:#1a211d;border-color:#27322c}
+.voice-picker-label{flex:0 0 auto}
+.voice-picker select{
+  min-width:0;max-width:6.5em;height:23px;padding:0 2px;
+  border:0;outline:0;border-radius:4px;
+  background:transparent;color:inherit;font-size:10.5px;line-height:1;cursor:pointer;
+}
+.voice-picker select option{background:#121615;color:#cfded5}
 .coord-card{
   display:flex;flex-direction:column;gap:6px;
   padding:9px 11px;border:1px solid var(--line);border-radius:10px;
@@ -564,6 +580,10 @@ button:focus-visible{outline-offset:1px}
   .msg-text{font-size:13px}
   .composer{padding:8px 8px 9px}
   .hint-text{display:none}
+  .tool-left{min-width:0;flex:1 1 auto;overflow:hidden}
+  .coord-toggle{margin-left:0;padding:0 5px;min-width:0}
+  .voice-picker{margin-left:2px;height:32px;padding:0 4px 0 6px}
+  .voice-picker select{height:28px;font-size:11px;max-width:5.4em}
   .tool-btn{height:32px;padding:0 9px;font-size:11px}
   .input-card{padding:7px 7px 7px 11px;gap:8px}
   .input-card textarea{font-size:16px;min-height:40px}

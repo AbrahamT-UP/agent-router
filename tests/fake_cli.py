@@ -52,6 +52,50 @@ def main() -> int:
 
     emit({"type": "system", "subtype": "init", "session_id": "fake"})
 
+    # T16：说话档位测试——返回一段带客套、空行、代码块、命令、报错和总结尾巴的回复
+    if "说话档位测试" in prompt:
+        reply = (
+            "好的，没问题，我来处理一下。\n"
+            "\n"
+            "\n"
+            "请  看 `a  b` 这个文件，路径 src/agent_router/voice.py。\n"
+            "\n"
+            "```python\n"
+            "def  f( x ):\n"
+            "    return  x  +  1\n"
+            "```\n"
+            "\n"
+            "$ python3 -m unittest discover -s tests\n"
+            "Traceback (most recent call last):\n"
+            '  File "src/agent_router/voice.py", line 12, in <module>\n'
+            "ValueError: 出错了  42\n"
+            "\n"
+            "总结一下：已经修好了。\n"
+            "希望对你有帮助！如果还有问题随时告诉我。\n"
+        )
+        emit(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": reply}],
+                },
+            }
+        )
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": reply,
+                "total_cost_usd": 0.001,
+                "num_turns": 1,
+                "duration_ms": 20,
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            }
+        )
+        return 0
+
     # T15：省 token 引擎集成测试——通过 SHELL 跑一条会输出大量重复行的命令，
     # 压缩开着时 shell 垫片会把输出压短，关着时拿到原文；用量 token 按收到的字符数算。
     if "压缩测试" in prompt:

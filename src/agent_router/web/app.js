@@ -21,6 +21,7 @@
   var messageInput = document.getElementById("messageInput");
   var sendBtn = document.getElementById("sendBtn");
   var coordinatorToggle = document.getElementById("coordinatorToggle");
+  var voiceLevelSelect = document.getElementById("voiceLevel");
   var attachBtn = document.getElementById("attachBtn");
   var fileInput = document.getElementById("fileInput");
   var pendingFiles = document.getElementById("pendingFiles");
@@ -231,6 +232,11 @@
     compress: {
       enabled: true,
       stats: null,
+      busy: false
+    },
+    voice: {
+      level: "normal",
+      levels: [],
       busy: false
     },
     raw: {
@@ -1283,6 +1289,56 @@
       state.compress.busy = false;
       renderCompressSetting();
       toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  // ---------- T16 说话档位 ----------
+
+  function renderVoiceSetting() {
+    if (!voiceLevelSelect) {
+      return;
+    }
+    voiceLevelSelect.value = state.voice.level || "normal";
+    voiceLevelSelect.disabled = !!state.voice.busy;
+  }
+
+  function loadVoiceSetting() {
+    if (!voiceLevelSelect) {
+      return Promise.resolve();
+    }
+    return api("/api/voice").then(function (data) {
+      state.voice.level = (data && data.level) || "normal";
+      state.voice.levels = (data && Array.isArray(data.levels)) ? data.levels : [];
+      renderVoiceSetting();
+    }, function () {
+      renderVoiceSetting();
+    });
+  }
+
+  function saveVoiceLevel(level) {
+    if (state.voice.busy) {
+      renderVoiceSetting();
+      return;
+    }
+    state.voice.busy = true;
+    renderVoiceSetting();
+    apiJson("/api/voice", "POST", { level: level }).then(function (data) {
+      state.voice.busy = false;
+      state.voice.level = (data && data.level) || level;
+      renderVoiceSetting();
+      toast("说话档位已改为「" + (state.voice.level === "brief" ? "简明" :
+        state.voice.level === "terse" ? "极简" :
+        state.voice.level === "wenyan" ? "文言文" : "正常") + "」");
+    }, function (err) {
+      state.voice.busy = false;
+      renderVoiceSetting();
+      toast("保存说话档位失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  if (voiceLevelSelect) {
+    voiceLevelSelect.addEventListener("change", function () {
+      saveVoiceLevel(voiceLevelSelect.value);
     });
   }
 
@@ -3950,6 +4006,7 @@
     setView("chat");
     autoResize();
     checkHealth();
+    loadVoiceSetting();
     loadTaskOverview();
     loadSessions()
       .then(function (id) {
