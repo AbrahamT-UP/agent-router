@@ -1112,6 +1112,10 @@
         }
       }
       if (!name) {
+        if (!agent) {
+          // 智能体已被删除：不在成员状态条里留一条红色「找不到成员」
+          return;
+        }
         name = mid || "未命名成员";
       }
       var info = groupMemberStatus(agent, work);
