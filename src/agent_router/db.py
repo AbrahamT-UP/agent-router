@@ -165,6 +165,26 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_coordinator_created ON coordinator_runs(created_at);
         """,
     ),
+    (
+        6,
+        """
+        -- T10：diff 审查：任务类型/父子关系/结构化改动 + 行内批注表
+        ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task';
+        ALTER TABLE tasks ADD COLUMN parent_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE tasks ADD COLUMN diff_json TEXT NOT NULL DEFAULT '{}';
+
+        CREATE TABLE IF NOT EXISTS review_notes (
+            id          TEXT PRIMARY KEY,
+            task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            file        TEXT NOT NULL DEFAULT '',
+            line        INTEGER NOT NULL DEFAULT 0,
+            side        TEXT NOT NULL DEFAULT 'new',
+            text        TEXT NOT NULL DEFAULT '',
+            created     INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_review_notes_task ON review_notes(task_id, created);
+        """,
+    ),
 ]
 
 
@@ -369,6 +389,8 @@ def create_task(
     meta: dict | None = None,
     mode: str = "readonly",
     base_dir: str | None = None,
+    kind: str = "task",
+    parent_id: str = "",
 ) -> str:
     tid = new_id("t_")
     ts = now_ms()
@@ -376,11 +398,12 @@ def create_task(
     original_dir = workdir if base_dir is None else base_dir
     with conn:
         conn.execute(
-            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta, base_dir, changed_files)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta, base_dir, changed_files, kind, parent_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 tid, session_id, title, prompt, "queued", workdir, branch, cli, model, mode,
                 ts, json.dumps(meta or {}, ensure_ascii=False), original_dir, "[]",
+                kind or "task", parent_id or "",
             ),
         )
     return tid
@@ -394,6 +417,7 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
         "mode", "final_answer", "exit_code", "duration_ms",
         "tokens_in", "tokens_out", "cached_tokens", "cost_usd", "num_turns",
         "assistant_message_id", "base_dir", "changed_files",
+        "kind", "parent_id", "diff_json",
     }
     bad = set(fields) - allowed
     if bad:
@@ -405,6 +429,10 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
     if "changed_files" in fields and not isinstance(fields["changed_files"], str):
         fields["changed_files"] = json.dumps(
             list(fields["changed_files"] or []), ensure_ascii=False
+        )
+    if "diff_json" in fields and not isinstance(fields["diff_json"], str):
+        fields["diff_json"] = json.dumps(
+            dict(fields["diff_json"] or {}), ensure_ascii=False
         )
     if not fields:
         return
@@ -425,6 +453,19 @@ def _parse_task_row(row) -> dict:
         d["changed_files"] = files if isinstance(files, list) else []
     elif raw_files is None:
         d["changed_files"] = []
+    raw_diff = d.get("diff_json")
+    if isinstance(raw_diff, str):
+        try:
+            parsed = json.loads(raw_diff or "{}")
+        except (TypeError, ValueError):
+            parsed = {}
+        d["diff_info"] = parsed if isinstance(parsed, dict) else {}
+    elif not isinstance(raw_diff, dict):
+        d["diff_info"] = {}
+    if d.get("kind") is None:
+        d["kind"] = "task"
+    if d.get("parent_id") is None:
+        d["parent_id"] = ""
     return d
 
 
@@ -676,3 +717,85 @@ def update_coordinator(conn: sqlite3.Connection, group_id: str, **fields) -> boo
             (*fields.values(), group_id),
         )
     return cur.rowcount > 0
+
+
+# ---------- 行内批注（T10） ----------
+
+def add_review_note(
+    conn: sqlite3.Connection,
+    task_id: str,
+    file: str,
+    line: int,
+    side: str,
+    text: str,
+) -> str:
+    """给任务某文件的某一行加一条批注，返回批注 id。"""
+    nid = new_id("n_")
+    with conn:
+        conn.execute(
+            "INSERT INTO review_notes(id, task_id, file, line, side, text, created)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (nid, task_id, file, int(line), side, text, now_ms()),
+        )
+    return nid
+
+
+def get_review_note(conn: sqlite3.Connection, note_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT id, task_id, file, line, side, text, created FROM review_notes WHERE id=?",
+        (note_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def update_review_note(
+    conn: sqlite3.Connection,
+    note_id: str,
+    *,
+    file: str | None = None,
+    line: int | None = None,
+    side: str | None = None,
+    text: str | None = None,
+) -> bool:
+    """改一条批注（只改传进来的字段），返回是否改到了。"""
+    fields: dict = {}
+    if file is not None:
+        fields["file"] = file
+    if line is not None:
+        fields["line"] = int(line)
+    if side is not None:
+        fields["side"] = side
+    if text is not None:
+        fields["text"] = text
+    if not fields:
+        return False
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn:
+        cur = conn.execute(
+            f"UPDATE review_notes SET {cols} WHERE id=?", (*fields.values(), note_id)
+        )
+    return cur.rowcount > 0
+
+
+def delete_review_note(conn: sqlite3.Connection, note_id: str) -> bool:
+    with conn:
+        cur = conn.execute("DELETE FROM review_notes WHERE id=?", (note_id,))
+    return cur.rowcount > 0
+
+
+def list_review_notes(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, task_id, file, line, side, text, created FROM review_notes"
+        " WHERE task_id=? ORDER BY created, rowid",
+        (task_id,),
+    )
+    return [dict(r) for r in rows]
+
+
+def list_followups(conn: sqlite3.Connection, parent_id: str) -> list[dict]:
+    """查某个任务的批注跟进任务（parent_id 指向它），新的在前。"""
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE parent_id=? ORDER BY created_at DESC, rowid DESC",
+        (parent_id,),
+    )
+    return [_parse_task_row(r) for r in rows]

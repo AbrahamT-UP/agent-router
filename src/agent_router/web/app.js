@@ -43,6 +43,15 @@
   var stepList = document.getElementById("stepList");
   var taskOverviewList = document.getElementById("taskOverviewList");
   var taskOverviewCount = document.getElementById("taskOverviewCount");
+  var reviewBox = document.getElementById("reviewBox");
+  var sendNotesBtn = document.getElementById("sendNotesBtn");
+  var showDraftBtn = document.getElementById("showDraftBtn");
+  var reviewDraft = document.getElementById("reviewDraft");
+  var reviewDraftText = document.getElementById("reviewDraftText");
+  var copyDraftBtn = document.getElementById("copyDraftBtn");
+  var reviewDiffNote = document.getElementById("reviewDiffNote");
+  var reviewFiles = document.getElementById("reviewFiles");
+  var reviewFollowups = document.getElementById("reviewFollowups");
 
   var toastTimer = null;
   var taskPollBusy = false;
@@ -60,7 +69,15 @@
     expandedSteps: {},
     overviewTasks: [],
     taskPinnedId: null,
-    lastOverviewAt: 0
+    lastOverviewAt: 0,
+    review: null,
+    reviewTaskId: null,
+    reviewLoadingId: null,
+    reviewFailedId: null,
+    reviewSeq: 0,
+    reviewCollapsed: {},
+    reviewPendingNote: null,
+    reviewDraftOpen: false
   };
 
   // ---------- 小工具 ----------
@@ -542,6 +559,393 @@
     return hour + " 小时 " + pad2(min % 60) + " 分";
   }
 
+  // ---------- T10 改动审查 ----------
+
+  function loadReview(tid) {
+    if (!tid) {
+      return Promise.resolve();
+    }
+    state.reviewLoadingId = tid;
+    var seq = ++state.reviewSeq;
+    return api("/api/review?id=" + encodeURIComponent(tid)).then(function (data) {
+      if (seq !== state.reviewSeq) {
+        return;
+      }
+      state.reviewLoadingId = null;
+      state.reviewFailedId = null;
+      state.review = data;
+      state.reviewTaskId = tid;
+      renderReview();
+    }, function (err) {
+      if (seq !== state.reviewSeq) {
+        return;
+      }
+      state.reviewLoadingId = null;
+      state.reviewFailedId = tid;
+      renderReview();
+      toast("加载改动失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function ensureReviewFor(task) {
+    if (!task || !task.id) {
+      return;
+    }
+    if (state.reviewTaskId === task.id) {
+      if (state.review || state.reviewLoadingId === task.id || state.reviewFailedId === task.id) {
+        return;
+      }
+    }
+    state.reviewTaskId = task.id;
+    state.review = null;
+    state.reviewFailedId = null;
+    state.reviewPendingNote = null;
+    state.reviewDraftOpen = false;
+    loadReview(task.id);
+  }
+
+  function parseDiffLines(diffText) {
+    var rows = [];
+    var lines = String(diffText || "").split("\n");
+    var oldLine = 0;
+    var newLine = 0;
+    var inHunk = false;
+    for (var i = 0; i < lines.length; i += 1) {
+      var line = lines[i].replace(/\r$/, "");
+      if (!inHunk) {
+        if (line.indexOf("diff --git ") === 0 || line.indexOf("index ") === 0 ||
+            line.indexOf("--- ") === 0 || line.indexOf("+++ ") === 0) {
+          continue;
+        }
+        if (line.indexOf("@@") === 0) {
+          var m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+          if (m) {
+            oldLine = parseInt(m[1], 10);
+            newLine = parseInt(m[2], 10);
+          }
+          inHunk = true;
+          rows.push({ type: "hunk", text: line });
+          continue;
+        }
+        if (line && (line.indexOf("Binary files") === 0 || line.charAt(0) === "（")) {
+          rows.push({ type: "meta", text: line });
+        }
+        continue;
+      }
+      if (line.indexOf("\\ No newline") === 0) {
+        continue;
+      }
+      if (line.charAt(0) === "+") {
+        rows.push({ type: "add", line: newLine, side: "new", mark: "+", text: line.slice(1) });
+        newLine += 1;
+      } else if (line.charAt(0) === "-") {
+        rows.push({ type: "del", line: oldLine, side: "old", mark: "-", text: line.slice(1) });
+        oldLine += 1;
+      } else if (line.charAt(0) === " ") {
+        rows.push({ type: "ctx", line: newLine, side: "new", mark: " ", text: line.slice(1) });
+        oldLine += 1;
+        newLine += 1;
+      } else if (line !== "") {
+        rows.push({ type: "ctx", line: newLine, side: "new", mark: " ", text: line });
+      }
+    }
+    return rows;
+  }
+
+  function notesForLine(notes, file, side, line) {
+    var out = [];
+    for (var i = 0; i < notes.length; i += 1) {
+      var n = notes[i];
+      if (n.file === file && n.side === side && Number(n.line) === Number(line)) {
+        out.push(n);
+      }
+    }
+    return out;
+  }
+
+  function makeNoteRow(note, prefix) {
+    var row = makeEl("div", "review-note");
+    row.dataset.noteId = note.id || "";
+    var label = prefix || "";
+    row.appendChild(makeEl("span", "review-note-text", label + (note.text || "")));
+    var delBtn = makeEl("button", "note-delete", "删除");
+    delBtn.type = "button";
+    delBtn.dataset.noteId = note.id || "";
+    row.appendChild(delBtn);
+    return row;
+  }
+
+  function makeNoteForm(file, side, line) {
+    var form = makeEl("div", "note-form-row");
+    form.dataset.file = file;
+    form.dataset.side = side;
+    form.dataset.line = String(line);
+    var input = makeEl("input", "note-input");
+    input.type = "text";
+    input.placeholder = "输入批注（第 " + line + " 行）…";
+    input.setAttribute("aria-label", "批注内容");
+    var submit = makeEl("button", "note-submit", "提交");
+    submit.type = "button";
+    var cancel = makeEl("button", "note-cancel", "取消");
+    cancel.type = "button";
+    form.appendChild(input);
+    form.appendChild(submit);
+    form.appendChild(cancel);
+    return form;
+  }
+
+  function renderReview() {
+    var task = state.task;
+    if (!task) {
+      reviewBox.hidden = true;
+      return;
+    }
+    reviewBox.hidden = false;
+    var data = (state.review && state.reviewTaskId === task.id) ? state.review : null;
+    var draft = data ? (data.commit_draft || "") : "";
+    showDraftBtn.textContent = state.reviewDraftOpen ? "收起草稿" : "提交信息草稿";
+    if (state.reviewDraftOpen) {
+      reviewDraft.hidden = false;
+      reviewDraftText.textContent = draft || "正在生成提交信息草稿…";
+    } else {
+      reviewDraft.hidden = true;
+    }
+
+    if (data && data.diff_note) {
+      reviewDiffNote.hidden = false;
+      reviewDiffNote.textContent = data.diff_note;
+    } else {
+      reviewDiffNote.hidden = true;
+      reviewDiffNote.textContent = "";
+    }
+
+    reviewFiles.textContent = "";
+    if (!data) {
+      var tip = isTaskActive(task.status) ? "任务结束后在这里显示改动。" : "正在加载改动…";
+      reviewFiles.appendChild(makeEl("div", "review-empty", tip));
+    } else {
+      var files = Array.isArray(data.files) ? data.files : [];
+      var notes = Array.isArray(data.notes) ? data.notes : [];
+      if (!files.length) {
+        reviewFiles.appendChild(makeEl("div", "review-empty", data.diff_note || "没有检测到文件改动"));
+      }
+      files.forEach(function (file) {
+        var path = file.path || "";
+        var collapseKey = task.id + "|" + path;
+        var collapsed = !!state.reviewCollapsed[collapseKey];
+        var card = makeEl("div", "review-file");
+        if (collapsed) {
+          card.classList.add("is-collapsed");
+        }
+        var head = makeEl("button", "review-file-head");
+        head.type = "button";
+        head.dataset.file = path;
+        head.dataset.key = collapseKey;
+        head.appendChild(makeEl("span", "review-file-arrow", collapsed ? "▸" : "▾"));
+        head.appendChild(makeEl("span", "review-file-path", path));
+        if (file.is_new) {
+          head.appendChild(makeEl("span", "review-file-badge", "新文件"));
+        }
+        head.appendChild(makeEl("span", "review-file-stat add", "+" + (Number(file.added) || 0)));
+        head.appendChild(makeEl("span", "review-file-stat del", "-" + (Number(file.deleted) || 0)));
+        card.appendChild(head);
+
+        var body = makeEl("div", "review-file-body");
+        var rows = parseDiffLines(file.diff || "");
+        var matched = {};
+        rows.forEach(function (row) {
+          if (row.type === "hunk") {
+            body.appendChild(makeEl("div", "diff-line diff-hunk", row.text));
+            return;
+          }
+          if (row.type === "meta") {
+            body.appendChild(makeEl("div", "diff-line diff-meta", row.text));
+            return;
+          }
+          var lineEl = makeEl("div", "diff-line diff-" + row.type);
+          var lineNotes = notesForLine(notes, path, row.side, row.line);
+          if (lineNotes.length) {
+            lineEl.classList.add("has-note");
+          }
+          var numBtn = makeEl("button", "diff-linenum", String(row.line));
+          numBtn.type = "button";
+          numBtn.dataset.file = path;
+          numBtn.dataset.line = String(row.line);
+          numBtn.dataset.side = row.side;
+          numBtn.title = "点击添加批注";
+          lineEl.appendChild(numBtn);
+          lineEl.appendChild(makeEl("span", "diff-mark", row.mark));
+          lineEl.appendChild(makeEl("span", "diff-text", row.text));
+          body.appendChild(lineEl);
+          lineNotes.forEach(function (note) {
+            matched[note.id] = true;
+            body.appendChild(makeNoteRow(note));
+          });
+          var pending = state.reviewPendingNote;
+          if (pending && pending.file === path && pending.side === row.side &&
+              Number(pending.line) === Number(row.line)) {
+            body.appendChild(makeNoteForm(path, row.side, row.line));
+          }
+        });
+        // 行号对不上的批注也挂在文件末尾，避免看不到
+        notes.forEach(function (note) {
+          if (note.file === path && !matched[note.id]) {
+            body.appendChild(makeNoteRow(note, "第 " + note.line + " 行（" + (note.side_label || note.side) + "）："));
+          }
+        });
+        card.appendChild(body);
+        reviewFiles.appendChild(card);
+      });
+    }
+
+    reviewFollowups.textContent = "";
+    var followups = data && Array.isArray(data.followups) ? data.followups : [];
+    if (followups.length) {
+      reviewFollowups.hidden = false;
+      reviewFollowups.appendChild(makeEl("div", "review-followup-title", "批注跟进任务"));
+      followups.forEach(function (t) {
+        var item = makeEl("div", "review-followup-item");
+        item.appendChild(makeEl("span", "review-followup-name", t.title || "批注修改"));
+        item.appendChild(makeEl("span", "review-followup-status", t.status_label || taskStatusText(t.status)));
+        reviewFollowups.appendChild(item);
+      });
+    } else {
+      reviewFollowups.hidden = true;
+    }
+  }
+
+  function submitReviewNote(btn) {
+    var form = btn.closest(".note-form-row");
+    if (!form) {
+      return;
+    }
+    var input = form.querySelector(".note-input");
+    var text = input ? input.value.trim() : "";
+    if (!text) {
+      toast("批注内容不能为空");
+      if (input) {
+        input.focus();
+      }
+      return;
+    }
+    var task = state.task;
+    if (!task) {
+      return;
+    }
+    btn.disabled = true;
+    apiJson("/api/review/note", "POST", {
+      task_id: task.id,
+      file: form.dataset.file,
+      line: Number(form.dataset.line),
+      side: form.dataset.side,
+      text: text
+    }).then(function (data) {
+      if (state.review && state.reviewTaskId === task.id) {
+        if (!Array.isArray(state.review.notes)) {
+          state.review.notes = [];
+        }
+        if (data.note) {
+          state.review.notes.push(data.note);
+        }
+      }
+      state.reviewPendingNote = null;
+      renderReview();
+      toast("已添加批注");
+    }, function (err) {
+      btn.disabled = false;
+      toast("添加批注失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function deleteReviewNote(noteId) {
+    var task = state.task;
+    if (!noteId || !task) {
+      return;
+    }
+    api("/api/review/note?id=" + encodeURIComponent(noteId), { method: "DELETE" }).then(function () {
+      if (state.review && state.reviewTaskId === task.id && Array.isArray(state.review.notes)) {
+        state.review.notes = state.review.notes.filter(function (n) {
+          return n.id !== noteId;
+        });
+      }
+      renderReview();
+      toast("已删除批注");
+    }, function (err) {
+      toast("删除批注失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function sendReviewNotes() {
+    var task = state.task;
+    if (!task) {
+      return;
+    }
+    var notes = (state.review && state.reviewTaskId === task.id && Array.isArray(state.review.notes))
+      ? state.review.notes : [];
+    if (!notes.length) {
+      toast("还没有批注，先点行号添加批注");
+      return;
+    }
+    sendNotesBtn.disabled = true;
+    apiJson("/api/review/send", "POST", {
+      task_id: task.id,
+      note_ids: notes.map(function (n) {
+        return n.id;
+      })
+    }).then(function (data) {
+      sendNotesBtn.disabled = false;
+      toast(data.notice ? data.notice : "已把批注发回给它");
+      loadReview(task.id);
+      loadTaskOverview();
+    }, function (err) {
+      sendNotesBtn.disabled = false;
+      toast("发送批注失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function fallbackCopyText(text, done) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      document.execCommand("copy");
+      done();
+    } catch (e) {
+      toast("复制失败，请手动选中复制");
+    }
+    document.body.removeChild(area);
+  }
+
+  function copyDraft() {
+    var task = state.task;
+    if (!task) {
+      return;
+    }
+    var text = (state.review && state.reviewTaskId === task.id) ? (state.review.commit_draft || "") : "";
+    if (!text) {
+      if (state.reviewTaskId === task.id && !state.review) {
+        toast("提交信息草稿还在生成中");
+      } else {
+        loadReview(task.id);
+        toast("正在生成提交信息草稿，请稍后再点复制");
+      }
+      return;
+    }
+    var done = function () {
+      toast("已复制提交信息草稿");
+    };
+    if (window.navigator && window.navigator.clipboard && window.navigator.clipboard.writeText) {
+      window.navigator.clipboard.writeText(text).then(done, function () {
+        fallbackCopyText(text, done);
+      });
+    } else {
+      fallbackCopyText(text, done);
+    }
+  }
+
   function renderSteps() {
     stepList.textContent = "";
     if (!state.steps.length) {
@@ -605,6 +1009,7 @@
       taskActions.hidden = true;
       state.steps = [];
       renderSteps();
+      renderReview();
       return;
     }
 
@@ -643,6 +1048,8 @@
     stopTaskBtn.disabled = !isTaskActive(task.status);
     retryTaskBtn.disabled = isTaskActive(task.status);
 
+    ensureReviewFor(task);
+    renderReview();
     renderSteps();
   }
 
@@ -782,8 +1189,9 @@
       renderTask();
       renderTaskOverview();
       if (wasActive && !isTaskActive(data.task.status)) {
-        // 任务刚结束：刷新聊天记录和总览
+        // 任务刚结束：刷新聊天记录、总览和改动
         loadTaskOverview();
+        loadReview(data.task.id);
         if (state.activeId) {
           loadMessages(state.activeId).catch(function () {});
           loadSessions().catch(function () {});
@@ -1223,6 +1631,80 @@
 
   stopTaskBtn.addEventListener("click", stopCurrentTask);
   retryTaskBtn.addEventListener("click", retryCurrentTask);
+
+  sendNotesBtn.addEventListener("click", sendReviewNotes);
+  showDraftBtn.addEventListener("click", function () {
+    if (!state.task) {
+      return;
+    }
+    state.reviewDraftOpen = !state.reviewDraftOpen;
+    if (state.reviewDraftOpen && (!state.review || state.reviewTaskId !== state.task.id)) {
+      loadReview(state.task.id);
+    }
+    renderReview();
+  });
+  copyDraftBtn.addEventListener("click", copyDraft);
+
+  reviewFiles.addEventListener("click", function (event) {
+    var head = event.target.closest(".review-file-head");
+    if (head) {
+      var key = head.dataset.key;
+      if (key) {
+        state.reviewCollapsed[key] = !state.reviewCollapsed[key];
+      }
+      renderReview();
+      return;
+    }
+    var num = event.target.closest(".diff-linenum");
+    if (num) {
+      state.reviewPendingNote = {
+        file: num.dataset.file,
+        line: Number(num.dataset.line),
+        side: num.dataset.side
+      };
+      if (state.task) {
+        state.reviewCollapsed[state.task.id + "|" + num.dataset.file] = false;
+      }
+      renderReview();
+      var inputs = reviewFiles.querySelectorAll(".note-form-row .note-input");
+      if (inputs.length) {
+        inputs[inputs.length - 1].focus();
+      }
+      return;
+    }
+    var del = event.target.closest(".note-delete");
+    if (del) {
+      deleteReviewNote(del.dataset.noteId);
+      return;
+    }
+    var submit = event.target.closest(".note-submit");
+    if (submit) {
+      submitReviewNote(submit);
+      return;
+    }
+    var cancel = event.target.closest(".note-cancel");
+    if (cancel) {
+      state.reviewPendingNote = null;
+      renderReview();
+    }
+  });
+
+  reviewFiles.addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      var input = event.target.closest(".note-input");
+      if (!input) {
+        return;
+      }
+      event.preventDefault();
+      var form = input.closest(".note-form-row");
+      if (form) {
+        var btn = form.querySelector(".note-submit");
+        if (btn) {
+          submitReviewNote(btn);
+        }
+      }
+    }
+  });
 
   taskOverviewList.addEventListener("click", function (event) {
     var actionEl = event.target.closest("[data-action]");

@@ -258,10 +258,17 @@ def _executable_prefix(resolved_path: str) -> list[str]:
     return [resolved_path]
 
 
-def build_command(cli: str, prompt: str, mode: str = MODE_READONLY) -> tuple[list[str], bool]:
+def build_command(
+    cli: str,
+    prompt: str,
+    mode: str = MODE_READONLY,
+    *,
+    continue_: bool = False,
+) -> tuple[list[str], bool]:
     """拼出要跑的 argv 和「是否按 stream-json 解析」。
 
     Claude Code 固定带 stream-json 参数；只读和放开通过权限参数区分。
+    continue_=True 时给 Claude Code 加 --continue，接着同一个 CLI 会话跑。
     其它 CLI 只给 `-p <任务>`，当纯文本兜底。
     """
     normalized = normalize_mode(mode)
@@ -274,8 +281,12 @@ def build_command(cli: str, prompt: str, mode: str = MODE_READONLY) -> tuple[lis
         else:
             # 只读：plan 模式 + 只放行读/查工具，不给写权限
             argv += ["--permission-mode", "plan", "--allowedTools", READONLY_ALLOWED_TOOLS]
+        if continue_:
+            argv.append("--continue")
         return argv, True
     # 其它 CLI：纯文本输出兜底
+    if continue_:
+        return prefix + ["-p", prompt, "--continue"], False
     return prefix + ["-p", prompt], False
 
 
@@ -723,6 +734,9 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         prompt = task["prompt"]
         cli = task.get("cli") or "claude"
         mode = task.get("mode") or MODE_READONLY
+        task_meta = dict(task.get("meta") or {})
+        continue_session = bool(task_meta.get("continue_session"))
+        reuse_workdir = bool(task_meta.get("reuse_workdir"))
         raw_base = (task.get("base_dir") or task.get("workdir") or "").strip()
         base_dir = str(Path(raw_base).expanduser()) if raw_base else ""
 
@@ -741,22 +755,20 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         workspace_kind = ""
         base_commit = ""
         actual_workdir: str | None = None
+        diff_base_dir = base_dir
         run_allowed = True
 
         # 有原目录就在独立工作副本里跑；目录不存在（例如旧测试没传目录）沿用空 cwd
+        # T10 审查跟进：reuse_workdir=True 时直接在原任务的工作副本里续跑，不再新建
         if base_dir and Path(base_dir).is_dir():
-            try:
-                info = workspace.prepare_workspace(base_dir, task_id)
-            except Exception as exc:
-                status = "failed"
-                error = str(exc)
-                run_allowed = False
-            else:
-                workspace_kind = info.get("kind") or ""
-                base_commit = info.get("base_commit") or ""
-                actual_workdir = info.get("workdir") or base_dir
-                meta = dict(task.get("meta") or {})
-                meta["workspace_kind"] = workspace_kind
+            if reuse_workdir:
+                workspace_kind = task_meta.get("workspace_kind") or ""
+                base_commit = task_meta.get("base_commit") or ""
+                actual_workdir = base_dir
+                diff_base_dir = str(task_meta.get("diff_base_dir") or base_dir)
+                meta = dict(task_meta)
+                if workspace_kind:
+                    meta["workspace_kind"] = workspace_kind
                 if base_commit:
                     meta["base_commit"] = base_commit
                 conn = _open(db_path)
@@ -766,16 +778,44 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                         task_id,
                         workdir=actual_workdir,
                         base_dir=base_dir,
-                        branch=info.get("branch") or task.get("branch") or "",
                         meta=meta,
                     )
                 finally:
                     conn.close()
+            else:
+                try:
+                    info = workspace.prepare_workspace(base_dir, task_id)
+                except Exception as exc:
+                    status = "failed"
+                    error = str(exc)
+                    run_allowed = False
+                else:
+                    workspace_kind = info.get("kind") or ""
+                    base_commit = info.get("base_commit") or ""
+                    actual_workdir = info.get("workdir") or base_dir
+                    meta = dict(task_meta)
+                    meta["workspace_kind"] = workspace_kind
+                    if base_commit:
+                        meta["base_commit"] = base_commit
+                    conn = _open(db_path)
+                    try:
+                        db.update_task(
+                            conn,
+                            task_id,
+                            workdir=actual_workdir,
+                            base_dir=base_dir,
+                            branch=info.get("branch") or task.get("branch") or "",
+                            meta=meta,
+                        )
+                    finally:
+                        conn.close()
 
         argv = None
         if run_allowed:
             try:
-                argv, is_stream = build_command(cli, prompt, mode)
+                argv, is_stream = build_command(
+                    cli, prompt, mode, continue_=continue_session
+                )
             except Exception as exc:
                 status = "failed"
                 error = str(exc)
@@ -859,18 +899,43 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     # 非 stream-json 的 CLI：整段输出当最终答复
                     answer = res.output.strip()
 
-        # 任务结束后算出改过哪些文件，存进任务记录
+        # T10：跟进任务如果接不上原会话，在结果里明确标注
+        review_notice = str(task_meta.get("review_notice") or "").strip()
+        if review_notice and review_notice not in (answer or ""):
+            if answer:
+                answer = answer.rstrip() + "\n\n（提示：" + review_notice + "）"
+            else:
+                answer = "（提示：" + review_notice + "）"
+
+        # 任务结束后算出改过哪些文件，并收集结构化 diff 存进任务记录
         changed: list[str] = []
+        diff_info: dict = {}
         if workspace_kind and actual_workdir:
             try:
-                changed = workspace.changed_files(
+                diff_info = workspace.collect_changes(
                     workspace_kind,
                     actual_workdir,
-                    base_dir,
+                    diff_base_dir,
                     base_commit,
                 )
+                changed = [
+                    str(f.get("path") or "")
+                    for f in (diff_info.get("files") or [])
+                    if f.get("path")
+                ]
             except Exception:
+                diff_info = {}
                 changed = []
+            if not changed:
+                try:
+                    changed = workspace.changed_files(
+                        workspace_kind,
+                        actual_workdir,
+                        diff_base_dir,
+                        base_commit,
+                    )
+                except Exception:
+                    changed = []
 
         conn = _open(db_path)
         try:
@@ -889,6 +954,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 cost_usd=cost_usd,
                 num_turns=num_turns,
                 changed_files=changed,
+                diff_json=diff_info,
             )
             final_task = db.get_task(conn, task_id)
         finally:

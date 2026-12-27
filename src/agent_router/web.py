@@ -25,6 +25,13 @@ T7 任务执行接口：
 T9 协调者接口：
   POST   /api/coordinator/run                一句话拆任务并派活（体 {"text","dir"}）
   GET    /api/coordinator?id=<group_id>      查进度、子任务与总结
+
+T10 diff 审查接口：
+  GET    /api/review?id=<task_id>            取任务的 files、diff、notes、commit_draft、followups
+  POST   /api/review/note                    新建批注
+  PATCH  /api/review/note?id=<note_id>       改批注（也接受 PUT）
+  DELETE /api/review/note?id=<note_id>       删批注
+  POST   /api/review/send                    把批注发回原 CLI 会话（或新开会话）
 """
 
 from __future__ import annotations
@@ -41,7 +48,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from . import config as cfgmod
-from . import coordinator, db, executor
+from . import coordinator, db, executor, review
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -146,6 +153,9 @@ def _changed_list(task: dict) -> list[str]:
 def task_public(task: dict, session_title: str | None = None) -> dict:
     """给前端/接口用的任务视图：补上中文状态、模式文字、用时和冲突信息。"""
     d = dict(task)
+    # 结构化 diff 只走 /api/review 返回，总览/任务详情里不重复塞大字段
+    d.pop("diff_json", None)
+    d.pop("diff_info", None)
     status = d.get("status") or ""
     d["status_label"] = executor.status_label(status)
     mode = d.get("mode") or executor.MODE_READONLY
@@ -265,6 +275,9 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self) -> None:  # noqa: N802
         self._handle_mutation("PATCH")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._handle_mutation("PUT")
 
     def do_DELETE(self) -> None:  # noqa: N802
         self._handle_mutation("DELETE")
@@ -443,6 +456,37 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/review":
+            query = parse_qs(urlsplit(self.path).query)
+            tid = ((query.get("id") or [""])[0] or "").strip()
+            if not tid:
+                self._api_error(400, "缺少 id 参数")
+                return
+            if len(tid) > 64 or "\x00" in tid:
+                self._api_error(400, "id 不合法")
+                return
+            model_fn = getattr(self.server, "review_model_fn", None)
+            data = review.get_review(self._db_path(), tid, model_fn=model_fn)
+            if data is None:
+                self._api_error(404, "任务不存在")
+                return
+            self._send_json(
+                {
+                    "ok": True,
+                    "task": task_public(data["task"]),
+                    "kind": data["kind"],
+                    "files": data["files"],
+                    "diff": data["diff"],
+                    "truncated": data["truncated"],
+                    "diff_note": data["diff_note"],
+                    "notes": data["notes"],
+                    "commit_draft": data["commit_draft"],
+                    "commit_draft_source": data["commit_draft_source"],
+                    "followups": [task_public(t) for t in data["followups"]],
+                }
+            )
+            return
+
         m = _MESSAGES_PATH_RE.match(path)
         if m:
             sid = m.group(1)
@@ -505,6 +549,22 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
         if method == "POST" and path == "/api/coordinator/run":
             self._run_coordinator()
+            return
+
+        if method == "POST" and path == "/api/review/note":
+            self._create_review_note()
+            return
+
+        if path == "/api/review/note":
+            if method in ("PATCH", "PUT"):
+                self._update_review_note()
+                return
+            if method == "DELETE":
+                self._delete_review_note()
+                return
+
+        if method == "POST" and path == "/api/review/send":
+            self._send_review_notes()
             return
 
         m = _MESSAGES_PATH_RE.match(path)
@@ -836,6 +896,157 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             on_finish=self._message_finalizer(assistant_mid),
         )
         self._send_json({"task": task_public(new_task)}, status=201)
+
+    # ---------- T10 diff 审查接口 ----------
+
+    def _review_query_id(self) -> str | None:
+        query = parse_qs(urlsplit(self.path).query)
+        raw = ((query.get("id") or [""])[0] or "").strip()
+        if not raw:
+            self._api_error(400, "缺少 id 参数")
+            return None
+        if len(raw) > 64 or "\x00" in raw:
+            self._api_error(400, "id 不合法")
+            return None
+        return raw
+
+    def _create_review_note(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        task_id = data.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            self._api_error(400, "缺少任务编号 task_id")
+            return
+        task_id = task_id.strip()
+        if len(task_id) > 64 or "\x00" in task_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        conn = self._connect()
+        try:
+            if not db.get_task(conn, task_id):
+                self._api_error(404, "任务不存在")
+                return
+            try:
+                fields = review.validate_note_fields(
+                    file=data.get("file"),
+                    line=data.get("line"),
+                    side=data.get("side", "new"),
+                    text=data.get("text"),
+                    require_all=True,
+                )
+            except review.ReviewError as exc:
+                self._api_error(400, str(exc))
+                return
+            nid = db.add_review_note(
+                conn,
+                task_id,
+                fields["file"],
+                fields["line"],
+                fields["side"],
+                fields["text"],
+            )
+            note = db.get_review_note(conn, nid)
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "note": review.note_public(note)}, status=201)
+
+    def _update_review_note(self) -> None:
+        note_id = self._review_query_id()
+        if note_id is None:
+            return
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        if not any(k in data for k in ("file", "line", "side", "text")):
+            self._api_error(400, "没有要修改的批注字段")
+            return
+        conn = self._connect()
+        try:
+            existing = db.get_review_note(conn, note_id)
+            if not existing:
+                self._api_error(404, "批注不存在")
+                return
+            try:
+                fields = review.validate_note_fields(
+                    file=data.get("file") if "file" in data else None,
+                    line=data.get("line") if "line" in data else None,
+                    side=data.get("side") if "side" in data else None,
+                    text=data.get("text") if "text" in data else None,
+                    require_all=False,
+                )
+            except review.ReviewError as exc:
+                self._api_error(400, str(exc))
+                return
+            db.update_review_note(conn, note_id, **fields)
+            note = db.get_review_note(conn, note_id)
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "note": review.note_public(note)})
+
+    def _delete_review_note(self) -> None:
+        note_id = self._review_query_id()
+        if note_id is None:
+            return
+        conn = self._connect()
+        try:
+            if not db.get_review_note(conn, note_id):
+                self._api_error(404, "批注不存在")
+                return
+            db.delete_review_note(conn, note_id)
+        finally:
+            conn.close()
+        self._send_json({"ok": True})
+
+    def _send_review_notes(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        task_id = data.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            self._api_error(400, "缺少任务编号 task_id")
+            return
+        task_id = task_id.strip()
+        if len(task_id) > 64 or "\x00" in task_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        note_ids = data.get("note_ids")
+        if note_ids is not None:
+            if not isinstance(note_ids, list):
+                self._api_error(400, "note_ids 必须是数组")
+                return
+            for nid in note_ids:
+                if not isinstance(nid, str) or not nid.strip():
+                    self._api_error(400, "批注编号必须是字符串")
+                    return
+        conn = self._connect()
+        try:
+            if not db.get_task(conn, task_id):
+                self._api_error(404, "任务不存在")
+                return
+        finally:
+            conn.close()
+        try:
+            result = review.send_review(
+                self._db_path(),
+                task_id,
+                note_ids=note_ids,
+            )
+        except review.ReviewError as exc:
+            message = str(exc)
+            self._api_error(404 if message == "任务不存在" else 400, message)
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "task": task_public(result["task"]),
+                "task_id": result["task_id"],
+                "resumed": result["resumed"],
+                "notice": result["notice"],
+                "note_ids": result["note_ids"],
+            },
+            status=201,
+        )
 
     def _upload_attachment(self, sid: str) -> None:
         conn = self._connect()

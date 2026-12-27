@@ -146,6 +146,22 @@
             <button type="button" class="task-btn" id="retryTaskBtn">重试</button>
           </div>
         </div>
+        <div class="review-box" id="reviewBox" hidden>
+          <div class="review-head">
+            <span class="task-section-title">改动</span>
+            <div class="review-actions">
+              <button type="button" class="task-btn" id="sendNotesBtn">把批注发回给它</button>
+              <button type="button" class="task-btn" id="showDraftBtn">提交信息草稿</button>
+            </div>
+          </div>
+          <div class="review-draft" id="reviewDraft" hidden>
+            <pre class="review-draft-text" id="reviewDraftText"></pre>
+            <button type="button" class="task-btn" id="copyDraftBtn">复制</button>
+          </div>
+          <div class="review-diff-note" id="reviewDiffNote" hidden></div>
+          <div class="review-files" id="reviewFiles"></div>
+          <div class="review-followups" id="reviewFollowups" hidden></div>
+        </div>
         <div class="task-section-title">步骤条</div>
         <ol class="steps" id="stepList"></ol>
         <div class="task-placeholder" id="taskPlaceholder">在聊天区发送消息后，这里会一步步显示执行步骤。</div>

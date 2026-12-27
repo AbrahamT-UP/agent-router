@@ -600,3 +600,118 @@ button:focus-visible{outline-offset:1px}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none !important;transition:none !important}
 }
+
+/* T10 改动审查区 */
+.review-box{
+  margin:10px 0 4px;padding:9px 9px 8px;
+  border:1px solid var(--line);border-radius:10px;
+  background:rgba(16,20,19,.72);
+}
+.review-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:space-between}
+.review-head .task-section-title{margin:0}
+.review-actions{display:flex;gap:6px;flex-wrap:wrap}
+.review-draft{
+  margin-top:8px;padding:8px;border:1px solid var(--line-2);border-radius:8px;
+  background:#0d1110;display:flex;gap:8px;align-items:flex-start;
+}
+.review-draft-text{
+  margin:0;flex:1;min-width:0;white-space:pre-wrap;word-break:break-word;
+  font-family:var(--mono);font-size:11px;line-height:1.55;color:#d9e8df;
+}
+.review-diff-note{
+  margin-top:7px;padding:5px 8px;border-radius:6px;
+  background:rgba(255,210,63,.09);border:1px solid rgba(255,210,63,.24);
+  color:#e7cf85;font-size:11px;
+}
+.review-files{margin-top:8px;display:flex;flex-direction:column;gap:8px}
+.review-empty{padding:6px 2px;color:var(--muted);font-size:11.5px}
+.review-file{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#0e1211}
+.review-file-head{
+  width:100%;display:flex;align-items:center;gap:6px;padding:7px 8px;
+  border:0;background:#121715;color:var(--text);cursor:pointer;text-align:left;
+  font-size:11.5px;
+}
+.review-file-head:hover{background:#16201b}
+.review-file-arrow{color:var(--muted);flex:0 0 auto}
+.review-file-path{
+  flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  font-family:var(--mono);font-size:11px;color:#d9e8df;
+}
+.review-file-badge{
+  flex:0 0 auto;padding:1px 5px;border-radius:4px;font-size:10px;
+  color:var(--green);background:rgba(127,240,171,.12);border:1px solid rgba(127,240,171,.22);
+}
+.review-file-stat{flex:0 0 auto;font-family:var(--mono);font-size:10.5px}
+.review-file-stat.add{color:var(--green)}
+.review-file-stat.del{color:var(--red)}
+.review-file.is-collapsed .review-file-body{display:none}
+.review-file-body{max-height:320px;overflow:auto;border-top:1px solid var(--line);background:#0b0f0e}
+.diff-line{
+  display:flex;align-items:stretch;gap:0;min-height:20px;
+  font-family:var(--mono);font-size:11px;line-height:1.55;
+  border-bottom:1px solid rgba(32,39,37,.45);
+}
+.diff-line:last-child{border-bottom:0}
+.diff-add{background:rgba(127,240,171,.085);color:#c8f7dc}
+.diff-del{background:rgba(255,138,138,.095);color:#ffd0d0}
+.diff-ctx{background:transparent;color:#a9b8b0}
+.diff-hunk{
+  padding:3px 8px;background:rgba(110,150,200,.10);color:#9fc2e6;font-size:10.5px;
+  display:block;white-space:pre;overflow-x:auto;
+}
+.diff-meta{padding:4px 8px;color:var(--muted);font-size:10.5px;display:block;white-space:pre-wrap}
+.diff-line.has-note{box-shadow:inset 2px 0 0 var(--yellow)}
+.diff-linenum{
+  flex:0 0 38px;width:38px;padding:0 4px;border:0;border-right:1px solid rgba(42,53,48,.8);
+  background:rgba(255,255,255,.025);color:#73857c;font-family:var(--mono);font-size:10px;
+  cursor:pointer;text-align:right;
+}
+.diff-linenum:hover{color:var(--yellow);background:rgba(255,210,63,.12)}
+.diff-mark{
+  flex:0 0 16px;width:16px;text-align:center;color:inherit;opacity:.85;user-select:none;
+}
+.diff-text{
+  flex:1;min-width:0;padding:1px 7px 1px 0;white-space:pre;overflow-x:auto;
+  tab-size:4;
+}
+.review-note{
+  display:flex;align-items:flex-start;gap:8px;
+  padding:5px 8px;background:rgba(255,210,63,.14);
+  border-top:1px solid rgba(255,210,63,.22);border-bottom:1px solid rgba(255,210,63,.22);
+  color:#ffe9a8;font-size:11.5px;line-height:1.5;
+}
+.review-note-text{flex:1;min-width:0;white-space:pre-wrap;word-break:break-word}
+.note-delete{
+  flex:0 0 auto;border:1px solid rgba(255,138,138,.35);background:transparent;
+  color:var(--red);border-radius:5px;padding:1px 7px;font-size:10.5px;cursor:pointer;
+}
+.note-delete:hover{background:rgba(255,138,138,.12)}
+.note-form-row{
+  display:flex;align-items:center;gap:5px;padding:5px 7px;
+  background:#131b17;border-top:1px solid var(--line-2);border-bottom:1px solid var(--line-2);
+}
+.note-input{
+  flex:1;min-width:0;height:27px;padding:0 8px;
+  border:1px solid var(--line-2);border-radius:6px;
+  background:#0d1110;color:var(--text);font-size:11.5px;
+}
+.note-input:focus{outline:none;border-color:rgba(255,210,63,.55)}
+.note-submit,.note-cancel{
+  flex:0 0 auto;height:27px;padding:0 8px;border-radius:6px;
+  border:1px solid var(--line-2);background:#18221d;color:var(--text);
+  font-size:11px;cursor:pointer;
+}
+.note-submit{border-color:rgba(127,240,171,.35);color:var(--green)}
+.note-submit:hover{background:rgba(127,240,171,.12)}
+.note-submit:disabled{opacity:.55;cursor:default}
+.review-followups{
+  margin-top:8px;padding-top:7px;border-top:1px dashed var(--line);
+  display:flex;flex-direction:column;gap:5px;
+}
+.review-followup-title{font-size:10.5px;color:var(--muted)}
+.review-followup-item{
+  display:flex;align-items:center;gap:8px;padding:4px 7px;
+  border:1px solid var(--line);border-radius:6px;background:#111614;font-size:11px;
+}
+.review-followup-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.review-followup-status{flex:0 0 auto;color:var(--green);font-size:10.5px}

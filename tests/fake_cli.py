@@ -31,6 +31,21 @@ def main() -> int:
             prompt = argv[i + 1]
             break
 
+    # T10：测试要验证传了哪些参数/批注文字时，用 FAKE_CLI_LOG 指定记录文件
+    log_path = os.environ.get("FAKE_CLI_LOG")
+    if log_path:
+        try:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {"argv": argv, "prompt": prompt, "cwd": os.getcwd()},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        except OSError:
+            pass
+
     emit({"type": "system", "subtype": "init", "session_id": "fake"})
 
     if "慢" in prompt:
