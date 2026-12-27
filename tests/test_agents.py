@@ -674,15 +674,22 @@ class AgentEnvAndExecutorTest(unittest.TestCase):
         target.parent.mkdir(parents=True)
         target.write_text("#!/bin/sh\n", encoding="utf-8")
 
-        def _fake_expanduser(self):
-            text = str(self)
-            if text.startswith("~/"):
-                return fake_home / text[2:]
-            return self
+        def _fake_path(raw):
+            # 不依赖各平台 expanduser 的差异：把 ~ 路径直接映到目标文件
+            class _Spot:
+                def __init__(self, value):
+                    self.value = str(value)
+
+                def expanduser(self_inner):
+                    if self_inner.value.startswith("~/"):
+                        return target
+                    return Path(self_inner.value)
+
+            return _Spot(raw)
 
         with mock.patch.dict(os.environ, {"PATH": str(self.home / "empty")}), \
                 mock.patch.object(clis, "_which", return_value=None), \
-                mock.patch.object(clis.Path, "expanduser", _fake_expanduser):
+                mock.patch.object(clis, "Path", _fake_path):
             self.assertEqual(clis.find_executable(spec), str(target))
 
     def test_build_command_hermes_uses_z(self):
