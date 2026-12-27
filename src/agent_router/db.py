@@ -10,11 +10,15 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
 
 from . import config as cfgmod
+
+# 同一进程里多条连接同时升级数据库时，只让一条先跑
+_INIT_LOCK = threading.Lock()
 
 TASK_STATUSES = (
     "queued", "running", "needs_input", "waiting_confirm", "done", "failed",
@@ -415,14 +419,24 @@ def schema_version(conn: sqlite3.Connection) -> int:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    """把库升到最新版本（可重复调用）。"""
-    cur = schema_version(conn)
-    for ver, sql in MIGRATIONS:
-        if ver > cur:
-            with conn:
-                conn.executescript(sql)
-                conn.execute(f"PRAGMA user_version = {ver}")
-            cur = ver
+    """把库升到最新版本（可重复调用、多线程/多进程同时调用也安全）。"""
+    with _INIT_LOCK:
+        for ver, sql in MIGRATIONS:
+            if ver <= schema_version(conn):
+                continue
+            # 用 BEGIN IMMEDIATE 抢写锁：别的线程/进程先升完的话，我们这里再读一次版本号就跳过，
+            # 否则会两条连接同时 ADD COLUMN，报「duplicate column name」。
+            script = "BEGIN IMMEDIATE;\n" + sql + f"\nPRAGMA user_version = {ver};\nCOMMIT;"
+            try:
+                conn.executescript(script)
+            except sqlite3.OperationalError:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if schema_version(conn) >= ver:
+                    continue
+                raise
 
 
 # ---------- 会话与消息 ----------

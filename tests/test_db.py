@@ -102,6 +102,34 @@ class DbTest(unittest.TestCase):
         self.assertEqual(db.list_sessions(self.conn)[0]["title"], "重启也在")
         self.assertEqual(db.list_tasks(self.conn)[0]["prompt"], "任务内容")
 
+    def test_concurrent_first_connect(self):
+        """新库第一次被多条线程同时打开时，不能出现「duplicate column name」。"""
+        import threading
+
+        fresh = self.tmp.name + "/fresh.db"
+        errors = []
+        barrier = threading.Barrier(8)
+
+        def open_it():
+            try:
+                barrier.wait(timeout=5)
+                conn = db.connect(fresh)
+                conn.close()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_it) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertEqual(errors, [])
+        conn = db.connect(fresh)
+        try:
+            self.assertEqual(db.schema_version(conn), db.MIGRATIONS[-1][0])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
