@@ -668,12 +668,21 @@ class AgentEnvAndExecutorTest(unittest.TestCase):
         self.assertEqual(spec.executable, "hermes")
         self.assertEqual(spec.install_hint(), "本机没装 Hermes Agent")
         # PATH 里没有 hermes 时再查 ~/.hermes/hermes-agent/.hermes/bin/hermes
+        # 注：Windows 上 expanduser 看 USERPROFILE 而不是 HOME，所以直接把 expanduser 打桩，两端一致
         fake_home = self.home / "fakehome"
         target = fake_home / ".hermes" / "hermes-agent" / ".hermes" / "bin" / "hermes"
         target.parent.mkdir(parents=True)
         target.write_text("#!/bin/sh\n", encoding="utf-8")
-        with mock.patch.dict(os.environ, {"HOME": str(fake_home), "PATH": str(self.home / "empty")}), \
-                mock.patch.object(clis, "_which", return_value=None):
+
+        def _fake_expanduser(self):
+            text = str(self)
+            if text.startswith("~/"):
+                return fake_home / text[2:]
+            return self
+
+        with mock.patch.dict(os.environ, {"PATH": str(self.home / "empty")}), \
+                mock.patch.object(clis, "_which", return_value=None), \
+                mock.patch.object(clis.Path, "expanduser", _fake_expanduser):
             self.assertEqual(clis.find_executable(spec), str(target))
 
     def test_build_command_hermes_uses_z(self):
