@@ -21,6 +21,10 @@ T7 任务执行接口：
   GET    /api/sessions/<id>/tasks            会话的任务列表
   POST   /api/tasks/<id>/stop                停止任务（排队的撤出队列，跑着的整组终止）
   POST   /api/tasks/<id>/retry               用同一任务文本重试（新任务 id）
+
+T9 协调者接口：
+  POST   /api/coordinator/run                一句话拆任务并派活（体 {"text","dir"}）
+  GET    /api/coordinator?id=<group_id>      查进度、子任务与总结
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from . import config as cfgmod
-from . import db, executor
+from . import coordinator, db, executor
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -416,6 +420,29 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"tasks": tasks})
             return
 
+        if path == "/api/coordinator":
+            query = parse_qs(urlsplit(self.path).query)
+            group_id = ((query.get("id") or [""])[0] or "").strip()
+            if not group_id:
+                self._api_error(400, "缺少 id 参数")
+                return
+            if len(group_id) > 64 or "\x00" in group_id:
+                self._api_error(400, "id 不合法")
+                return
+            group = coordinator.get_group(self._db_path(), group_id)
+            if not group:
+                self._api_error(404, "协调者任务不存在")
+                return
+            self._send_json(
+                {
+                    "ok": True,
+                    "status": group["status_label"],
+                    "tasks": group["tasks"],
+                    "summary": group["summary"],
+                }
+            )
+            return
+
         m = _MESSAGES_PATH_RE.match(path)
         if m:
             sid = m.group(1)
@@ -476,6 +503,10 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._create_session()
             return
 
+        if method == "POST" and path == "/api/coordinator/run":
+            self._run_coordinator()
+            return
+
         m = _MESSAGES_PATH_RE.match(path)
         if m and method == "POST":
             self._post_message(m.group(1))
@@ -528,6 +559,46 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
         self._send_json({"session": session}, status=201)
+
+    def _run_coordinator(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        text = data.get("text")
+        if not isinstance(text, str):
+            self._api_error(400, "原话必须是字符串")
+            return
+        text = text.strip()
+        if not text:
+            self._api_error(400, "原话不能为空")
+            return
+        if len(text) > 10000:
+            self._api_error(400, "原话太长")
+            return
+        dir_value = data.get("dir", "")
+        if dir_value is None:
+            dir_value = ""
+        if not isinstance(dir_value, str):
+            self._api_error(400, "目录必须是字符串")
+            return
+        dir_value = dir_value.strip()
+        if len(dir_value) > 1000 or "\x00" in dir_value:
+            self._api_error(400, "目录不合法")
+            return
+
+        # 测试可注入假模型 / 指定假 CLI；默认走真实模型和 claude
+        model_fn = getattr(self.server, "coordinator_model_fn", None)
+        cli = getattr(self.server, "coordinator_cli", None) or "claude"
+        mode = getattr(self.server, "coordinator_mode", None) or "readonly"
+        group_id = coordinator.start_run(
+            text,
+            dir_value,
+            db_path=self._db_path(),
+            cli=cli,
+            mode=mode,
+            model_fn=model_fn,
+        )
+        self._send_json({"ok": True, "group_id": group_id})
 
     def _rename_session(self, sid: str) -> None:
         data = self._read_json(self._json_body_limit())

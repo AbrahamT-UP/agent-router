@@ -20,6 +20,7 @@
   var composer = document.getElementById("composer");
   var messageInput = document.getElementById("messageInput");
   var sendBtn = document.getElementById("sendBtn");
+  var coordinatorToggle = document.getElementById("coordinatorToggle");
   var attachBtn = document.getElementById("attachBtn");
   var fileInput = document.getElementById("fileInput");
   var pendingFiles = document.getElementById("pendingFiles");
@@ -285,14 +286,18 @@
     messageFeed.appendChild(makeEl("div", "date-divider", "消息记录"));
     state.messages.forEach(function (msg) {
       var roleClass = msg.role === "user" ? "owner" : "agent";
+      var isCoord = !!(msg.meta && msg.meta.coordinator);
       var item = makeEl("div", "msg " + roleClass);
 
       var meta = makeEl("div", "msg-meta");
-      meta.appendChild(makeEl("span", "who", roleClass === "owner" ? "我" : "助手"));
+      var whoText = roleClass === "owner" ? "我" : (isCoord ? "协调者" : "助手");
+      meta.appendChild(makeEl("span", "who", whoText));
       meta.appendChild(makeEl("span", "time", formatTime(msg.created_at)));
 
       var body = makeEl("div", "msg-body");
-      if (msg.content) {
+      if (isCoord) {
+        renderCoordinatorBody(body, msg.meta);
+      } else if (msg.content) {
         body.appendChild(makeEl("div", "msg-text", msg.content));
       }
       if (Array.isArray(msg.attachments) && msg.attachments.length) {
@@ -314,6 +319,131 @@
     });
 
     feedScroll.scrollTop = feedScroll.scrollHeight;
+  }
+
+  function renderCoordinatorBody(body, meta) {
+    var card = makeEl("div", "coord-card");
+    var head = makeEl("div", "coord-head");
+    head.appendChild(makeEl("span", "coord-label", "协调者"));
+    head.appendChild(makeEl("span", "coord-status", meta.status || "进行中"));
+    card.appendChild(head);
+
+    var tasks = Array.isArray(meta.tasks) ? meta.tasks : [];
+    if (tasks.length) {
+      var list = makeEl("ul", "coord-tasks");
+      tasks.forEach(function (task) {
+        var row = makeEl("li", "coord-task");
+        row.appendChild(makeEl("span", "coord-task-title", task.title || "子任务"));
+        row.appendChild(makeEl("span", "coord-task-status", taskStatusText(task.status)));
+        list.appendChild(row);
+      });
+      card.appendChild(list);
+    } else if (meta.status !== "完成" && !meta.error) {
+      card.appendChild(makeEl("div", "coord-waiting", "正在拆任务…"));
+    }
+
+    if (meta.error) {
+      card.appendChild(makeEl("div", "coord-error", String(meta.error)));
+    }
+    if (meta.summary) {
+      card.appendChild(makeEl("div", "coord-summary", meta.summary));
+    }
+    body.appendChild(card);
+  }
+
+  function pollCoordinator(msg) {
+    var groupId = msg.meta && msg.meta.group_id;
+    if (!groupId) {
+      return;
+    }
+    api("/api/coordinator?id=" + encodeURIComponent(groupId)).then(function (data) {
+      if (state.messages.indexOf(msg) === -1) {
+        return;
+      }
+      msg.meta.status = data.status || "进行中";
+      msg.meta.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      msg.meta.summary = data.summary || "";
+      msg.meta.error = "";
+      if (state.activeId) {
+        renderChat();
+      }
+      if (data.status === "完成") {
+        loadTaskOverview();
+        return;
+      }
+      window.setTimeout(function () {
+        pollCoordinator(msg);
+      }, 1000);
+    }, function (err) {
+      if (state.messages.indexOf(msg) === -1) {
+        return;
+      }
+      if (err && err.status === 404) {
+        msg.meta.error = err.message || "协调者任务不存在";
+        renderChat();
+        return;
+      }
+      window.setTimeout(function () {
+        pollCoordinator(msg);
+      }, 1000);
+    });
+  }
+
+  function sendCoordinator(text) {
+    setSending(true);
+    var targetId = null;
+    var coordMsg = null;
+    ensureActiveSession().then(function (session) {
+      targetId = session.id;
+      var now = Date.now();
+      state.messages.push({
+        id: "local_user_" + now,
+        role: "user",
+        content: text,
+        created_at: now,
+        attachments: []
+      });
+      coordMsg = {
+        id: "local_coord_" + now,
+        role: "assistant",
+        content: "",
+        created_at: now,
+        attachments: [],
+        meta: {
+          coordinator: true,
+          group_id: "",
+          status: "进行中",
+          tasks: [],
+          summary: "",
+          error: ""
+        }
+      };
+      state.messages.push(coordMsg);
+      messageInput.value = "";
+      autoResize();
+      renderChat();
+      return apiJson("/api/coordinator/run", "POST", { text: text });
+    }).then(function (data) {
+      setSending(false);
+      coordMsg.meta.group_id = data.group_id || "";
+      if (coordMsg.meta.group_id) {
+        pollCoordinator(coordMsg);
+      }
+      if (state.activeId === targetId) {
+        renderChat();
+      }
+      loadSessions().catch(function () {});
+    }, function (err) {
+      setSending(false);
+      var text = err && err.message ? err.message : "协调者启动失败";
+      if (coordMsg) {
+        coordMsg.meta.error = text;
+        if (state.activeId === targetId) {
+          renderChat();
+        }
+      }
+      toast(text);
+    });
   }
 
   function renderPending() {
@@ -865,6 +995,15 @@
     var text = messageInput.value.trim();
     var attachments = state.pending.slice();
     if (!text && attachments.length === 0) {
+      return;
+    }
+
+    if (coordinatorToggle && coordinatorToggle.checked) {
+      if (!text) {
+        toast("请先输入一句话任务");
+        return;
+      }
+      sendCoordinator(text);
       return;
     }
 

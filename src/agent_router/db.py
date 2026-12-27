@@ -149,6 +149,22 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE tasks ADD COLUMN changed_files TEXT NOT NULL DEFAULT '[]';
         """,
     ),
+    (
+        5,
+        """
+        -- T9：协调者记录（一句话拆任务 → 多个子任务 → 汇总）
+        CREATE TABLE IF NOT EXISTS coordinator_runs (
+            group_id    TEXT PRIMARY KEY,
+            text        TEXT NOT NULL DEFAULT '',
+            task_ids    TEXT NOT NULL DEFAULT '[]',
+            summary     TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL,
+            status      TEXT NOT NULL DEFAULT 'running',
+            used_model  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_coordinator_created ON coordinator_runs(created_at);
+        """,
+    ),
 ]
 
 
@@ -591,3 +607,72 @@ def get_code_map(conn: sqlite3.Connection, project: str) -> dict | None:
     d = dict(r)
     d["graph"] = json.loads(d.pop("graph_json") or "{}")
     return d
+
+
+# ---------- 协调者记录（T9） ----------
+
+def create_coordinator(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    status: str = "running",
+    task_ids: list[str] | None = None,
+    summary: str = "",
+    used_model: bool = False,
+) -> str:
+    """新建一条协调者记录，返回 group_id。"""
+    gid = new_id("g_")
+    with conn:
+        conn.execute(
+            "INSERT INTO coordinator_runs(group_id, text, task_ids, summary, created_at, status, used_model)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (
+                gid,
+                text,
+                json.dumps(list(task_ids or []), ensure_ascii=False),
+                summary,
+                now_ms(),
+                status,
+                1 if used_model else 0,
+            ),
+        )
+    return gid
+
+
+def _parse_coordinator_row(row) -> dict:
+    d = dict(row)
+    try:
+        ids = json.loads(d.get("task_ids") or "[]")
+    except (TypeError, ValueError):
+        ids = []
+    d["task_ids"] = [str(x) for x in ids] if isinstance(ids, list) else []
+    d["used_model"] = bool(d.get("used_model"))
+    return d
+
+
+def get_coordinator(conn: sqlite3.Connection, group_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM coordinator_runs WHERE group_id=?", (group_id,)
+    ).fetchone()
+    return _parse_coordinator_row(row) if row else None
+
+
+def update_coordinator(conn: sqlite3.Connection, group_id: str, **fields) -> bool:
+    """改协调者记录；只允许已知列。"""
+    allowed = {"text", "task_ids", "summary", "status", "used_model"}
+    bad = set(fields) - allowed
+    if bad:
+        raise ValueError(f"协调者记录没有这些字段：{', '.join(sorted(bad))}")
+    if "task_ids" in fields and not isinstance(fields["task_ids"], str):
+        fields["task_ids"] = json.dumps(list(fields["task_ids"] or []), ensure_ascii=False)
+    if "used_model" in fields:
+        fields["used_model"] = 1 if fields["used_model"] else 0
+    if not fields:
+        return False
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn:
+        cur = conn.execute(
+            f"UPDATE coordinator_runs SET {cols} WHERE group_id=?",
+            (*fields.values(), group_id),
+        )
+    return cur.rowcount > 0
