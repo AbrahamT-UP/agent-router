@@ -237,8 +237,8 @@ class MigrationAndCrudTest(_TempHomeMixin, unittest.TestCase):
 
         conn = db.connect(old_path)
         try:
-            self.assertEqual(db.schema_version(conn), 12)
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(db.schema_version(conn), 13)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 13)
             self.assertEqual(db.list_sessions(conn)[0]["title"], "老会话")
             self.assertEqual(db.list_messages(conn, "s_old")[0]["content"], "老消息不能丢")
             old_task = db.get_task(conn, "t_old")
@@ -265,7 +265,7 @@ class MigrationAndCrudTest(_TempHomeMixin, unittest.TestCase):
             self.assertEqual(db.get_remote_run(conn, rid)["steps"][0]["output"], "a")
             # 可重复初始化
             db.init_db(conn)
-            self.assertEqual(db.schema_version(conn), 12)
+            self.assertEqual(db.schema_version(conn), 13)
         finally:
             conn.close()
 

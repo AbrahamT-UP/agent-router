@@ -100,6 +100,8 @@ class TaskHandle:
     proc: subprocess.Popen | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     thread: threading.Thread | None = None
+    # T32：parallel=True 的群聊任务不占普通并发名额，立即起独立线程
+    parallel: bool = False
 
 
 @dataclass
@@ -110,6 +112,7 @@ class _PendingTask:
     task_id: str
     timeout: object = None
     on_finish: object = None
+    parallel: bool = False
 
 
 _active: dict[str, TaskHandle] = {}
@@ -170,7 +173,9 @@ def _get_max_workers() -> int:
 def _dispatch_locked() -> None:
     """在锁里按先来先跑从队列取任务，直到并发上限。调用方须持有 _active_lock。"""
     limit = _get_max_workers()
-    while _pending and len(_active) < limit:
+    # 只统计普通任务占用名额；群聊并行任务不挡普通任务队列
+    running = sum(1 for h in _active.values() if not getattr(h, "parallel", False))
+    while _pending and running < limit:
         item = _pending.pop(0)
         # 任务可能在建线程前就被标成已停止，跳过
         try:
@@ -193,6 +198,7 @@ def _dispatch_locked() -> None:
         )
         handle.thread = thread
         thread.start()
+        running += 1
 
 
 def _dispatch() -> None:
@@ -877,14 +883,39 @@ def _finish_task_step(db_path, step_id, status: str, summary: str = "") -> None:
         conn.close()
 
 
-def launch_task(db_path, task_id: str, *, timeout=None, on_finish=None) -> TaskHandle | None:
-    """让任务进入调度：有空位就立即起线程，满了就留在排队中（先来先跑）。"""
+def launch_task(
+    db_path,
+    task_id: str,
+    *,
+    timeout=None,
+    on_finish=None,
+    parallel: bool = False,
+) -> TaskHandle | None:
+    """让任务进入调度：有空位就立即起线程，满了就留在排队中（先来先跑）。
+
+    T32：parallel=True 用于群聊多成员任务——不等并发名额、不进队列，立即起独立线程；
+    普通任务（parallel=False）仍沿用原来的串行排队语义。
+    """
     item = _PendingTask(
         db_path=db_path,
         task_id=task_id,
         timeout=timeout,
         on_finish=on_finish,
+        parallel=bool(parallel),
     )
+    if parallel:
+        handle = TaskHandle(task_id=task_id, parallel=True)
+        thread = threading.Thread(
+            target=_run_task,
+            args=(db_path, task_id, handle, timeout, on_finish),
+            name=f"task-{task_id}",
+            daemon=True,
+        )
+        handle.thread = thread
+        with _active_lock:
+            _active[handle.task_id] = handle
+        thread.start()
+        return handle
     with _active_lock:
         _pending.append(item)
         _dispatch_locked()

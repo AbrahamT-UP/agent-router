@@ -389,6 +389,14 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE tasks ADD COLUMN agent_id TEXT NOT NULL DEFAULT '';
         """,
     ),
+    (
+        13,
+        """
+        -- T32 群聊：会话类型（single/group）与群成员智能体 id 列表（JSON 数组）
+        ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'single';
+        ALTER TABLE sessions ADD COLUMN members TEXT NOT NULL DEFAULT '[]';
+        """,
+    ),
 ]
 
 # T15：压缩原文限制
@@ -454,24 +462,59 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 # ---------- 会话与消息 ----------
 
-def create_session(conn: sqlite3.Connection, title: str = "") -> str:
+def _parse_session_row(row) -> dict:
+    """把会话行整理成接口格式：members 解析成 list，kind 兜底 single。"""
+    d = dict(row)
+    raw_members = d.get("members")
+    if isinstance(raw_members, str):
+        try:
+            members = json.loads(raw_members or "[]")
+        except (TypeError, ValueError):
+            members = []
+    elif isinstance(raw_members, list):
+        members = raw_members
+    else:
+        members = []
+    d["members"] = [str(x) for x in members] if isinstance(members, list) else []
+    kind = str(d.get("kind") or "single").strip() or "single"
+    d["kind"] = kind
+    return d
+
+
+def create_session(
+    conn: sqlite3.Connection,
+    title: str = "",
+    kind: str = "single",
+    members: list[str] | None = None,
+) -> str:
     sid = new_id("s_")
     ts = now_ms()
+    group_kind = str(kind or "single").strip() or "single"
+    member_list = [str(x) for x in (members or [])] if group_kind == "group" else []
     with conn:
         conn.execute(
-            "INSERT INTO sessions(id, title, created_at, updated_at) VALUES(?,?,?,?)",
-            (sid, title, ts, ts),
+            "INSERT INTO sessions(id, title, kind, members, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (
+                sid,
+                title,
+                group_kind,
+                json.dumps(member_list, ensure_ascii=False),
+                ts,
+                ts,
+            ),
         )
     return sid
 
 
 def get_session(conn: sqlite3.Connection, session_id: str) -> dict | None:
-    """取一个未删除的会话。"""
+    """取一个未删除的会话（带 kind 与 members 列表）。"""
     r = conn.execute(
-        "SELECT id, title, created_at, updated_at FROM sessions WHERE id=? AND deleted_at IS NULL",
+        "SELECT id, title, kind, members, created_at, updated_at"
+        " FROM sessions WHERE id=? AND deleted_at IS NULL",
         (session_id,),
     ).fetchone()
-    return dict(r) if r else None
+    return _parse_session_row(r) if r else None
 
 
 def rename_session(conn: sqlite3.Connection, session_id: str, title: str) -> bool:
@@ -500,7 +543,7 @@ def delete_session(conn: sqlite3.Connection, session_id: str, hard: bool = False
 
 def list_sessions(conn: sqlite3.Connection, include_deleted: bool = False) -> list[dict]:
     sql = (
-        "SELECT id, title, created_at, updated_at,"
+        "SELECT id, title, kind, members, created_at, updated_at,"
         " (SELECT COUNT(*) FROM messages m WHERE m.session_id = sessions.id) AS message_count,"
         " (SELECT m.content FROM messages m WHERE m.session_id = sessions.id"
         "  ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1) AS preview"
@@ -511,7 +554,7 @@ def list_sessions(conn: sqlite3.Connection, include_deleted: bool = False) -> li
     sql += " ORDER BY updated_at DESC, created_at DESC"
     out = []
     for r in conn.execute(sql):
-        d = dict(r)
+        d = _parse_session_row(r)
         if d.get("preview") is None:
             d["preview"] = ""
         out.append(d)

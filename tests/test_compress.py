@@ -455,7 +455,7 @@ class CompressStorageTest(unittest.TestCase):
 
         conn = db.connect(old_path)
         try:
-            self.assertEqual(db.schema_version(conn), 12)
+            self.assertEqual(db.schema_version(conn), 13)
             tables = {
                 r["name"]
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -469,7 +469,7 @@ class CompressStorageTest(unittest.TestCase):
             )
             self.assertEqual(db.get_compress_item(conn, item_id)["original"], "原文")
             db.init_db(conn)
-            self.assertEqual(db.schema_version(conn), 12)
+            self.assertEqual(db.schema_version(conn), 13)
         finally:
             conn.close()
 

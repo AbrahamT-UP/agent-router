@@ -169,7 +169,7 @@ from . import codemap
 from . import compress
 from . import config as cfgmod
 from . import convert as convert_mod
-from . import coordinator, db, engines, executor, files as files_mod, git_hosts, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, updates, voice, wizard
+from . import coordinator, db, engines, executor, files as files_mod, git_hosts, groupchat, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -519,6 +519,135 @@ def make_message_finalizer(db_path, message_id: str):
         finally:
             conn.close()
     return _finish
+
+
+def messages_public(messages: list[dict]) -> list[dict]:
+    """给每条消息补上 agent_name（从 meta 取，没有就空字符串）。"""
+    out: list[dict] = []
+    for msg in messages or []:
+        d = dict(msg)
+        meta = d.get("meta") if isinstance(d.get("meta"), dict) else {}
+        name = meta.get("agent_name", "")
+        d["agent_name"] = name if isinstance(name, str) else (str(name) if name else "")
+        out.append(d)
+    return out
+
+
+def make_group_message_finalizer(db_path, session_id: str, agent_id: str, agent_name: str):
+    """T32：群聊任务结束时，把最终回复写成该会话一条带身份的 assistant 消息。
+
+    失败/超时/被停止也写一条（content 可空，meta 带 error），不吞错误。
+    """
+    def _finish(task: dict) -> None:
+        status = str(task.get("status") or "")
+        ok = status == "done"
+        content = _task_finished_text(task) if ok else ""
+        meta = {
+            "agent_id": agent_id,
+            "agent_name": agent_name,
+            "task_id": task.get("id", ""),
+            "status": status,
+            "pending": False,
+        }
+        if ok:
+            meta["cost_usd"] = task.get("cost_usd", 0)
+            meta["num_turns"] = task.get("num_turns", 0)
+        else:
+            error = str(task.get("error") or "").strip()
+            if not error:
+                error = _task_finished_text(task) if status in ("failed", "timeout", "cancelled") else "任务失败"
+            meta["error"] = error
+        conn = db.connect(db_path)
+        try:
+            db.add_message(
+                conn,
+                session_id,
+                "assistant",
+                content,
+                tokens_in=int(task.get("tokens_in") or 0),
+                tokens_out=int(task.get("tokens_out") or 0),
+                meta=meta,
+            )
+        finally:
+            conn.close()
+    return _finish
+
+
+def post_group_message_flow(
+    db_path,
+    session_id: str,
+    content: str,
+    *,
+    member_agents: list[dict],
+    attachments: list[dict] | None = None,
+    mode: str = "readonly",
+    workdir: str = "",
+    task_meta: dict | None = None,
+) -> dict:
+    """T32 群聊发消息：写用户消息 → 解析 @ 目标 → 每个成员建任务并行跑。
+
+    返回 session、messages（本次新增的用户消息）、tasks（[{agent_id, task_id}]）。
+    """
+    attachments = list(attachments or [])
+    current_text = content
+    if not current_text and attachments:
+        current_text = "请处理附件：" + "、".join(a.get("name", "") for a in attachments)
+    base_dir = executor.resolve_base_dir(workdir or "")
+    member_names = [str(a.get("name") or "") for a in member_agents]
+    conn = db.connect(db_path)
+    try:
+        session = db.get_session(conn, session_id)
+        if not session:
+            raise ChatFlowError(404, "会话不存在")
+        # 历史只取本次消息之前的最近 20 条
+        prior_messages = db.list_messages(conn, session_id)[-groupchat.HISTORY_LIMIT:]
+        targets = groupchat.resolve_targets(content, member_agents)
+        user_mid = db.add_message(
+            conn,
+            session_id,
+            "user",
+            content,
+            attachments=attachments,
+        )
+        created: list[tuple[str, str, str]] = []
+        for target in targets:
+            aid = str(target.get("id") or "")
+            aname = str(target.get("name") or "")
+            prompt = groupchat.build_group_prompt(aname, member_names, prior_messages, current_text)
+            merged_meta = dict(task_meta or {})
+            merged_meta["from_message"] = user_mid
+            merged_meta["group_chat"] = True
+            merged_meta["agent_name"] = aname
+            tid = db.create_task(
+                conn,
+                prompt,
+                title=f"群聊 · {aname}",
+                session_id=session_id,
+                workdir=base_dir,
+                base_dir=base_dir,
+                cli=str(target.get("cli") or "claude").strip() or "claude",
+                meta=merged_meta,
+                mode=mode,
+                agent_id=aid,
+            )
+            created.append((aid, aname, tid))
+        new_messages = [m for m in db.list_messages(conn, session_id) if m["id"] == user_mid]
+        session = db.get_session(conn, session_id)
+    finally:
+        conn.close()
+
+    tasks_out: list[dict] = []
+    for aid, aname, tid in created:
+        finalizer = make_group_message_finalizer(db_path, session_id, aid, aname)
+        # 群聊任务立即各起独立线程并行跑，互不阻塞
+        executor.launch_task(db_path, tid, on_finish=finalizer, parallel=True)
+        tasks_out.append({"agent_id": aid, "task_id": tid})
+    return {
+        "session": session,
+        "messages": messages_public(new_messages),
+        "tasks": tasks_out,
+        "user_message_id": user_mid,
+    }
 
 
 def post_chat_message_flow(
@@ -956,7 +1085,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 if not session:
                     self._api_error(404, "会话不存在")
                     return
-                messages = db.list_messages(conn, sid)
+                messages = messages_public(db.list_messages(conn, sid))
             finally:
                 conn.close()
             self._send_json({"session": session, "messages": messages})
@@ -1483,9 +1612,57 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._api_error(400, "会话名太长")
             return
 
+        # T32：可选 kind（single/group）与群成员 members（agent id 列表）
+        raw_kind = data.get("kind", "single")
+        if raw_kind is None:
+            raw_kind = "single"
+        if not isinstance(raw_kind, str):
+            self._api_error(400, "会话类型必须是字符串")
+            return
+        kind = raw_kind.strip().lower() or "single"
+        if kind not in ("single", "group"):
+            self._api_error(400, "会话类型只能是 single 或 group")
+            return
+
+        members: list[str] = []
+        if kind == "group":
+            raw_members = data.get("members", [])
+            if raw_members is None:
+                raw_members = []
+            if not isinstance(raw_members, list):
+                self._api_error(400, "群成员必须是数组")
+                return
+            for item in raw_members:
+                if not isinstance(item, str):
+                    self._api_error(400, "群成员必须是智能体编号字符串")
+                    return
+                aid = item.strip()
+                if not aid:
+                    self._api_error(400, "群成员编号不能为空")
+                    return
+                if aid not in members:
+                    members.append(aid)
+            if not members:
+                self._api_error(400, "群聊至少需要一个群成员")
+                return
+            cfg_obj = self._load_cfg_or_error()
+            if cfg_obj is None:
+                return
+            try:
+                agents.ensure_agents(cfg_obj)
+            except Exception as exc:
+                self._api_error(500, f"读取智能体配置失败：{exc}")
+                return
+            for aid in members:
+                if not agents.find_agent(cfg_obj, aid):
+                    self._api_error(400, f"群成员里有无效的智能体：{aid}")
+                    return
+            if not title:
+                title = f"群聊 · {len(members)} 人"
+
         conn = self._connect()
         try:
-            sid = db.create_session(conn, title)
+            sid = db.create_session(conn, title, kind=kind, members=members)
             session = db.get_session(conn, sid)
         finally:
             conn.close()
@@ -1579,6 +1756,19 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._api_error(400, "消息内容必须是字符串")
             return
         content = content.strip()
+
+        # T32：群聊会话走独立流程（@名字派活 + 多智能体并行回话）
+        conn = self._connect()
+        try:
+            session_info = db.get_session(conn, sid)
+        finally:
+            conn.close()
+        if not session_info:
+            self._api_error(404, "会话不存在")
+            return
+        if session_info.get("kind") == "group":
+            self._post_group_message(sid, session_info, data, content)
+            return
 
         # T7：cli 默认 claude，mode 默认只读（也接受「只读 / 完全放开」中文写法）
         cli = data.get("cli", "claude")
@@ -1770,6 +1960,116 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 "messages": result["messages"],
                 "session": result["session"],
                 "task": task_public(task),
+            },
+            status=201,
+        )
+
+    def _post_group_message(self, sid: str, session: dict, data: dict, content: str) -> None:
+        """T32 群聊发消息：按 @ 派给成员，每个成员一个任务并行跑。"""
+        try:
+            mode = executor.normalize_mode(data.get("mode", "readonly"))
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+
+        raw_atts = data.get("attachments", [])
+        if raw_atts is None:
+            raw_atts = []
+        if not isinstance(raw_atts, list):
+            self._api_error(400, "附件字段必须是数组")
+            return
+        if len(raw_atts) > 20:
+            self._api_error(400, "一条消息最多 20 个附件")
+            return
+        attachments: list[dict] = []
+        for item in raw_atts:
+            if not isinstance(item, dict):
+                self._api_error(400, "附件信息格式不对")
+                return
+            att_id = item.get("id", "")
+            att_name = item.get("name", "")
+            if not isinstance(att_id, str) or not isinstance(att_name, str):
+                self._api_error(400, "附件信息格式不对")
+                return
+            try:
+                safe_name = clean_attachment_name(att_name)
+                size = int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                self._api_error(400, "附件信息格式不对")
+                return
+            attachments.append(
+                {
+                    "id": att_id[:64],
+                    "name": safe_name,
+                    "size": max(0, size),
+                    "mime": str(item.get("mime") or ""),
+                }
+            )
+        if not content and not attachments:
+            self._api_error(400, "消息内容不能为空")
+            return
+
+        raw_workdir = data.get("workdir", data.get("base_dir", ""))
+        if raw_workdir is None:
+            raw_workdir = ""
+        if not isinstance(raw_workdir, str):
+            self._api_error(400, "工作目录必须是字符串")
+            return
+        raw_workdir = raw_workdir.strip()
+        if len(raw_workdir) > 1000 or "\x00" in raw_workdir:
+            self._api_error(400, "工作目录不合法")
+            return
+
+        task_meta: dict = {}
+        if "voice_level" in data and data.get("voice_level") not in (None, ""):
+            raw_voice = data.get("voice_level")
+            if not isinstance(raw_voice, str):
+                self._api_error(400, "voice_level 必须是字符串")
+                return
+            try:
+                task_meta["voice_level"] = voice.normalize_level(raw_voice, strict=True)
+            except ValueError as exc:
+                self._api_error(400, str(exc))
+                return
+
+        cfg_obj = self._load_cfg_or_error()
+        if cfg_obj is None:
+            return
+        try:
+            agents.ensure_agents(cfg_obj)
+        except Exception as exc:
+            self._api_error(500, f"读取智能体配置失败：{exc}")
+            return
+        # 按会话里存的成员顺序取出仍存在的智能体（用当前名字解析 @，改名即时生效）
+        member_agents: list[dict] = []
+        for aid in session.get("members") or []:
+            agent = agents.find_agent(cfg_obj, str(aid or ""))
+            if agent is not None:
+                member_agents.append(agent)
+        if not member_agents:
+            self._api_error(400, "群里没有可用的智能体")
+            return
+
+        try:
+            result = post_group_message_flow(
+                self._db_path(),
+                sid,
+                content,
+                member_agents=member_agents,
+                attachments=attachments,
+                mode=mode,
+                workdir=raw_workdir,
+                task_meta=task_meta or None,
+            )
+        except ChatFlowError as exc:
+            self._api_error(exc.status, str(exc))
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "session": result["session"],
+                "messages": result["messages"],
+                "tasks": result["tasks"],
             },
             status=201,
         )
