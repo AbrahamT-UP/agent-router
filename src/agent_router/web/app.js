@@ -145,7 +145,9 @@
   var mobileOpenBtn = document.getElementById("mobileOpenBtn");
   var settingsOpenBtn = document.getElementById("settingsOpenBtn");
   var panelSettings = document.getElementById("panel-settings");
+  var panelMobile = document.getElementById("panel-mobile");
   var settingsBackBtn = document.getElementById("settingsBackBtn");
+  var mobileBackBtn = document.getElementById("mobileBackBtn");
   var mobileState = document.getElementById("mobileState");
   var mobileEnableBtn = document.getElementById("mobileEnableBtn");
   var mobileDisableBtn = document.getElementById("mobileDisableBtn");
@@ -3319,7 +3321,7 @@
     if (!state.agents.busy && Date.now() - state.agents.lastAt >= 3000) {
       loadAgents();
     }
-    if (state.view === "settings") {
+    if (state.view === "settings" || state.view === "mobile") {
       updateMobileCountdown();
       if (Date.now() - state.lastMobilePollAt >= 3000) {
         state.lastMobilePollAt = Date.now();
@@ -7310,11 +7312,12 @@
     if (view === "computer") { return panelComputer ? [panelComputer] : []; }
     if (view === "git") { return panelGit ? [panelGit] : []; }
     if (view === "settings") { return panelSettings ? [panelSettings] : []; }
+    if (view === "mobile") { return panelMobile ? [panelMobile] : []; }
     return [];
   }
 
   function normalPanelElements() {
-    var ids = ["panel-sessions", "panel-chat", "panel-task", "panel-git", "panel-settings",
+    var ids = ["panel-sessions", "panel-chat", "panel-task", "panel-git", "panel-settings", "panel-mobile",
       "panel-map", "panel-automation", "panel-files", "panel-convert", "panel-browser",
       "panel-phone", "panel-computer"];
     var out = [];
@@ -10445,7 +10448,7 @@
   }
 
   function setView(view) {
-    if (["sessions", "chat", "task", "files", "convert", "browser", "git", "map", "automation", "phone", "computer", "settings"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "files", "convert", "browser", "git", "map", "automation", "phone", "computer", "settings", "mobile"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -10496,9 +10499,10 @@
     }
     gitOpenBtn.classList.toggle("is-active", onGit);
     gitOpenBtn.setAttribute("aria-pressed", onGit ? "true" : "false");
+    var onMobile = view === "mobile";
     if (mobileOpenBtn) {
-      mobileOpenBtn.classList.toggle("is-active", onSettings);
-      mobileOpenBtn.setAttribute("aria-pressed", onSettings ? "true" : "false");
+      mobileOpenBtn.classList.toggle("is-active", onMobile);
+      mobileOpenBtn.setAttribute("aria-pressed", onMobile ? "true" : "false");
     }
     if (settingsOpenBtn) {
       settingsOpenBtn.classList.toggle("is-active", onSettings);
@@ -10690,11 +10694,16 @@
 
   if (mobileOpenBtn) {
     mobileOpenBtn.addEventListener("click", function () {
-      if (state.view === "settings") {
+      if (state.view === "mobile") {
         setView("chat");
       } else {
-        setView("settings");
+        setView("mobile");
       }
+    });
+  }
+  if (mobileBackBtn) {
+    mobileBackBtn.addEventListener("click", function () {
+      setView("chat");
     });
   }
   if (settingsOpenBtn) {

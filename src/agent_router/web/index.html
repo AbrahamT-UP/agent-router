@@ -320,7 +320,7 @@
       <div class="lane-head">
         <div class="lane-id">
           <div class="lane-title">设置</div>
-          <div class="lane-sub">手机接入、消息通知与远程主机</div>
+          <div class="lane-sub">智能体与模型、压缩、消息通知、远程主机与关于</div>
         </div>
         <div class="lane-side">
           <button type="button" class="task-btn" id="settingsBackBtn">返回工作台</button>
@@ -360,33 +360,6 @@
             </label>
             <div class="settings-subtitle">最近节省统计</div>
             <div class="compress-stats" id="compressStats">还没有压缩记录</div>
-          </div>
-
-          <div class="settings-card" id="mobilePanel">
-            <div class="settings-head">
-              <span class="task-section-title">手机</span>
-              <span class="settings-state" id="mobileState">未开启</span>
-            </div>
-            <p class="settings-hint">手机和电脑在同一局域网时，扫码或打开下面的地址，就能看任务进度、回话和停止任务。</p>
-            <div class="settings-actions">
-              <button type="button" class="task-btn primary" id="mobileEnableBtn">允许手机接入</button>
-              <button type="button" class="task-btn danger" id="mobileDisableBtn" hidden>关闭手机接入</button>
-              <button type="button" class="task-btn" id="mobileNewCodeBtn" hidden>重新生成配对码</button>
-            </div>
-            <div class="mobile-box" id="mobileBox" hidden>
-              <div class="mobile-addresses" id="mobileAddresses"></div>
-              <div class="mobile-pair-row">
-                <div class="mobile-qr" id="mobileQr"></div>
-                <div class="mobile-pair-info">
-                  <div class="mobile-code-label">配对码</div>
-                  <div class="mobile-code" id="mobileCode"></div>
-                  <div class="mobile-countdown" id="mobileCountdown"></div>
-                  <div class="settings-hint">5 分钟内有效，用一次就失效。</div>
-                </div>
-              </div>
-            </div>
-            <div class="settings-subtitle">已配对设备</div>
-            <ul class="mobile-devices" id="mobileDevices"></ul>
           </div>
 
           <div class="settings-card" id="notifyPanel">
@@ -649,6 +622,49 @@
             </div>
             <div class="about-result" id="updateResult"></div>
             <a id="updateDownloadLink" class="about-download" target="_blank" rel="noopener noreferrer" hidden>去下载</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 手机接入：独立页面（从设置页拆出来） -->
+    <section class="panel mobile-panel" id="panel-mobile" aria-label="手机接入">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">手机接入</div>
+          <div class="lane-sub">扫码或打开地址，在手机上看任务进度、回话、停止任务</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="mobileBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="settings-scroll">
+        <div class="settings-layout">
+          <div class="settings-card" id="mobilePanel">
+            <div class="settings-head">
+              <span class="task-section-title">手机</span>
+              <span class="settings-state" id="mobileState">未开启</span>
+            </div>
+            <p class="settings-hint">手机和电脑在同一局域网时，扫码或打开下面的地址，就能看任务进度、回话和停止任务。</p>
+            <div class="settings-actions">
+              <button type="button" class="task-btn primary" id="mobileEnableBtn">允许手机接入</button>
+              <button type="button" class="task-btn danger" id="mobileDisableBtn" hidden>关闭手机接入</button>
+              <button type="button" class="task-btn" id="mobileNewCodeBtn" hidden>重新生成配对码</button>
+            </div>
+            <div class="mobile-box" id="mobileBox" hidden>
+              <div class="mobile-addresses" id="mobileAddresses"></div>
+              <div class="mobile-pair-row">
+                <div class="mobile-qr" id="mobileQr"></div>
+                <div class="mobile-pair-info">
+                  <div class="mobile-code-label">配对码</div>
+                  <div class="mobile-code" id="mobileCode"></div>
+                  <div class="mobile-countdown" id="mobileCountdown"></div>
+                  <div class="settings-hint">5 分钟内有效，用一次就失效。</div>
+                </div>
+              </div>
+            </div>
+            <div class="settings-subtitle">已配对设备</div>
+            <ul class="mobile-devices" id="mobileDevices"></ul>
           </div>
         </div>
       </div>

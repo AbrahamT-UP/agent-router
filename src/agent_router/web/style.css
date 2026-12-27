@@ -864,6 +864,11 @@ button:focus-visible{outline-offset:1px}
 .workspace[data-view="settings"]{grid-template-columns:minmax(0,1fr)}
 .workspace[data-view="settings"] .panel:not(.settings-panel){display:none}
 .workspace[data-view="settings"] .settings-panel{display:flex}
+/* 手机接入独立页面：不再和设置页混在一起 */
+.panel.mobile-panel{display:none}
+.workspace[data-view="mobile"]{grid-template-columns:minmax(0,1fr)}
+.workspace[data-view="mobile"] .panel:not(.mobile-panel){display:none}
+.workspace[data-view="mobile"] .mobile-panel{display:flex}
 .settings-scroll{
   flex:1;min-height:0;overflow-y:auto;padding:12px;
   scrollbar-width:thin;scrollbar-color:#28322d transparent;
@@ -951,6 +956,7 @@ button:focus-visible{outline-offset:1px}
 
 @media (max-width:759px){
   .workspace[data-view="settings"] .settings-panel{display:flex}
+  .workspace[data-view="mobile"] .mobile-panel{display:flex}
   .settings-scroll{padding:8px}
   .settings-layout{grid-template-columns:minmax(0,1fr)}
   .notify-input-row input,.notify-custom-form input,.notify-custom-form select{font-size:16px;height:36px}
