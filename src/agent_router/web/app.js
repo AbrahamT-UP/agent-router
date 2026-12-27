@@ -53,6 +53,38 @@
   var reviewFiles = document.getElementById("reviewFiles");
   var reviewFollowups = document.getElementById("reviewFollowups");
 
+  // T11 Git 集成
+  var panelGit = document.getElementById("panel-git");
+  var gitOpenBtn = document.getElementById("gitOpenBtn");
+  var gitBackBtn = document.getElementById("gitBackBtn");
+  var gitAddRemoteBtn = document.getElementById("gitAddRemoteBtn");
+  var gitRemoteList = document.getElementById("gitRemoteList");
+  var gitRemoteForm = document.getElementById("gitRemoteForm");
+  var gitRemoteId = document.getElementById("gitRemoteId");
+  var gitPlatform = document.getElementById("gitPlatform");
+  var gitOwner = document.getElementById("gitOwner");
+  var gitRepo = document.getElementById("gitRepo");
+  var gitBaseUrl = document.getElementById("gitBaseUrl");
+  var gitToken = document.getElementById("gitToken");
+  var gitDefaultBranch = document.getElementById("gitDefaultBranch");
+  var gitCancelRemoteBtn = document.getElementById("gitCancelRemoteBtn");
+  var gitIssueState = document.getElementById("gitIssueState");
+  var gitIssuesTitle = document.getElementById("gitIssuesTitle");
+  var gitTaskDir = document.getElementById("gitTaskDir");
+  var gitIssueBranch = document.getElementById("gitIssueBranch");
+  var gitIssueList = document.getElementById("gitIssueList");
+  var gitTaskBox = document.getElementById("gitTaskBox");
+  var gitBranchBtn = document.getElementById("gitBranchBtn");
+  var gitPrDraftBtn = document.getElementById("gitPrDraftBtn");
+  var gitCiBtn = document.getElementById("gitCiBtn");
+  var gitTaskNote = document.getElementById("gitTaskNote");
+  var gitPrForm = document.getElementById("gitPrForm");
+  var gitPrTitle = document.getElementById("gitPrTitle");
+  var gitPrBody = document.getElementById("gitPrBody");
+  var gitPrCreateBtn = document.getElementById("gitPrCreateBtn");
+  var gitPrCancelBtn = document.getElementById("gitPrCancelBtn");
+  var gitCiBox = document.getElementById("gitCiBox");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -77,7 +109,17 @@
     reviewSeq: 0,
     reviewCollapsed: {},
     reviewPendingNote: null,
-    reviewDraftOpen: false
+    reviewDraftOpen: false,
+    gitRemotes: [],
+    gitActiveRemoteId: null,
+    gitIssues: [],
+    gitIssuesFor: null,
+    gitIssueLoading: false,
+    gitIssueError: "",
+    gitTaskId: null,
+    gitPrOpen: false,
+    gitCi: null,
+    gitBusy: false
   };
 
   // ---------- 小工具 ----------
@@ -1010,6 +1052,7 @@
       state.steps = [];
       renderSteps();
       renderReview();
+      renderGitTask();
       return;
     }
 
@@ -1050,6 +1093,7 @@
 
     ensureReviewFor(task);
     renderReview();
+    renderGitTask();
     renderSteps();
   }
 
@@ -1508,10 +1552,534 @@
     });
   }
 
+  // ---------- T11 Git 集成 ----------
+
+  function platformDefaultBase(platform) {
+    if (platform === "gitee") {
+      return "https://gitee.com/api/v5";
+    }
+    if (platform === "gitlab") {
+      return "https://gitlab.com/api/v4";
+    }
+    return "https://api.github.com";
+  }
+
+  function platformDefaultBranch(platform) {
+    if (platform === "gitee") {
+      return "master";
+    }
+    return "main";
+  }
+
+  function findGitRemote(id) {
+    for (var i = 0; i < state.gitRemotes.length; i += 1) {
+      if (state.gitRemotes[i].id === id) {
+        return state.gitRemotes[i];
+      }
+    }
+    return null;
+  }
+
+  function formatIssueTime(value) {
+    if (!value) {
+      return "";
+    }
+    var d = new Date(value);
+    if (isNaN(d.getTime())) {
+      return String(value);
+    }
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
+      " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+
+  function loadGitRemotes() {
+    return api("/api/git/remotes").then(function (data) {
+      state.gitRemotes = Array.isArray(data.remotes) ? data.remotes : [];
+      if (state.gitActiveRemoteId && !findGitRemote(state.gitActiveRemoteId)) {
+        state.gitActiveRemoteId = null;
+        state.gitIssues = [];
+        state.gitIssuesFor = null;
+      }
+      if (!state.gitActiveRemoteId && state.gitRemotes.length) {
+        state.gitActiveRemoteId = state.gitRemotes[0].id;
+      }
+      renderGitRemotes();
+      renderGitIssues();
+      if (state.view === "git" && state.gitActiveRemoteId &&
+          state.gitIssuesFor !== state.gitActiveRemoteId && !state.gitIssueLoading) {
+        loadGitIssues();
+      }
+      return state.gitRemotes;
+    });
+  }
+
+  function selectGitRemote(id) {
+    if (!id) {
+      return;
+    }
+    state.gitActiveRemoteId = id;
+    state.gitIssues = [];
+    state.gitIssuesFor = null;
+    state.gitIssueError = "";
+    renderGitRemotes();
+    loadGitIssues();
+  }
+
+  function renderGitRemotes() {
+    gitRemoteList.textContent = "";
+    var remotes = state.gitRemotes || [];
+    if (!remotes.length) {
+      gitRemoteList.appendChild(makeEl(
+        "li",
+        "git-empty",
+        "还没有远程仓库，点击「添加」配置 GitHub / Gitee / GitLab"
+      ));
+      return;
+    }
+    remotes.forEach(function (remote) {
+      var li = makeEl("li", "git-remote-item");
+      li.dataset.id = remote.id;
+      if (remote.id === state.gitActiveRemoteId) {
+        li.classList.add("active");
+      }
+      var main = makeEl(
+        "button",
+        "git-remote-main",
+        (remote.platform_label || remote.platform || "Git") + " · " +
+          (remote.owner || "") + "/" + (remote.repo || "")
+      );
+      main.type = "button";
+      main.dataset.action = "select";
+      li.appendChild(main);
+      li.appendChild(makeEl(
+        "div",
+        "git-remote-sub",
+        (remote.base_url || "") + " · 令牌" +
+          (remote.token_status || (remote.token_configured ? "已配置" : "未配置")) +
+          " · 默认分支 " + (remote.default_branch || "")
+      ));
+      var acts = makeEl("div", "git-remote-acts");
+      [["test", "测连接"], ["edit", "编辑"], ["delete", "删除"]].forEach(function (pair) {
+        var btn = makeEl(
+          "button",
+          "git-remote-act" + (pair[0] === "delete" ? " danger" : ""),
+          pair[1]
+        );
+        btn.type = "button";
+        btn.dataset.action = pair[0];
+        acts.appendChild(btn);
+      });
+      li.appendChild(acts);
+      gitRemoteList.appendChild(li);
+    });
+  }
+
+  function openGitRemoteForm(remote) {
+    gitRemoteId.value = remote ? remote.id : "";
+    gitPlatform.value = remote ? (remote.platform || "github") : "github";
+    gitOwner.value = remote ? (remote.owner || "") : "";
+    gitRepo.value = remote ? (remote.repo || "") : "";
+    gitBaseUrl.value = remote ? (remote.base_url || "") : "";
+    gitBaseUrl.placeholder = platformDefaultBase(gitPlatform.value);
+    gitToken.value = "";
+    gitToken.placeholder = remote && remote.token_configured
+      ? "已配置，留空表示不修改"
+      : "只保存在本机机密文件";
+    gitDefaultBranch.value = remote ? (remote.default_branch || "") : "";
+    gitDefaultBranch.placeholder = platformDefaultBranch(gitPlatform.value);
+    gitRemoteForm.hidden = false;
+    gitOwner.focus();
+  }
+
+  function saveGitRemote(event) {
+    if (event) {
+      event.preventDefault();
+    }
+    var payload = {
+      platform: gitPlatform.value,
+      owner: gitOwner.value.trim(),
+      repo: gitRepo.value.trim(),
+      base_url: gitBaseUrl.value.trim(),
+      default_branch: gitDefaultBranch.value.trim()
+    };
+    if (gitRemoteId.value) {
+      payload.id = gitRemoteId.value;
+    }
+    if (gitToken.value.trim()) {
+      payload.token = gitToken.value.trim();
+    }
+    gitRemoteForm.hidden = true;
+    apiJson("/api/git/remotes", "POST", payload).then(function (data) {
+      toast("已保存远程仓库");
+      return loadGitRemotes().then(function () {
+        if (data.remote && data.remote.id) {
+          state.gitActiveRemoteId = data.remote.id;
+          renderGitRemotes();
+          loadGitIssues();
+        }
+      });
+    }, function (err) {
+      gitRemoteForm.hidden = false;
+      toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function testGitRemote(id) {
+    var remote = findGitRemote(id);
+    if (!remote) {
+      return;
+    }
+    toast("正在测试连接…");
+    apiJson("/api/git/test", "POST", { id: id }).then(function (data) {
+      toast(data.message || (data.ok ? "连接成功" : "连接失败"));
+    }, function (err) {
+      toast("测试失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function deleteGitRemote(id) {
+    var remote = findGitRemote(id);
+    if (!remote) {
+      return;
+    }
+    var label = (remote.owner || "") + "/" + (remote.repo || "");
+    if (!window.confirm("确定删除远程仓库「" + label + "」吗？令牌也会一起删掉。")) {
+      return;
+    }
+    api("/api/git/remotes?id=" + encodeURIComponent(id), { method: "DELETE" }).then(function () {
+      if (state.gitActiveRemoteId === id) {
+        state.gitActiveRemoteId = null;
+        state.gitIssues = [];
+        state.gitIssuesFor = null;
+      }
+      toast("已删除远程仓库");
+      return loadGitRemotes();
+    }).catch(function (err) {
+      toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function loadGitIssues() {
+    var rid = state.gitActiveRemoteId;
+    if (!rid) {
+      state.gitIssues = [];
+      renderGitIssues();
+      return Promise.resolve();
+    }
+    state.gitIssueLoading = true;
+    state.gitIssueError = "";
+    renderGitIssues();
+    var stateValue = gitIssueState.value || "open";
+    return api(
+      "/api/git/issues?remote_id=" + encodeURIComponent(rid) +
+      "&state=" + encodeURIComponent(stateValue)
+    ).then(function (data) {
+      if (state.gitActiveRemoteId !== rid) {
+        return;
+      }
+      state.gitIssues = Array.isArray(data.issues) ? data.issues : [];
+      state.gitIssuesFor = rid;
+      state.gitIssueLoading = false;
+      renderGitIssues();
+    }, function (err) {
+      if (state.gitActiveRemoteId !== rid) {
+        return;
+      }
+      state.gitIssueLoading = false;
+      state.gitIssues = [];
+      state.gitIssueError = err && err.message ? err.message : "网络错误";
+      renderGitIssues();
+      toast("加载 issue 失败：" + state.gitIssueError);
+    });
+  }
+
+  function renderGitIssues() {
+    var remote = findGitRemote(state.gitActiveRemoteId);
+    gitIssuesTitle.textContent = remote
+      ? "Issue 列表 · " + (remote.owner || "") + "/" + (remote.repo || "")
+      : "Issue 列表";
+    gitIssueList.textContent = "";
+    if (!state.gitActiveRemoteId) {
+      gitIssueList.appendChild(makeEl("div", "git-empty", "先在左侧选择或添加一个远程仓库"));
+      return;
+    }
+    if (state.gitIssueLoading) {
+      gitIssueList.appendChild(makeEl("div", "git-empty", "正在加载 issue…"));
+      return;
+    }
+    if (state.gitIssueError) {
+      gitIssueList.appendChild(makeEl("div", "git-empty", "加载失败：" + state.gitIssueError));
+      return;
+    }
+    var issues = state.gitIssues || [];
+    if (!issues.length) {
+      gitIssueList.appendChild(makeEl("div", "git-empty", "这个仓库暂时没有符合条件的 issue"));
+      return;
+    }
+    issues.forEach(function (issue) {
+      var card = makeEl("div", "git-issue");
+      var top = makeEl("div", "git-issue-top");
+      top.appendChild(makeEl("span", "git-issue-num", "#" + (issue.number || "")));
+      top.appendChild(makeEl("span", "git-issue-title", issue.title || "未命名 issue"));
+      card.appendChild(top);
+      var labels = Array.isArray(issue.labels) ? issue.labels : [];
+      if (labels.length) {
+        var labelWrap = makeEl("div", "git-issue-labels");
+        labels.forEach(function (label) {
+          labelWrap.appendChild(makeEl("span", "git-issue-label", String(label)));
+        });
+        card.appendChild(labelWrap);
+      }
+      var meta = makeEl("div", "git-issue-meta");
+      meta.appendChild(makeEl("span", "", "作者：" + (issue.author || "未知")));
+      meta.appendChild(makeEl("span", "", "更新：" + formatIssueTime(issue.updated)));
+      var btn = makeEl("button", "task-btn", "开成任务");
+      btn.type = "button";
+      btn.dataset.action = "to-task";
+      btn.dataset.number = String(issue.number || "");
+      meta.appendChild(btn);
+      card.appendChild(meta);
+      gitIssueList.appendChild(card);
+    });
+  }
+
+  function createTaskFromIssue(btn, number) {
+    var rid = state.gitActiveRemoteId;
+    if (!rid || !number) {
+      return;
+    }
+    btn.disabled = true;
+    var payload = {
+      remote_id: rid,
+      number: Number(number),
+      dir: gitTaskDir.value.trim(),
+      branch: gitIssueBranch.checked
+    };
+    apiJson("/api/git/issue-to-task", "POST", payload).then(function (data) {
+      btn.disabled = false;
+      toast("已开成任务" + (data.branch ? "，分支 " + data.branch : ""));
+      if (data.session) {
+        updateSessionLocal(data.session);
+      }
+      loadSessions().catch(function () {});
+      loadTaskOverview();
+      if (data.task) {
+        state.taskPinnedId = data.task.id;
+        state.task = data.task;
+        state.steps = [];
+        state.expandedSteps = {};
+        state.gitTaskId = null;
+        renderTask();
+        renderTaskOverview();
+        refreshTask(data.task.id);
+        if (state.view !== "task") {
+          setView("task");
+        }
+      }
+    }, function (err) {
+      btn.disabled = false;
+      toast("开成任务失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function renderGitTask() {
+    var task = state.task;
+    if (!task) {
+      gitTaskBox.hidden = true;
+      return;
+    }
+    gitTaskBox.hidden = false;
+    if (state.gitTaskId !== task.id) {
+      state.gitTaskId = task.id;
+      state.gitPrOpen = false;
+      state.gitCi = null;
+      state.gitBusy = false;
+      gitPrForm.hidden = true;
+    }
+    var meta = task.meta || {};
+    var issue = meta.issue || null;
+    var branch = task.branch || meta.git_branch || (issue && issue.branch) ||
+      ("ar-" + (task.id || ""));
+    var noteText = issue && issue.number
+      ? "来自 Issue #" + issue.number + "：" + (issue.title || "") + " · 分支 " + branch
+      : "当前分支：" + branch;
+    gitTaskNote.hidden = false;
+    gitTaskNote.textContent = noteText;
+    gitBranchBtn.disabled = !!state.gitBusy;
+    gitPrDraftBtn.disabled = !!state.gitBusy;
+    gitCiBtn.disabled = !!state.gitBusy;
+    gitPrCreateBtn.disabled = !!state.gitBusy;
+    gitPrForm.hidden = !state.gitPrOpen;
+    renderGitCi();
+  }
+
+  function renderGitCi() {
+    if (!state.gitCi) {
+      gitCiBox.hidden = true;
+      gitCiBox.textContent = "";
+      return;
+    }
+    var ci = state.gitCi;
+    gitCiBox.hidden = false;
+    gitCiBox.textContent = "";
+    var head = makeEl("div", "git-ci-head");
+    head.appendChild(makeEl("span", "", "CI 状态"));
+    var chipClass = "git-ci-state";
+    if (ci.state === "failure") {
+      chipClass += " is-failure";
+    } else if (ci.state === "success") {
+      chipClass += " is-success";
+    }
+    head.appendChild(makeEl("span", chipClass, ci.state_label || ci.state || "未知"));
+    if (ci.branch) {
+      head.appendChild(makeEl("span", "git-remote-sub", "分支 " + ci.branch));
+    }
+    gitCiBox.appendChild(head);
+    gitCiBox.appendChild(makeEl("div", "git-ci-summary", ci.summary || ""));
+    var jobs = Array.isArray(ci.failed_jobs) ? ci.failed_jobs : [];
+    jobs.forEach(function (job) {
+      var card = makeEl("div", "git-ci-job");
+      card.appendChild(makeEl("div", "git-ci-job-name", job.name || "失败作业"));
+      card.appendChild(makeEl("pre", "git-ci-tail", job.tail || ""));
+      gitCiBox.appendChild(card);
+    });
+    if (ci.state === "failure") {
+      var acts = makeEl("div", "git-ci-actions");
+      var btn = makeEl("button", "task-btn primary", "发回给它改");
+      btn.type = "button";
+      btn.dataset.action = "ci-send";
+      btn.disabled = !!state.gitBusy;
+      acts.appendChild(btn);
+      gitCiBox.appendChild(acts);
+    }
+  }
+
+  function createGitBranchForTask() {
+    var task = state.task;
+    if (!task || state.gitBusy) {
+      return;
+    }
+    state.gitBusy = true;
+    renderGitTask();
+    apiJson("/api/git/branch", "POST", { task_id: task.id }).then(function (data) {
+      state.gitBusy = false;
+      if (state.task && state.task.id === task.id && data.branch) {
+        state.task.branch = state.task.branch || data.branch;
+        state.task.meta = state.task.meta || {};
+        state.task.meta.git_branch = data.branch;
+      }
+      renderGitTask();
+      toast("已创建分支：" + (data.branch || ""));
+    }, function (err) {
+      state.gitBusy = false;
+      renderGitTask();
+      toast("建分支失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function openGitPrDraft() {
+    var task = state.task;
+    if (!task || state.gitBusy) {
+      return;
+    }
+    state.gitBusy = true;
+    renderGitTask();
+    apiJson("/api/git/pr-draft", "POST", { task_id: task.id }).then(function (data) {
+      state.gitBusy = false;
+      state.gitPrOpen = true;
+      gitPrTitle.value = data.title || "";
+      gitPrBody.value = data.body || "";
+      renderGitTask();
+      toast(data.source === "model" ? "已用模型润色 PR 草稿" : "已生成 PR 草稿，可编辑后创建");
+      gitPrTitle.focus();
+    }, function (err) {
+      state.gitBusy = false;
+      renderGitTask();
+      toast("生成 PR 草稿失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function createGitPr() {
+    var task = state.task;
+    if (!task || state.gitBusy) {
+      return;
+    }
+    var title = gitPrTitle.value.trim();
+    var body = gitPrBody.value;
+    if (!title) {
+      toast("PR 标题不能为空");
+      gitPrTitle.focus();
+      return;
+    }
+    if (!window.confirm("确定在远程仓库创建 PR 吗？")) {
+      return;
+    }
+    state.gitBusy = true;
+    renderGitTask();
+    apiJson("/api/git/pr", "POST", {
+      task_id: task.id,
+      title: title,
+      body: body,
+      confirm: true
+    }).then(function (data) {
+      state.gitBusy = false;
+      state.gitPrOpen = false;
+      renderGitTask();
+      toast(data.url ? "已创建 PR：" + data.url : "已创建 PR");
+    }, function (err) {
+      state.gitBusy = false;
+      renderGitTask();
+      toast("创建 PR 失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function loadGitCi() {
+    var task = state.task;
+    if (!task || state.gitBusy) {
+      return;
+    }
+    state.gitBusy = true;
+    renderGitTask();
+    api("/api/git/ci?task_id=" + encodeURIComponent(task.id)).then(function (data) {
+      state.gitBusy = false;
+      if (state.task && state.task.id === task.id) {
+        state.gitCi = data;
+      }
+      renderGitTask();
+      toast("CI 状态：" + (data.state_label || data.state || "未知"));
+    }, function (err) {
+      state.gitBusy = false;
+      renderGitTask();
+      toast("查 CI 失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function sendGitCiBack() {
+    var task = state.task;
+    if (!task || state.gitBusy) {
+      return;
+    }
+    state.gitBusy = true;
+    renderGitTask();
+    apiJson("/api/git/ci/send", "POST", { task_id: task.id }).then(function (data) {
+      state.gitBusy = false;
+      renderGitTask();
+      toast(data.resumed ? "已把失败摘要发回原 CLI 会话续跑" : "已把失败摘要发回给它续跑");
+      loadTaskOverview();
+      if (state.activeId && data.task && data.task.session_id === state.activeId) {
+        loadMessages(state.activeId).catch(function () {});
+      }
+    }, function (err) {
+      state.gitBusy = false;
+      renderGitTask();
+      toast("发回修改失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
   // ---------- 视图切换与输入框 ----------
 
   function setView(view) {
-    if (["sessions", "chat", "task"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "git"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -1521,6 +2089,22 @@
       var active = tabs[i].dataset.view === view;
       tabs[i].classList.toggle("is-active", active);
       tabs[i].setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    var onGit = view === "git";
+    gitOpenBtn.classList.toggle("is-active", onGit);
+    gitOpenBtn.setAttribute("aria-pressed", onGit ? "true" : "false");
+    if (onGit) {
+      if (!state.gitRemotes.length) {
+        loadGitRemotes().catch(function (err) {
+          toast("加载远程仓库失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      } else if (state.gitActiveRemoteId &&
+          state.gitIssuesFor !== state.gitActiveRemoteId && !state.gitIssueLoading) {
+        loadGitIssues();
+      } else {
+        renderGitRemotes();
+        renderGitIssues();
+      }
     }
     if (view === "chat") {
       messageInput.focus();
@@ -1644,6 +2228,83 @@
     renderReview();
   });
   copyDraftBtn.addEventListener("click", copyDraft);
+
+  // ---------- T11 Git 事件 ----------
+
+  gitOpenBtn.addEventListener("click", function () {
+    if (state.view === "git") {
+      setView("chat");
+    } else {
+      setView("git");
+    }
+  });
+  gitBackBtn.addEventListener("click", function () {
+    setView("chat");
+  });
+  gitAddRemoteBtn.addEventListener("click", function () {
+    openGitRemoteForm(null);
+  });
+  gitCancelRemoteBtn.addEventListener("click", function () {
+    gitRemoteForm.hidden = true;
+  });
+  gitRemoteForm.addEventListener("submit", saveGitRemote);
+  gitPlatform.addEventListener("change", function () {
+    if (!gitBaseUrl.value.trim() || gitBaseUrl.value.trim() === "https://api.github.com" ||
+        gitBaseUrl.value.trim() === "https://gitee.com/api/v5" ||
+        gitBaseUrl.value.trim() === "https://gitlab.com/api/v4") {
+      gitBaseUrl.value = "";
+      gitBaseUrl.placeholder = platformDefaultBase(gitPlatform.value);
+    }
+    if (!gitDefaultBranch.value.trim() || gitDefaultBranch.value.trim() === "main" ||
+        gitDefaultBranch.value.trim() === "master") {
+      gitDefaultBranch.value = "";
+      gitDefaultBranch.placeholder = platformDefaultBranch(gitPlatform.value);
+    }
+  });
+  gitRemoteList.addEventListener("click", function (event) {
+    var actionEl = event.target.closest("[data-action]");
+    var itemEl = event.target.closest(".git-remote-item");
+    if (!actionEl || !itemEl) {
+      return;
+    }
+    var id = itemEl.dataset.id;
+    var action = actionEl.dataset.action;
+    if (action === "select") {
+      selectGitRemote(id);
+    } else if (action === "test") {
+      testGitRemote(id);
+    } else if (action === "edit") {
+      openGitRemoteForm(findGitRemote(id));
+    } else if (action === "delete") {
+      deleteGitRemote(id);
+    }
+  });
+  gitIssueState.addEventListener("change", function () {
+    if (state.gitActiveRemoteId) {
+      loadGitIssues();
+    }
+  });
+  gitIssueList.addEventListener("click", function (event) {
+    var btn = event.target.closest("[data-action='to-task']");
+    if (!btn) {
+      return;
+    }
+    createTaskFromIssue(btn, btn.dataset.number);
+  });
+  gitBranchBtn.addEventListener("click", createGitBranchForTask);
+  gitPrDraftBtn.addEventListener("click", openGitPrDraft);
+  gitPrCancelBtn.addEventListener("click", function () {
+    state.gitPrOpen = false;
+    renderGitTask();
+  });
+  gitPrCreateBtn.addEventListener("click", createGitPr);
+  gitCiBtn.addEventListener("click", loadGitCi);
+  gitCiBox.addEventListener("click", function (event) {
+    var btn = event.target.closest("[data-action='ci-send']");
+    if (btn) {
+      sendGitCiBack();
+    }
+  });
 
   reviewFiles.addEventListener("click", function (event) {
     var head = event.target.closest(".review-file-head");

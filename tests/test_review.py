@@ -482,7 +482,7 @@ class ReviewTest(unittest.TestCase):
 
         upgraded = db.connect(old_path)
         try:
-            self.assertEqual(db.schema_version(upgraded), 6)
+            self.assertEqual(db.schema_version(upgraded), db.MIGRATIONS[-1][0])
             task = db.get_task(upgraded, "t_old")
             self.assertIsNotNone(task)
             self.assertEqual(task["title"], "老任务")

@@ -53,6 +53,14 @@ DEFAULTS: dict = {
         # T8：同时跑的任务数上限，超出的排队等空位
         "max_workers": 3,
     },
+    # T11：Git 平台默认接口地址（自建实例可在具体远程仓库配置里改 base_url）
+    "git": {
+        "base_urls": {
+            "github": "https://api.github.com",
+            "gitee": "https://gitee.com/api/v5",
+            "gitlab": "https://gitlab.com/api/v4",
+        }
+    },
     # 日志：数据目录 logs/ 下，按大小滚动（默认 5MB x 3 份）
     "log": {
         "max_bytes": 5 * 1024 * 1024,

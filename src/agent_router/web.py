@@ -32,6 +32,19 @@ T10 diff 审查接口：
   PATCH  /api/review/note?id=<note_id>       改批注（也接受 PUT）
   DELETE /api/review/note?id=<note_id>       删批注
   POST   /api/review/send                    把批注发回原 CLI 会话（或新开会话）
+
+T11 Git 集成接口：
+  GET    /api/git/remotes                    远程仓库列表（令牌只回已配置/未配置）
+  POST   /api/git/remotes                    新增/修改远程仓库
+  DELETE /api/git/remotes?id=<remote_id>     删除远程仓库
+  POST   /api/git/test                       测连接（体 {"id"}）
+  GET    /api/git/issues?remote_id=&state=   列 issue（默认 open，最多 50 条）
+  POST   /api/git/issue-to-task              issue 转任务并派给 CLI
+  POST   /api/git/branch                     给任务建远程分支 ar-<task_id>
+  POST   /api/git/pr-draft                   PR 中文草稿
+  POST   /api/git/pr                         创建 PR（必须带 confirm=true）
+  GET    /api/git/ci?task_id=                查任务分支 CI 状态
+  POST   /api/git/ci/send                    把 CI 失败摘要发回原 CLI 会话续跑
 """
 
 from __future__ import annotations
@@ -48,7 +61,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from . import config as cfgmod
-from . import coordinator, db, executor, review
+from . import coordinator, db, executor, git_hosts, review
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -239,6 +252,69 @@ def _overview_tasks(conn, status_filter: str | None = None) -> list[dict]:
     if status_filter:
         public = [t for t in public if t.get("status") == status_filter]
     return public
+
+
+def _validate_git_component(value, label: str) -> str:
+    """校验仓库 owner / repo：非空、不能有空格或斜杠。"""
+    if not isinstance(value, str):
+        raise ValueError(f"{label}必须是字符串")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{label}不能为空")
+    if len(text) > 200 or "\x00" in text:
+        raise ValueError(f"{label}不合法")
+    if any(ch.isspace() for ch in text) or "/" in text or "\\" in text:
+        raise ValueError(f"{label}不能包含空格或斜杠")
+    return text
+
+
+def _validate_git_base_url(value, platform: str) -> str:
+    """校验 / 补全接口地址；可以填自建实例地址。"""
+    if value is None:
+        return git_hosts.default_base_url(platform)
+    if not isinstance(value, str):
+        raise ValueError("仓库地址必须是字符串")
+    text = value.strip()
+    if not text:
+        return git_hosts.default_base_url(platform)
+    if len(text) > 500 or "\x00" in text:
+        raise ValueError("仓库地址不合法")
+    parsed = urlsplit(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("仓库地址要以 http:// 或 https:// 开头并包含主机名")
+    return text.rstrip("/")
+
+
+def _validate_git_branch(value, platform: str) -> str:
+    if value is None:
+        return git_hosts.default_branch_for(platform)
+    if not isinstance(value, str):
+        raise ValueError("默认分支必须是字符串")
+    text = value.strip()
+    if not text:
+        return git_hosts.default_branch_for(platform)
+    if len(text) > 200 or "\x00" in text or any(ch.isspace() for ch in text):
+        raise ValueError("默认分支不合法")
+    return text
+
+
+def _truthy_flag(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on", "是")
+    return False
+
+
+def _confirmed(value) -> bool:
+    """外部写入前的确认：必须是明确的 true 才放行。"""
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("true", "1", "yes"):
+        return True
+    return False
 
 
 def _task_finished_text(task: dict) -> str:
@@ -456,6 +532,18 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/git/remotes":
+            self._git_list_remotes()
+            return
+
+        if path == "/api/git/issues":
+            self._git_list_issues()
+            return
+
+        if path == "/api/git/ci":
+            self._git_ci_status()
+            return
+
         if path == "/api/review":
             query = parse_qs(urlsplit(self.path).query)
             tid = ((query.get("id") or [""])[0] or "").strip()
@@ -549,6 +637,38 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
         if method == "POST" and path == "/api/coordinator/run":
             self._run_coordinator()
+            return
+
+        if path == "/api/git/remotes":
+            if method == "POST":
+                self._git_save_remote()
+                return
+            if method == "DELETE":
+                self._git_delete_remote()
+                return
+
+        if method == "POST" and path == "/api/git/test":
+            self._git_test_remote()
+            return
+
+        if method == "POST" and path == "/api/git/issue-to-task":
+            self._git_issue_to_task()
+            return
+
+        if method == "POST" and path == "/api/git/branch":
+            self._git_create_branch()
+            return
+
+        if method == "POST" and path == "/api/git/pr-draft":
+            self._git_pr_draft()
+            return
+
+        if method == "POST" and path == "/api/git/pr":
+            self._git_create_pr()
+            return
+
+        if method == "POST" and path == "/api/git/ci/send":
+            self._git_ci_send()
             return
 
         if method == "POST" and path == "/api/review/note":
@@ -1044,6 +1164,772 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 "resumed": result["resumed"],
                 "notice": result["notice"],
                 "note_ids": result["note_ids"],
+            },
+            status=201,
+        )
+
+    # ---------- T11 Git 集成接口 ----------
+
+    def _git_remote_public(self, remote: dict) -> dict:
+        """远程仓库对外视图：令牌只回「已配置/未配置」，不返回令牌或打码片段。"""
+        rid = str(remote.get("id") or "")
+        ref = str(remote.get("token_ref") or "").strip() or git_hosts.token_ref_for(rid)
+        configured = bool(git_hosts.get_git_token(ref))
+        platform = str(remote.get("platform") or "")
+        return {
+            "id": rid,
+            "platform": platform,
+            "platform_label": git_hosts.PLATFORM_LABELS.get(platform, platform),
+            "base_url": str(remote.get("base_url") or ""),
+            "owner": str(remote.get("owner") or ""),
+            "repo": str(remote.get("repo") or ""),
+            "default_branch": str(remote.get("default_branch") or ""),
+            "created_at": remote.get("created_at") or 0,
+            "token_configured": configured,
+            "token_status": "已配置" if configured else "未配置",
+        }
+
+    def _git_host(self, remote: dict):
+        transport = getattr(self.server, "git_transport", None)
+        return git_hosts.host_for_remote(remote, transport=transport)
+
+    def _git_error_status(self, exc: Exception) -> int:
+        message = str(exc)
+        if "还没有配置访问令牌" in message or "不支持" in message:
+            return 400
+        return 502
+
+    def _git_cli_from_body(self, data: dict, *, default: str | None) -> str | None:
+        raw = data.get("cli")
+        if raw is None:
+            return default
+        if not isinstance(raw, str):
+            raise ValueError("cli 必须是字符串")
+        text = raw.strip()
+        if not text:
+            return default
+        if len(text) > 200 or "\x00" in text:
+            raise ValueError("cli 不合法")
+        return text
+
+    def _git_mode_from_body(self, data: dict, *, default: str) -> str:
+        raw = data.get("mode")
+        if raw is None:
+            return executor.normalize_mode(default)
+        return executor.normalize_mode(raw)
+
+    def _git_remote_for_task(self, conn, task: dict) -> tuple[dict, str]:
+        """找出任务对应的远程仓库和分支名。"""
+        meta = task.get("meta") or {}
+        issue = meta.get("issue") if isinstance(meta.get("issue"), dict) else {}
+        if not issue and isinstance(meta.get("issue_source"), dict):
+            issue = meta.get("issue_source")
+        remote_id = (
+            issue.get("remote_id")
+            or meta.get("git_remote_id")
+            or meta.get("remote_id")
+            or ""
+        )
+        remote = None
+        if remote_id:
+            remote = db.get_git_remote(conn, str(remote_id))
+            if not remote:
+                raise git_hosts.GitHostError("任务关联的远程仓库不存在，可能已被删除")
+        else:
+            remotes = db.list_git_remotes(conn)
+            if not remotes:
+                raise git_hosts.GitHostError("还没有添加 Git 远程仓库，请先在 Git 页签添加")
+            if len(remotes) == 1:
+                remote = remotes[0]
+            else:
+                raise git_hosts.GitHostError(
+                    "无法确定任务对应的远程仓库，请从 issue 开成任务再操作"
+                )
+        branch = str(
+            task.get("branch")
+            or meta.get("git_branch")
+            or issue.get("branch")
+            or ""
+        ).strip()
+        if not branch:
+            branch = f"ar-{task.get('id') or ''}"
+        return remote, branch
+
+    def _git_list_remotes(self) -> None:
+        conn = self._connect()
+        try:
+            remotes = db.list_git_remotes(conn)
+            out = [self._git_remote_public(r) for r in remotes]
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "remotes": out})
+
+    def _git_save_remote(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+
+        raw_id = data.get("id")
+        rid = ""
+        if raw_id is not None:
+            if not isinstance(raw_id, str):
+                self._api_error(400, "仓库编号必须是字符串")
+                return
+            rid = raw_id.strip()
+            if rid and (len(rid) > 64 or "\x00" in rid):
+                self._api_error(400, "仓库编号不合法")
+                return
+
+        conn = self._connect()
+        created = False
+        try:
+            existing = db.get_git_remote(conn, rid) if rid else None
+            if rid and not existing:
+                self._api_error(404, "远程仓库不存在")
+                return
+            try:
+                platform_raw = (
+                    data.get("platform")
+                    if data.get("platform") is not None
+                    else (existing.get("platform") if existing else "")
+                )
+                platform = git_hosts.normalize_platform(platform_raw)
+
+                owner_raw = (
+                    data.get("owner")
+                    if data.get("owner") is not None
+                    else (existing.get("owner") if existing else "")
+                )
+                repo_raw = (
+                    data.get("repo")
+                    if data.get("repo") is not None
+                    else (existing.get("repo") if existing else "")
+                )
+                owner = _validate_git_component(owner_raw, "仓库 owner")
+                repo = _validate_git_component(repo_raw, "仓库名 repo")
+
+                if "base_url" in data and data.get("base_url") is not None:
+                    base_url = _validate_git_base_url(data.get("base_url"), platform)
+                elif existing and existing.get("platform") == platform and existing.get("base_url"):
+                    base_url = str(existing["base_url"])
+                else:
+                    base_url = git_hosts.default_base_url(platform)
+
+                if "default_branch" in data and data.get("default_branch") is not None:
+                    default_branch = _validate_git_branch(data.get("default_branch"), platform)
+                elif existing and existing.get("default_branch"):
+                    default_branch = str(existing["default_branch"])
+                else:
+                    default_branch = git_hosts.default_branch_for(platform)
+
+                if "token" in data and data.get("token") is not None and not isinstance(data.get("token"), str):
+                    raise ValueError("访问令牌必须是字符串")
+                token_value = data.get("token") if isinstance(data.get("token"), str) else ""
+                if token_value and len(token_value.strip()) > 1000:
+                    raise ValueError("访问令牌太长，请检查是否粘贴错了")
+                clear_token = _truthy_flag(data.get("clear_token"))
+            except (ValueError, git_hosts.GitHostError) as exc:
+                self._api_error(400, str(exc))
+                return
+
+            if existing:
+                rid = str(existing["id"])
+                token_ref = str(existing.get("token_ref") or "").strip() or git_hosts.token_ref_for(rid)
+                db.update_git_remote(
+                    conn,
+                    rid,
+                    platform=platform,
+                    base_url=base_url,
+                    owner=owner,
+                    repo=repo,
+                    token_ref=token_ref,
+                    default_branch=default_branch,
+                )
+            else:
+                rid = rid or db.new_id("r_")
+                token_ref = git_hosts.token_ref_for(rid)
+                db.create_git_remote(
+                    conn,
+                    platform,
+                    base_url,
+                    owner,
+                    repo,
+                    token_ref=token_ref,
+                    default_branch=default_branch,
+                    remote_id=rid,
+                )
+                created = True
+
+            try:
+                if clear_token:
+                    git_hosts.delete_git_token(token_ref)
+                elif token_value.strip():
+                    git_hosts.save_git_token(token_ref, token_value)
+            except git_hosts.GitHostError as exc:
+                self._api_error(400, str(exc))
+                return
+            remote = db.get_git_remote(conn, rid)
+            public = self._git_remote_public(remote)
+        finally:
+            conn.close()
+
+        _logger.info(
+            "已保存 Git 远程仓库 %s（%s %s/%s，令牌%s）",
+            rid,
+            public["platform"],
+            public["owner"],
+            public["repo"],
+            public["token_status"],
+        )
+        self._send_json(
+            {"ok": True, "remote": public},
+            status=201 if created else 200,
+        )
+
+    def _git_delete_remote(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        rid = ((query.get("id") or [""])[0] or "").strip()
+        if not rid:
+            self._api_error(400, "缺少 id 参数")
+            return
+        if len(rid) > 64 or "\x00" in rid:
+            self._api_error(400, "id 不合法")
+            return
+        conn = self._connect()
+        try:
+            remote = db.get_git_remote(conn, rid)
+            if not remote:
+                self._api_error(404, "远程仓库不存在")
+                return
+            token_ref = str(remote.get("token_ref") or "").strip() or git_hosts.token_ref_for(rid)
+            try:
+                git_hosts.delete_git_token(token_ref)
+            except git_hosts.GitHostError:
+                pass
+            db.delete_git_remote(conn, rid)
+        finally:
+            conn.close()
+        _logger.info("已删除 Git 远程仓库 %s", rid)
+        self._send_json({"ok": True})
+
+    def _git_test_remote(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        rid = data.get("id")
+        if not isinstance(rid, str) or not rid.strip():
+            self._api_error(400, "缺少远程仓库编号 id")
+            return
+        rid = rid.strip()
+        if len(rid) > 64 or "\x00" in rid:
+            self._api_error(400, "仓库编号不合法")
+            return
+        conn = self._connect()
+        try:
+            remote = db.get_git_remote(conn, rid)
+        finally:
+            conn.close()
+        if not remote:
+            self._api_error(404, "远程仓库不存在")
+            return
+        try:
+            host = self._git_host(remote)
+        except git_hosts.GitHostError as exc:
+            self._api_error(400, str(exc))
+            return
+        result = host.test_connection()
+        self._send_json(
+            {
+                "ok": bool(result.get("ok")),
+                "message": str(result.get("message") or ""),
+                "remote_id": rid,
+            }
+        )
+
+    def _git_list_issues(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        rid = ((query.get("remote_id") or [""])[0] or "").strip()
+        if not rid:
+            self._api_error(400, "缺少 remote_id 参数")
+            return
+        if len(rid) > 64 or "\x00" in rid:
+            self._api_error(400, "remote_id 不合法")
+            return
+        state = ((query.get("state") or ["open"])[0] or "open").strip().lower() or "open"
+        if state not in ("open", "closed", "all"):
+            self._api_error(400, "issue 状态不对（只支持 open、closed 或 all）")
+            return
+        conn = self._connect()
+        try:
+            remote = db.get_git_remote(conn, rid)
+        finally:
+            conn.close()
+        if not remote:
+            self._api_error(404, "远程仓库不存在")
+            return
+        try:
+            host = self._git_host(remote)
+            issues = host.list_issues(state=state)
+        except git_hosts.GitHostError as exc:
+            self._api_error(self._git_error_status(exc), str(exc))
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "remote_id": rid,
+                "state": state,
+                "issues": issues,
+            }
+        )
+
+    def _git_issue_to_task(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        rid = data.get("remote_id")
+        if not isinstance(rid, str) or not rid.strip():
+            self._api_error(400, "缺少远程仓库编号 remote_id")
+            return
+        rid = rid.strip()
+        if len(rid) > 64 or "\x00" in rid:
+            self._api_error(400, "远程仓库编号不合法")
+            return
+        number_raw = data.get("number")
+        if isinstance(number_raw, bool) or number_raw is None:
+            self._api_error(400, "缺少 issue 编号 number")
+            return
+        try:
+            number = int(number_raw)
+        except (TypeError, ValueError):
+            self._api_error(400, "issue 编号必须是正整数")
+            return
+        if number <= 0:
+            self._api_error(400, "issue 编号必须是正整数")
+            return
+        dir_raw = data.get("dir", "")
+        if dir_raw is None:
+            dir_raw = ""
+        if not isinstance(dir_raw, str):
+            self._api_error(400, "目录必须是字符串")
+            return
+        dir_value = dir_raw.strip()
+        if len(dir_value) > 1000 or "\x00" in dir_value:
+            self._api_error(400, "目录不合法")
+            return
+        want_branch = _truthy_flag(data.get("branch"))
+        try:
+            cli = self._git_cli_from_body(
+                data,
+                default=getattr(self.server, "git_cli", None) or "claude",
+            )
+            mode = self._git_mode_from_body(
+                data,
+                default=getattr(self.server, "git_mode", None) or executor.MODE_FULL,
+            )
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+
+        conn = self._connect()
+        try:
+            remote = db.get_git_remote(conn, rid)
+        finally:
+            conn.close()
+        if not remote:
+            self._api_error(404, "远程仓库不存在")
+            return
+        try:
+            host = self._git_host(remote)
+            issue = host.get_issue(number)
+        except git_hosts.GitHostError as exc:
+            self._api_error(self._git_error_status(exc), str(exc))
+            return
+
+        prompt = git_hosts.build_issue_prompt(issue)
+        base_dir = executor.resolve_base_dir(dir_value)
+        title_text = " ".join(
+            f"Issue #{number} {issue.get('title') or ''}".split()
+        )[:40] or f"Issue #{number}"
+        issue_meta = {
+            "remote_id": rid,
+            "platform": remote.get("platform") or "",
+            "owner": remote.get("owner") or "",
+            "repo": remote.get("repo") or "",
+            "number": number,
+            "title": issue.get("title") or "",
+            "url": issue.get("url") or "",
+            "author": issue.get("author") or "",
+            "labels": issue.get("labels") or [],
+        }
+        body_text = str(issue.get("body") or "")
+        if body_text:
+            issue_meta["body"] = body_text[:2000]
+
+        db_path = self._db_path()
+        conn = self._connect()
+        try:
+            sid = db.create_session(conn, title_text)
+            user_mid = db.add_message(conn, sid, "user", prompt, meta={"issue": issue_meta})
+            tid = db.create_task(
+                conn,
+                prompt,
+                title=title_text,
+                session_id=sid,
+                workdir=base_dir,
+                base_dir=base_dir,
+                cli=cli,
+                meta={
+                    "issue": issue_meta,
+                    "issue_source": issue_meta,
+                    "git_remote_id": rid,
+                    "from_message": user_mid,
+                },
+                mode=mode,
+            )
+        finally:
+            conn.close()
+
+        branch_name = ""
+        if want_branch:
+            branch_name = f"ar-{tid}"
+            try:
+                host.create_branch(branch_name, base=remote.get("default_branch") or "")
+            except git_hosts.GitHostError as exc:
+                conn = self._connect()
+                try:
+                    db.update_task(
+                        conn,
+                        tid,
+                        status="failed",
+                        finished_at=db.now_ms(),
+                        error=f"创建远程分支失败：{exc}",
+                    )
+                finally:
+                    conn.close()
+                self._api_error(502, f"创建远程分支失败：{exc}")
+                return
+            conn = self._connect()
+            try:
+                task_now = db.get_task(conn, tid)
+                meta = dict((task_now or {}).get("meta") or {})
+                meta["git_branch"] = branch_name
+                issue_meta = dict(meta.get("issue") or {})
+                issue_meta["branch"] = branch_name
+                meta["issue"] = issue_meta
+                meta["issue_source"] = issue_meta
+                db.update_task(conn, tid, meta=meta)
+            finally:
+                conn.close()
+
+        conn = self._connect()
+        try:
+            assistant_mid = db.add_message(
+                conn,
+                sid,
+                "assistant",
+                TASK_PENDING_TEXT,
+                meta={"placeholder": True, "pending": True, "task_id": tid},
+            )
+            db.update_task(conn, tid, assistant_message_id=assistant_mid)
+            session = db.get_session(conn, sid)
+            task = db.get_task(conn, tid)
+        finally:
+            conn.close()
+
+        executor.launch_task(
+            db_path,
+            tid,
+            on_finish=self._message_finalizer(assistant_mid),
+        )
+        self._send_json(
+            {
+                "ok": True,
+                "task": task_public(task),
+                "session": session,
+                "branch": branch_name,
+                "issue": issue_meta,
+            },
+            status=201,
+        )
+
+    def _git_create_branch(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        task_id = data.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            self._api_error(400, "缺少任务编号 task_id")
+            return
+        task_id = task_id.strip()
+        if len(task_id) > 64 or "\x00" in task_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, task_id)
+            if not task:
+                self._api_error(404, "任务不存在")
+                return
+            try:
+                remote, branch = self._git_remote_for_task(conn, task)
+            except git_hosts.GitHostError as exc:
+                self._api_error(400, str(exc))
+                return
+            meta = dict(task.get("meta") or {})
+            if "git_branch" not in meta:
+                meta["git_branch"] = branch
+                db.update_task(conn, task_id, meta=meta)
+        finally:
+            conn.close()
+        try:
+            host = self._git_host(remote)
+            result = host.create_branch(branch, base=remote.get("default_branch") or "")
+        except git_hosts.GitHostError as exc:
+            self._api_error(self._git_error_status(exc), str(exc))
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "task_id": task_id,
+                "remote_id": remote.get("id") or "",
+                "branch": branch,
+                "result": {k: v for k, v in result.items() if k != "raw"},
+            }
+        )
+
+    def _git_pr_draft(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        task_id = data.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            self._api_error(400, "缺少任务编号 task_id")
+            return
+        task_id = task_id.strip()
+        if len(task_id) > 64 or "\x00" in task_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, task_id)
+        finally:
+            conn.close()
+        if not task:
+            self._api_error(404, "任务不存在")
+            return
+        diff_info = task.get("diff_info") or {}
+        if not isinstance(diff_info, dict):
+            diff_info = {}
+        model_fn = getattr(self.server, "git_model_fn", None) or getattr(
+            self.server, "review_model_fn", None
+        )
+        title, body, source = git_hosts.build_pr_draft(task, diff_info, model_fn=model_fn)
+        self._send_json(
+            {
+                "ok": True,
+                "task_id": task_id,
+                "title": title,
+                "body": body,
+                "source": source,
+            }
+        )
+
+    def _git_create_pr(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        task_id = data.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            self._api_error(400, "缺少任务编号 task_id")
+            return
+        task_id = task_id.strip()
+        if len(task_id) > 64 or "\x00" in task_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        title = data.get("title")
+        if not isinstance(title, str) or not title.strip():
+            self._api_error(400, "PR 标题不能为空")
+            return
+        title = title.strip()
+        if len(title) > 300:
+            self._api_error(400, "PR 标题太长")
+            return
+        body = data.get("body", "")
+        if body is None:
+            body = ""
+        if not isinstance(body, str):
+            self._api_error(400, "PR 说明必须是字符串")
+            return
+        if len(body) > 20000:
+            self._api_error(400, "PR 说明太长")
+            return
+
+        if not _confirmed(data.get("confirm")):
+            self._api_error(
+                400,
+                "需要确认：创建 PR 会向外部仓库写入，请带 confirm=true 再试",
+            )
+            return
+
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, task_id)
+            if not task:
+                self._api_error(404, "任务不存在")
+                return
+            try:
+                remote, branch = self._git_remote_for_task(conn, task)
+            except git_hosts.GitHostError as exc:
+                self._api_error(400, str(exc))
+                return
+        finally:
+            conn.close()
+        try:
+            host = self._git_host(remote)
+            result = host.create_pr(
+                title,
+                body,
+                head=branch,
+                base=remote.get("default_branch") or "",
+            )
+        except git_hosts.GitHostError as exc:
+            self._api_error(self._git_error_status(exc), str(exc))
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "task_id": task_id,
+                "remote_id": remote.get("id") or "",
+                "branch": branch,
+                "url": result.get("url") or "",
+                "pr": {k: v for k, v in result.items() if k != "raw"},
+            },
+            status=201,
+        )
+
+    def _git_resolve_task_and_host(self) -> tuple[str, dict, str, object] | None:
+        """解析 query 里的 task_id，返回 (task_id, remote, branch, host)；失败时已回错。"""
+        query = parse_qs(urlsplit(self.path).query)
+        task_id = ((query.get("task_id") or [""])[0] or "").strip()
+        if not task_id:
+            self._api_error(400, "缺少 task_id 参数")
+            return None
+        if len(task_id) > 64 or "\x00" in task_id:
+            self._api_error(400, "任务编号不合法")
+            return None
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, task_id)
+            if not task:
+                self._api_error(404, "任务不存在")
+                return None
+            try:
+                remote, branch = self._git_remote_for_task(conn, task)
+            except git_hosts.GitHostError as exc:
+                self._api_error(400, str(exc))
+                return None
+        finally:
+            conn.close()
+        try:
+            host = self._git_host(remote)
+        except git_hosts.GitHostError as exc:
+            self._api_error(400, str(exc))
+            return None
+        return task_id, remote, branch, host
+
+    def _git_ci_status(self) -> None:
+        resolved = self._git_resolve_task_and_host()
+        if resolved is None:
+            return
+        task_id, remote, branch, host = resolved
+        try:
+            ci = host.get_ci_status(branch)
+        except git_hosts.GitHostError as exc:
+            self._api_error(self._git_error_status(exc), str(exc))
+            return
+        payload = {
+            "ok": True,
+            "task_id": task_id,
+            "remote_id": remote.get("id") or "",
+            "branch": branch,
+        }
+        payload.update(ci)
+        self._send_json(payload)
+
+    def _git_ci_send(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        task_id = data.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            self._api_error(400, "缺少任务编号 task_id")
+            return
+        task_id = task_id.strip()
+        if len(task_id) > 64 or "\x00" in task_id:
+            self._api_error(400, "任务编号不合法")
+            return
+        try:
+            cli_override = self._git_cli_from_body(data, default=None)
+            raw_mode = data.get("mode")
+            mode_override = (
+                executor.normalize_mode(raw_mode) if raw_mode is not None else None
+            )
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, task_id)
+            if not task:
+                self._api_error(404, "任务不存在")
+                return
+            try:
+                remote, branch = self._git_remote_for_task(conn, task)
+            except git_hosts.GitHostError as exc:
+                self._api_error(400, str(exc))
+                return
+        finally:
+            conn.close()
+        try:
+            host = self._git_host(remote)
+            ci = host.get_ci_status(branch)
+        except git_hosts.GitHostError as exc:
+            self._api_error(self._git_error_status(exc), str(exc))
+            return
+        state = ci.get("state") or ""
+        if state != "failure":
+            if state == "unsupported":
+                msg = "该平台不支持查 CI，无法发回修改"
+            elif state == "success":
+                msg = "当前 CI 没有失败，不需要发回修改"
+            elif state in ("pending", "running"):
+                msg = "CI 还在运行，等有失败结果后再发回修改"
+            else:
+                msg = "当前没有 CI 失败记录，无法发回修改"
+            self._api_error(400, msg)
+            return
+        try:
+            result = git_hosts.send_ci_failure(
+                self._db_path(),
+                task_id,
+                ci,
+                cli=cli_override,
+                mode=mode_override,
+            )
+        except git_hosts.GitHostError as exc:
+            message = str(exc)
+            self._api_error(404 if message == "任务不存在" else 400, message)
+            return
+        _logger.info("已把 CI 失败摘要发回任务 %s（新任务 %s）", task_id, result["task_id"])
+        self._send_json(
+            {
+                "ok": True,
+                "task_id": result["task_id"],
+                "task": task_public(result["task"]),
+                "resumed": result["resumed"],
+                "notice": result["notice"],
+                "summary": result["summary"],
+                "ci": ci,
             },
             status=201,
         )

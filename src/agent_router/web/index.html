@@ -23,6 +23,7 @@
       </div>
     </div>
     <div class="top-right">
+      <button type="button" class="top-git-btn" id="gitOpenBtn" aria-pressed="false">Git</button>
       <span class="status-chip" id="serviceChip">
         <span class="dot" aria-hidden="true"></span>
         <span id="serviceText">本地服务</span>
@@ -162,17 +163,118 @@
           <div class="review-files" id="reviewFiles"></div>
           <div class="review-followups" id="reviewFollowups" hidden></div>
         </div>
+        <div class="git-task-box" id="gitTaskBox" hidden>
+          <div class="review-head">
+            <span class="task-section-title">Git</span>
+            <div class="review-actions">
+              <button type="button" class="task-btn" id="gitBranchBtn">建分支</button>
+              <button type="button" class="task-btn" id="gitPrDraftBtn">PR 草稿</button>
+              <button type="button" class="task-btn" id="gitCiBtn">查 CI</button>
+            </div>
+          </div>
+          <div class="git-task-note" id="gitTaskNote" hidden></div>
+          <div class="git-pr-form" id="gitPrForm" hidden>
+            <input type="text" id="gitPrTitle" class="git-input" placeholder="PR 标题" aria-label="PR 标题" autocomplete="off">
+            <textarea id="gitPrBody" class="git-textarea" rows="6" placeholder="PR 说明" aria-label="PR 说明"></textarea>
+            <div class="git-form-actions">
+              <button type="button" class="task-btn primary" id="gitPrCreateBtn">创建 PR</button>
+              <button type="button" class="task-btn" id="gitPrCancelBtn">取消</button>
+            </div>
+          </div>
+          <div class="git-ci-box" id="gitCiBox" hidden></div>
+        </div>
         <div class="task-section-title">步骤条</div>
         <ol class="steps" id="stepList"></ol>
         <div class="task-placeholder" id="taskPlaceholder">在聊天区发送消息后，这里会一步步显示执行步骤。</div>
       </div>
     </aside>
+
+    <!-- Git 页签：远程仓库列表 + 添加/编辑表单 + issue 列表 -->
+    <section class="panel git-panel" id="panel-git" aria-label="Git 集成">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">Git 集成</div>
+          <div class="lane-sub">连接 GitHub / Gitee / GitLab，查看 issue 并开成任务</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="gitBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="git-scroll">
+        <div class="git-layout">
+          <div class="git-col">
+            <div class="git-section-head">
+              <span class="task-section-title">远程仓库</span>
+              <button type="button" class="new-btn" id="gitAddRemoteBtn">＋ 添加</button>
+            </div>
+            <ul class="git-remote-list" id="gitRemoteList"></ul>
+            <form class="git-form" id="gitRemoteForm" hidden>
+              <input type="hidden" id="gitRemoteId">
+              <label class="git-field">
+                <span>平台</span>
+                <select id="gitPlatform">
+                  <option value="github">GitHub</option>
+                  <option value="gitee">Gitee</option>
+                  <option value="gitlab">GitLab</option>
+                </select>
+              </label>
+              <label class="git-field">
+                <span>仓库 owner</span>
+                <input id="gitOwner" type="text" placeholder="例如 acme" autocomplete="off">
+              </label>
+              <label class="git-field">
+                <span>仓库名 repo</span>
+                <input id="gitRepo" type="text" placeholder="例如 demo" autocomplete="off">
+              </label>
+              <label class="git-field">
+                <span>接口地址（留空用默认，自建实例可改）</span>
+                <input id="gitBaseUrl" type="text" placeholder="https://api.github.com" autocomplete="off">
+              </label>
+              <label class="git-field">
+                <span>访问令牌</span>
+                <input id="gitToken" type="password" placeholder="只保存在本机密文件" autocomplete="new-password">
+              </label>
+              <label class="git-field">
+                <span>默认分支</span>
+                <input id="gitDefaultBranch" type="text" placeholder="main" autocomplete="off">
+              </label>
+              <div class="git-form-actions">
+                <button type="submit" class="task-btn primary" id="gitSaveRemoteBtn">保存</button>
+                <button type="button" class="task-btn" id="gitCancelRemoteBtn">取消</button>
+              </div>
+            </form>
+          </div>
+          <div class="git-col git-issues-col">
+            <div class="git-section-head">
+              <span class="task-section-title" id="gitIssuesTitle">Issue 列表</span>
+              <select id="gitIssueState" class="git-state-select" aria-label="Issue 状态">
+                <option value="open">未关闭</option>
+                <option value="closed">已关闭</option>
+                <option value="all">全部</option>
+              </select>
+            </div>
+            <div class="git-task-dir-row">
+              <label class="git-field inline">
+                <span>任务目录</span>
+                <input id="gitTaskDir" type="text" placeholder="留空用默认工作目录" autocomplete="off">
+              </label>
+              <label class="git-branch-check">
+                <input type="checkbox" id="gitIssueBranch">
+                <span>先建分支 ar-任务号</span>
+              </label>
+            </div>
+            <div class="git-issues" id="gitIssueList"></div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <nav class="tabbar" id="tabbar" aria-label="视图切换">
     <button type="button" class="tab-btn" data-view="sessions" aria-pressed="false">会话</button>
     <button type="button" class="tab-btn is-active" data-view="chat" aria-pressed="true">聊天</button>
     <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
+    <button type="button" class="tab-btn" data-view="git" aria-pressed="false">Git</button>
   </nav>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

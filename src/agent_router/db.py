@@ -185,6 +185,23 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_review_notes_task ON review_notes(task_id, created);
         """,
     ),
+    (
+        7,
+        """
+        -- T11 Git 集成：远程仓库配置（访问令牌只存 token_ref，真正的令牌在单独机密文件里）
+        CREATE TABLE IF NOT EXISTS git_remotes (
+            id             TEXT PRIMARY KEY,
+            platform       TEXT NOT NULL DEFAULT '',
+            base_url       TEXT NOT NULL DEFAULT '',
+            owner          TEXT NOT NULL DEFAULT '',
+            repo           TEXT NOT NULL DEFAULT '',
+            token_ref      TEXT NOT NULL DEFAULT '',
+            default_branch TEXT NOT NULL DEFAULT '',
+            created_at     INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_git_remotes_created ON git_remotes(created_at);
+        """,
+    ),
 ]
 
 
@@ -799,3 +816,71 @@ def list_followups(conn: sqlite3.Connection, parent_id: str) -> list[dict]:
         (parent_id,),
     )
     return [_parse_task_row(r) for r in rows]
+
+
+# ---------- Git 远程仓库（T11） ----------
+
+def create_git_remote(
+    conn: sqlite3.Connection,
+    platform: str,
+    base_url: str,
+    owner: str,
+    repo: str,
+    *,
+    token_ref: str = "",
+    default_branch: str = "",
+    remote_id: str | None = None,
+) -> str:
+    """新增一个 Git 远程仓库配置，返回 id（令牌本体绝不进这里）。"""
+    rid = remote_id or new_id("r_")
+    with conn:
+        conn.execute(
+            "INSERT INTO git_remotes(id, platform, base_url, owner, repo, token_ref, default_branch, created_at)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (
+                rid,
+                platform,
+                base_url,
+                owner,
+                repo,
+                token_ref,
+                default_branch,
+                now_ms(),
+            ),
+        )
+    return rid
+
+
+def get_git_remote(conn: sqlite3.Connection, remote_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM git_remotes WHERE id=?", (remote_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_git_remotes(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM git_remotes ORDER BY created_at DESC, rowid DESC"
+    )
+    return [dict(r) for r in rows]
+
+
+def update_git_remote(conn: sqlite3.Connection, remote_id: str, **fields) -> bool:
+    """修改 Git 远程仓库配置；只允许已知列，返回是否改到了。"""
+    allowed = {"platform", "base_url", "owner", "repo", "token_ref", "default_branch"}
+    bad = set(fields) - allowed
+    if bad:
+        raise ValueError(f"Git 远程仓库没有这些字段：{', '.join(sorted(bad))}")
+    if not fields:
+        return False
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn:
+        cur = conn.execute(
+            f"UPDATE git_remotes SET {cols} WHERE id=?",
+            (*fields.values(), remote_id),
+        )
+    return cur.rowcount > 0
+
+
+def delete_git_remote(conn: sqlite3.Connection, remote_id: str) -> bool:
+    with conn:
+        cur = conn.execute("DELETE FROM git_remotes WHERE id=?", (remote_id,))
+    return cur.rowcount > 0
