@@ -57,6 +57,16 @@ T14a 手机接入与通知接口（主服务仍只听 127.0.0.1）：
   POST   /api/notifications/targets          保存机器人配置（webhook 单独存）
   DELETE /api/notifications/targets?id=<id>  删除自定义机器人
   POST   /api/notifications/test             发一条测试通知
+
+T14b SSH 与云主机接口：
+  GET    /api/remote/hosts                   远程主机列表（密码/私钥只回已配置/未配置）
+  POST   /api/remote/hosts                   新增/修改远程主机
+  DELETE /api/remote/hosts?id=<host_id>      删除远程主机（机密一起删）
+  POST   /api/remote/test                    测连接（体 {"id"}，执行 echo ok 和 uname -a）
+  POST   /api/remote/init-plan               生成初始化命令清单（体 {"id","items":[...]}）
+  POST   /api/remote/init-run                执行初始化（体 {"id","items":[...],"confirm":true}）
+  POST   /api/remote/run                     在远端跑一条命令（体 {"id","remote_dir","cmd"}）
+  POST   /api/remote/probe-port              纯 socket 测端口（体 {"address","port"}，超时 3 秒）
 """
 
 from __future__ import annotations
@@ -73,7 +83,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from . import config as cfgmod
-from . import coordinator, db, executor, git_hosts, mobile, notifications, review
+from . import coordinator, db, executor, git_hosts, mobile, notifications, remote_hosts, review
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -392,6 +402,9 @@ def post_chat_message_flow(
     workdir: str = "",
     user_meta: dict | None = None,
     task_meta: dict | None = None,
+    remote_host_id: str = "",
+    remote_dir: str = "",
+    remote_command: str = "",
 ) -> dict:
     """桌面和手机共用的发消息流程：写用户消息 → 建任务 → 占位回复 → 后台起 CLI。
 
@@ -424,6 +437,8 @@ def post_chat_message_flow(
         merged_meta = dict(task_meta or {})
         if user_meta:
             merged_meta.update(user_meta)
+        if remote_command:
+            merged_meta["remote_command"] = remote_command
         merged_meta["from_message"] = user_mid
         tid = db.create_task(
             conn,
@@ -435,6 +450,8 @@ def post_chat_message_flow(
             cli=cli,
             meta=merged_meta,
             mode=mode,
+            remote_host_id=remote_host_id,
+            remote_dir=remote_dir,
         )
         assistant_mid = db.add_message(
             conn,
@@ -774,6 +791,10 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._notifications_list()
             return
 
+        if path == "/api/remote/hosts":
+            self._remote_list_hosts()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -916,6 +937,30 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 return
         if path == "/api/notifications/test" and method == "POST":
             self._notifications_test()
+            return
+
+        # ---------- T14b SSH 与云主机 ----------
+        if path == "/api/remote/hosts":
+            if method == "POST":
+                self._remote_save_host()
+                return
+            if method == "DELETE":
+                self._remote_delete_host()
+                return
+        if path == "/api/remote/test" and method == "POST":
+            self._remote_test_host()
+            return
+        if path == "/api/remote/init-plan" and method == "POST":
+            self._remote_init_plan()
+            return
+        if path == "/api/remote/init-run" and method == "POST":
+            self._remote_init_run()
+            return
+        if path == "/api/remote/run" and method == "POST":
+            self._remote_run_command_api()
+            return
+        if path == "/api/remote/probe-port" and method == "POST":
+            self._remote_probe_port()
             return
 
         self._api_error(404, "接口不存在")
@@ -1098,7 +1143,54 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if len(raw_workdir) > 1000 or "\x00" in raw_workdir:
             self._api_error(400, "工作目录不合法")
             return
+
+        # T14b：可选挂一台远程主机 + 远端目录（单个任务只允许一台）
+        raw_remote = data.get("remote_host_id", data.get("remote_id", ""))
+        if raw_remote is None:
+            raw_remote = ""
+        if isinstance(raw_remote, (list, tuple, dict)):
+            self._api_error(400, "单个任务只允许挂一台远程主机")
+            return
+        if not isinstance(raw_remote, str):
+            self._api_error(400, "远程主机编号必须是字符串")
+            return
+        remote_host_id = raw_remote.strip()
+        if len(remote_host_id) > 64 or "\x00" in remote_host_id:
+            self._api_error(400, "远程主机编号不合法")
+            return
+        raw_remote_dir = data.get("remote_dir", "")
+        if raw_remote_dir is None:
+            raw_remote_dir = ""
+        try:
+            if remote_host_id:
+                remote_dir = remote_hosts.validate_remote_dir(raw_remote_dir)
+            else:
+                if isinstance(raw_remote_dir, str) and raw_remote_dir.strip():
+                    raise remote_hosts.RemoteHostError("填写了远端目录但还没有选择远程主机")
+                remote_dir = ""
+        except remote_hosts.RemoteHostError as exc:
+            self._api_error(400, str(exc))
+            return
+        raw_remote_cmd = data.get("remote_command", data.get("remote_cmd", ""))
+        if raw_remote_cmd is None:
+            raw_remote_cmd = ""
+        if not isinstance(raw_remote_cmd, str):
+            self._api_error(400, "远程命令 remote_command 必须是字符串")
+            return
+        remote_command = raw_remote_cmd.strip()
+        if len(remote_command) > 4000 or "\x00" in remote_command:
+            self._api_error(400, "远程命令不合法（太长或包含空字节）")
+            return
         db_path = self._db_path()
+        if remote_host_id:
+            conn = db.connect(db_path)
+            try:
+                host = db.get_remote_host(conn, remote_host_id)
+            finally:
+                conn.close()
+            if not host:
+                self._api_error(400, "远程主机不存在，请先在设置里添加")
+                return
         try:
             result = post_chat_message_flow(
                 db_path,
@@ -1108,6 +1200,9 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 cli=cli,
                 mode=mode,
                 workdir=raw_workdir,
+                remote_host_id=remote_host_id,
+                remote_dir=remote_dir,
+                remote_command=remote_command,
             )
         except ChatFlowError as exc:
             self._api_error(exc.status, str(exc))
@@ -1141,6 +1236,20 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "task": task_public(updated)})
 
     def _retry_task(self, tid: str) -> None:
+        retry_data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if retry_data is None:
+            return
+        retry_cmd = retry_data.get("remote_command", retry_data.get("remote_cmd"))
+        if retry_cmd is not None:
+            if not isinstance(retry_cmd, str):
+                self._api_error(400, "远程命令 remote_command 必须是字符串")
+                return
+            retry_cmd = retry_cmd.strip()
+            if len(retry_cmd) > 4000 or "\x00" in retry_cmd:
+                self._api_error(400, "远程命令不合法（太长或包含空字节）")
+                return
+        else:
+            retry_cmd = ""
         conn = self._connect()
         try:
             old = db.get_task(conn, tid)
@@ -1152,6 +1261,8 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 return
             meta = dict(old.get("meta") or {})
             meta["retry_of"] = tid
+            if retry_cmd:
+                meta["remote_command"] = retry_cmd
             original_dir = old.get("base_dir") or old.get("workdir") or ""
             new_tid = db.create_task(
                 conn,
@@ -1164,6 +1275,8 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 model=old.get("model") or "",
                 meta=meta,
                 mode=old.get("mode") or executor.MODE_READONLY,
+                remote_host_id=old.get("remote_host_id") or "",
+                remote_dir=old.get("remote_dir") or "",
             )
             assistant_mid = ""
             sid = old.get("session_id")
@@ -2274,6 +2387,414 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             }
         )
 
+    # ---------- T14b SSH 与云主机接口 ----------
+
+    def _remote_runner_opt(self):
+        return getattr(self.server, "remote_runner", None)
+
+    def _remote_id_from_data(self, data: dict, label: str = "远程主机编号") -> str | None:
+        raw = data.get("id")
+        if not isinstance(raw, str) or not raw.strip():
+            self._api_error(400, f"缺少{label} id")
+            return None
+        rid = raw.strip()
+        if len(rid) > 64 or "\x00" in rid:
+            self._api_error(400, f"{label}不合法")
+            return None
+        return rid
+
+    def _remote_list_hosts(self) -> None:
+        conn = self._connect()
+        try:
+            hosts = [remote_hosts.host_public(h) for h in db.list_remote_hosts(conn)]
+        finally:
+            conn.close()
+        self._send_json(
+            {
+                "ok": True,
+                "hosts": hosts,
+                "cloud_presets": remote_hosts.CLOUD_PRESETS,
+                "cloud_tips": remote_hosts.CLOUD_TIPS,
+            }
+        )
+
+    def _remote_save_host(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+
+        raw_id = data.get("id")
+        hid = ""
+        if raw_id is not None:
+            if not isinstance(raw_id, str):
+                self._api_error(400, "远程主机编号必须是字符串")
+                return
+            hid = raw_id.strip()
+            if hid and (len(hid) > 64 or "\x00" in hid):
+                self._api_error(400, "远程主机编号不合法")
+                return
+
+        conn = self._connect()
+        created = False
+        try:
+            existing = db.get_remote_host(conn, hid) if hid else None
+            if hid and not existing:
+                self._api_error(404, "远程主机不存在")
+                return
+            try:
+                name = remote_hosts.validate_host_name(
+                    data.get("name") if "name" in data and data.get("name") is not None
+                    else (existing.get("name") if existing else None)
+                )
+                address_raw = data.get("address")
+                if address_raw is None:
+                    address_raw = data.get("host", data.get("ip"))
+                address = remote_hosts.validate_address(
+                    address_raw if address_raw is not None
+                    else (existing.get("address") if existing else None)
+                )
+                if "port" in data and data.get("port") is not None:
+                    port = remote_hosts.validate_port(data.get("port"))
+                else:
+                    port = int(existing.get("port") or 22) if existing else 22
+                username_raw = data.get("username")
+                if username_raw is None:
+                    username_raw = data.get("user")
+                username = remote_hosts.validate_username(
+                    username_raw if username_raw is not None
+                    else (existing.get("username") if existing else None)
+                )
+                auth_raw = data.get("auth_type")
+                if auth_raw is None:
+                    auth_raw = data.get("auth", data.get("auth_method"))
+                auth_type = remote_hosts.normalize_auth_type(
+                    auth_raw if auth_raw is not None
+                    else (existing.get("auth_type") if existing else "key")
+                )
+                key_raw = data.get("key_path")
+                if key_raw is None:
+                    key_raw = data.get("key_file", data.get("keyPath"))
+                key_path = remote_hosts.validate_key_path(
+                    key_raw if key_raw is not None
+                    else (existing.get("key_path") if existing else "")
+                )
+                note = remote_hosts.validate_note(
+                    data.get("note") if "note" in data and data.get("note") is not None
+                    else (existing.get("note") if existing else "")
+                )
+                password_value = ""
+                if "password" in data and data.get("password") is not None:
+                    if not isinstance(data.get("password"), str):
+                        raise ValueError("密码必须是字符串")
+                    password_value = data.get("password").strip()
+                    if len(password_value) > 500:
+                        raise ValueError("密码太长，请检查是否粘贴错了")
+                private_key_value = ""
+                if "private_key" in data and data.get("private_key") is not None:
+                    if not isinstance(data.get("private_key"), str):
+                        raise ValueError("私钥必须是字符串")
+                    private_key_value = data.get("private_key").strip()
+                    if len(private_key_value) > 20000:
+                        raise ValueError("私钥太长，请检查是否粘贴错了")
+                clear_credential = _truthy_flag(
+                    data.get("clear_credential", data.get("clear_secret"))
+                )
+            except (ValueError, remote_hosts.RemoteHostError) as exc:
+                self._api_error(400, str(exc))
+                return
+
+            if existing:
+                rid = str(existing["id"])
+                credential_ref = str(existing.get("credential_ref") or "").strip() or remote_hosts.secret_ref_for(rid)
+                db.update_remote_host(
+                    conn,
+                    rid,
+                    name=name,
+                    address=address,
+                    port=port,
+                    username=username,
+                    auth_type=auth_type,
+                    key_path=key_path,
+                    credential_ref=credential_ref,
+                    note=note,
+                )
+            else:
+                rid = hid or db.new_id("h_")
+                credential_ref = remote_hosts.secret_ref_for(rid)
+                db.create_remote_host(
+                    conn,
+                    name,
+                    address,
+                    port=port,
+                    username=username,
+                    auth_type=auth_type,
+                    key_path=key_path,
+                    credential_ref=credential_ref,
+                    note=note,
+                    host_id=rid,
+                )
+                created = True
+
+            try:
+                if clear_credential:
+                    remote_hosts.delete_host_secret(rid)
+                else:
+                    if password_value:
+                        remote_hosts.save_host_secret(rid, "password", password_value)
+                    if private_key_value:
+                        remote_hosts.save_host_secret(rid, "private_key", private_key_value)
+            except remote_hosts.RemoteHostError as exc:
+                self._api_error(400, str(exc))
+                return
+            host = db.get_remote_host(conn, rid)
+            public = remote_hosts.host_public(host)
+            hosts_public = [remote_hosts.host_public(h) for h in db.list_remote_hosts(conn)]
+        finally:
+            conn.close()
+
+        _logger.info(
+            "已保存远程主机 %s（%s@%s:%s，%s，凭据%s）",
+            public["id"],
+            public["username"],
+            public["address"],
+            public["port"],
+            public["auth_label"],
+            public["credential_status"],
+        )
+        self._send_json(
+            {
+                "ok": True,
+                "host": public,
+                "hosts": hosts_public,
+            },
+            status=201 if created else 200,
+        )
+
+    def _remote_delete_host(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        hid = ((query.get("id") or [""])[0] or "").strip()
+        if not hid:
+            self._api_error(400, "缺少远程主机编号 id")
+            return
+        if len(hid) > 64 or "\x00" in hid:
+            self._api_error(400, "远程主机编号不合法")
+            return
+        conn = self._connect()
+        try:
+            host = db.get_remote_host(conn, hid)
+            if not host:
+                self._api_error(404, "远程主机不存在")
+                return
+            try:
+                remote_hosts.delete_host_secret(hid)
+            except remote_hosts.RemoteHostError:
+                pass
+            db.delete_remote_host(conn, hid)
+            hosts_public = [remote_hosts.host_public(h) for h in db.list_remote_hosts(conn)]
+        finally:
+            conn.close()
+        _logger.info("已删除远程主机 %s", hid)
+        self._send_json({"ok": True, "hosts": hosts_public})
+
+    def _remote_load_host(self, hid: str) -> dict | None:
+        conn = self._connect()
+        try:
+            return db.get_remote_host(conn, hid)
+        finally:
+            conn.close()
+
+    def _remote_test_host(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        hid = self._remote_id_from_data(data)
+        if hid is None:
+            return
+        host = self._remote_load_host(hid)
+        if not host:
+            self._api_error(404, "远程主机不存在")
+            return
+        try:
+            result = remote_hosts.test_connection(
+                host, runner=self._remote_runner_opt()
+            )
+        except remote_hosts.RemoteHostError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        _logger.info(
+            "测试远程主机连接 %s：%s",
+            hid,
+            "成功" if result.get("ok") else result.get("message", "失败"),
+        )
+        self._send_json(
+            {
+                "ok": bool(result.get("ok")),
+                "message": str(result.get("message") or ""),
+                **({"error": str(result.get("message") or "")} if not result.get("ok") else {}),
+                "reason": str(result.get("reason") or ""),
+                "host_id": hid,
+                "system": str(result.get("system") or ""),
+                "system_info": str(result.get("system_info") or ""),
+                "uname": str(result.get("uname") or result.get("system") or ""),
+                "address": str(result.get("address") or ""),
+                "port": int(result.get("port") or 22),
+            }
+        )
+
+    def _remote_init_plan(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        hid = self._remote_id_from_data(data)
+        if hid is None:
+            return
+        host = self._remote_load_host(hid)
+        if not host:
+            self._api_error(404, "远程主机不存在")
+            return
+        try:
+            steps = remote_hosts.build_init_plan(data.get("items"))
+        except remote_hosts.RemoteHostError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "host_id": hid,
+                "host_name": str(host.get("name") or ""),
+                "steps": steps,
+                "items": steps,
+                "message": "已生成初始化命令清单（未执行）",
+            }
+        )
+
+    def _remote_init_run(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        hid = self._remote_id_from_data(data)
+        if hid is None:
+            return
+        host = self._remote_load_host(hid)
+        if not host:
+            self._api_error(404, "远程主机不存在")
+            return
+        confirm = data.get("confirm")
+        if not _confirmed(confirm):
+            self._api_error(
+                400,
+                "需要确认：初始化会真的在远程主机上安装软件，请在请求里带 confirm=true",
+            )
+            return
+        try:
+            result = remote_hosts.run_init(
+                host,
+                data.get("items"),
+                confirm,
+                runner=self._remote_runner_opt(),
+            )
+        except remote_hosts.RemoteHostError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        try:
+            conn = self._connect()
+            try:
+                run_id = db.create_remote_run(
+                    conn,
+                    hid,
+                    kind="init",
+                    remote_dir="",
+                    cmd=",".join(
+                        str(s.get("item") or "") for s in (result.get("steps") or [])
+                    ),
+                    status="done" if result.get("ok") else "error",
+                    steps=result.get("steps") or [],
+                    output=str(result.get("message") or ""),
+                )
+            finally:
+                conn.close()
+            result["run_id"] = run_id
+        except Exception:
+            pass
+        _logger.info(
+            "远程初始化 %s：%s",
+            hid,
+            "完成" if result.get("ok") else result.get("message", "有步骤失败"),
+        )
+        self._send_json(
+            {
+                "ok": bool(result.get("ok")),
+                "host_id": hid,
+                "steps": result.get("steps") or [],
+                "message": str(result.get("message") or ""),
+                **({"error": str(result.get("message") or "")} if not result.get("ok") else {}),
+                **({"run_id": result["run_id"]} if result.get("run_id") else {}),
+            }
+        )
+
+    def _remote_run_command_api(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        hid = self._remote_id_from_data(data)
+        if hid is None:
+            return
+        host = self._remote_load_host(hid)
+        if not host:
+            self._api_error(404, "远程主机不存在")
+            return
+        try:
+            result = remote_hosts.run_command(
+                host,
+                data.get("remote_dir"),
+                data.get("cmd"),
+                runner=self._remote_runner_opt(),
+                db_path=self._db_path(),
+            )
+        except remote_hosts.RemoteHostError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        _logger.info(
+            "远程执行命令 %s：%s",
+            hid,
+            "成功" if result.get("ok") else result.get("message", "失败"),
+        )
+        payload = dict(result)
+        payload["ok"] = bool(result.get("ok"))
+        if not payload["ok"]:
+            payload["error"] = str(result.get("message") or "")
+        self._send_json(payload)
+
+    def _remote_probe_port(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        try:
+            address = remote_hosts.validate_address(data.get("address"))
+            port = remote_hosts.validate_port(
+                data.get("port") if data.get("port") is not None else 22
+            )
+        except remote_hosts.RemoteHostError as exc:
+            self._api_error(exc.status or 400, str(exc))
+            return
+        probe_fn = getattr(self.server, "remote_probe", None)
+        try:
+            if probe_fn is not None:
+                result = probe_fn(address, port)
+            else:
+                result = remote_hosts.probe_port(address, port)
+        except (remote_hosts.RemoteHostError, ValueError) as exc:
+            self._api_error(400, str(exc))
+            return
+        payload = {
+            "ok": bool(result.get("ok")),
+            "open": bool(result.get("open", result.get("ok"))),
+            "address": address,
+            "port": port,
+            "message": str(result.get("message") or ""),
+        }
+        self._send_json(payload)
+
     def _upload_attachment(self, sid: str) -> None:
         conn = self._connect()
         try:
@@ -2500,6 +3021,9 @@ class UIServer(ThreadingHTTPServer):
             db_path=self.db_path,
             port=mobile_port,
         )
+        # T14b：远程主机 runner / 端口探测可注入（测试注入假的，绝不真连网）
+        self._remote_runner = None
+        self.remote_probe = None
         super().__init__(server_address, handler_cls)
 
     @property
@@ -2512,6 +3036,15 @@ class UIServer(ThreadingHTTPServer):
         if value is not None:
             notifications.set_transport(value)
 
+    @property
+    def remote_runner(self):
+        return self._remote_runner
+
+    @remote_runner.setter
+    def remote_runner(self, value) -> None:
+        self._remote_runner = value
+        remote_hosts.set_runner(value)
+
     def server_close(self) -> None:
         # 主服务关闭时顺手把手机入口停掉（线程级，不重启进程）
         manager = getattr(self, "mobile_manager", None)
@@ -2522,6 +3055,8 @@ class UIServer(ThreadingHTTPServer):
                 pass
         if self._notification_transport is not None:
             notifications.clear_transport_if(self._notification_transport)
+        if self._remote_runner is not None:
+            remote_hosts.reset_runner()
         super().server_close()
 
 

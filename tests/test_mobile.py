@@ -717,7 +717,7 @@ class MigrationTest(unittest.TestCase):
 
         conn = db.connect(self.db_path)
         try:
-            self.assertEqual(db.schema_version(conn), 8)
+            self.assertEqual(db.schema_version(conn), 9)
             tables = {
                 r["name"]
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -733,7 +733,7 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(len(db.list_mobile_devices(conn)), 1)
             # 可重复初始化
             db.init_db(conn)
-            self.assertEqual(db.schema_version(conn), 8)
+            self.assertEqual(db.schema_version(conn), 9)
         finally:
             conn.close()
 

@@ -109,6 +109,48 @@
   var notifyTestBtn = document.getElementById("notifyTestBtn");
   var notifyRecords = document.getElementById("notifyRecords");
 
+  // T14b 远程主机（SSH）
+  var remoteCount = document.getElementById("remoteCount");
+  var remoteCloudForm = document.getElementById("remoteCloudForm");
+  var remoteCloudIp = document.getElementById("remoteCloudIp");
+  var remoteCloudPort = document.getElementById("remoteCloudPort");
+  var remoteCloudName = document.getElementById("remoteCloudName");
+  var remoteCloudUser = document.getElementById("remoteCloudUser");
+  var remoteCloudAuth = document.getElementById("remoteCloudAuth");
+  var remoteCloudKeyField = document.getElementById("remoteCloudKeyField");
+  var remoteCloudPassField = document.getElementById("remoteCloudPassField");
+  var remoteCloudKeyPath = document.getElementById("remoteCloudKeyPath");
+  var remoteCloudPassword = document.getElementById("remoteCloudPassword");
+  var remoteProbeBtn = document.getElementById("remoteProbeBtn");
+  var remoteProbeResult = document.getElementById("remoteProbeResult");
+  var remoteAddBtn = document.getElementById("remoteAddBtn");
+  var remoteHostList = document.getElementById("remoteHostList");
+  var remoteHostForm = document.getElementById("remoteHostForm");
+  var remoteHostId = document.getElementById("remoteHostId");
+  var remoteHostName = document.getElementById("remoteHostName");
+  var remoteHostAddress = document.getElementById("remoteHostAddress");
+  var remoteHostPort = document.getElementById("remoteHostPort");
+  var remoteHostUser = document.getElementById("remoteHostUser");
+  var remoteHostAuth = document.getElementById("remoteHostAuth");
+  var remoteHostKeyField = document.getElementById("remoteHostKeyField");
+  var remoteHostPassField = document.getElementById("remoteHostPassField");
+  var remoteHostKeyPath = document.getElementById("remoteHostKeyPath");
+  var remoteHostPassword = document.getElementById("remoteHostPassword");
+  var remoteHostNote = document.getElementById("remoteHostNote");
+  var remoteCancelBtn = document.getElementById("remoteCancelBtn");
+  var remoteInitBox = document.getElementById("remoteInitBox");
+  var remoteInitTitle = document.getElementById("remoteInitTitle");
+  var remoteInitPlanBtn = document.getElementById("remoteInitPlanBtn");
+  var remoteInitPlanList = document.getElementById("remoteInitPlanList");
+  var remoteInitConfirm = document.getElementById("remoteInitConfirm");
+  var remoteInitRunBtn = document.getElementById("remoteInitRunBtn");
+  var remoteInitSteps = document.getElementById("remoteInitSteps");
+  var remoteRunHost = document.getElementById("remoteRunHost");
+  var remoteRunDir = document.getElementById("remoteRunDir");
+  var remoteRunCmd = document.getElementById("remoteRunCmd");
+  var remoteRunBtn = document.getElementById("remoteRunBtn");
+  var remoteRunSteps = document.getElementById("remoteRunSteps");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -161,6 +203,13 @@
     notifyTargets: [],
     notifyRecords: [],
     notifyBusy: false,
+    remoteHosts: [],
+    remoteStatus: {},
+    remoteInitHostId: null,
+    remoteInitPlan: [],
+    remoteInitSteps: [],
+    remoteRunSteps: [],
+    remoteBusy: false,
     mobileBusy: false,
     lastMobilePollAt: 0
   };
@@ -2534,7 +2583,479 @@
     });
   }
 
-  // ---------- 视图切换与输入框 ----------
+  // ---------- T14b 远程主机（SSH） ----------
+
+  function findRemoteHost(id) {
+    for (var i = 0; i < state.remoteHosts.length; i += 1) {
+      if (state.remoteHosts[i].id === id) {
+        return state.remoteHosts[i];
+      }
+    }
+    return null;
+  }
+
+  function syncRemoteAuthFields(authSelect, keyField, passField) {
+    var isPassword = authSelect && authSelect.value === "password";
+    if (keyField) {
+      keyField.hidden = isPassword;
+    }
+    if (passField) {
+      passField.hidden = !isPassword;
+    }
+  }
+
+  function renderRemoteRunHosts() {
+    if (!remoteRunHost) {
+      return;
+    }
+    var previous = remoteRunHost.value;
+    remoteRunHost.textContent = "";
+    var hosts = state.remoteHosts || [];
+    if (!hosts.length) {
+      var opt = makeEl("option", "", "还没有远程主机");
+      opt.value = "";
+      remoteRunHost.appendChild(opt);
+      return;
+    }
+    hosts.forEach(function (host) {
+      var option = makeEl(
+        "option",
+        "",
+        (host.name || host.address || "远程主机") + "（" +
+          (host.username || "") + "@" + (host.address || "") + "）"
+      );
+      option.value = host.id;
+      remoteRunHost.appendChild(option);
+    });
+    if (previous && findRemoteHost(previous)) {
+      remoteRunHost.value = previous;
+    }
+  }
+
+  function renderRemoteHosts() {
+    if (!remoteHostList) {
+      return;
+    }
+    var hosts = state.remoteHosts || [];
+    if (remoteCount) {
+      remoteCount.textContent = hosts.length + " 台";
+      remoteCount.classList.toggle("is-on", hosts.length > 0);
+    }
+    remoteHostList.textContent = "";
+    if (!hosts.length) {
+      remoteHostList.appendChild(makeEl(
+        "li",
+        "remote-empty",
+        "还没有远程主机，可以点「添加主机」或在上面的云主机指引里生成一条记录"
+      ));
+      renderRemoteRunHosts();
+      return;
+    }
+    hosts.forEach(function (host) {
+      var li = makeEl("li", "remote-host-item");
+      li.dataset.id = host.id;
+      var main = makeEl("div", "remote-host-main");
+      main.appendChild(makeEl("div", "remote-host-name", host.name || "未命名主机"));
+      main.appendChild(makeEl(
+        "div",
+        "remote-host-sub",
+        (host.username || "") + "@" + (host.address || "") + ":" + (host.port || 22) +
+          " · " + (host.auth_label || "密钥文件") + " · " +
+          (host.credential_status || (host.credential_configured ? "已配置" : "未配置"))
+      ));
+      if (host.key_path && host.auth_type === "key") {
+        main.appendChild(makeEl("div", "remote-host-sub", "密钥文件：" + host.key_path));
+      }
+      if (host.note) {
+        main.appendChild(makeEl("div", "remote-host-sub", "备注：" + host.note));
+      }
+      var testResult = state.remoteStatus[host.id];
+      if (testResult) {
+        var statusLine = testResult.ok
+          ? "测连接：成功" + (testResult.system ? " · " + testResult.system : "")
+          : "测连接：失败 · " + (testResult.message || "未知原因");
+        main.appendChild(makeEl(
+          "div",
+          "remote-host-status " + (testResult.ok ? "is-ok" : "is-fail"),
+          statusLine
+        ));
+      }
+      li.appendChild(main);
+      var acts = makeEl("div", "remote-host-acts");
+      [["test", "测连接"], ["init", "初始化"], ["edit", "编辑"], ["delete", "删除"]].forEach(function (pair) {
+        var btn = makeEl(
+          "button",
+          "remote-host-act" + (pair[0] === "delete" ? " danger" : ""),
+          pair[1]
+        );
+        btn.type = "button";
+        btn.dataset.action = pair[0];
+        acts.appendChild(btn);
+      });
+      li.appendChild(acts);
+      remoteHostList.appendChild(li);
+    });
+    renderRemoteRunHosts();
+  }
+
+  function loadRemoteHosts() {
+    return api("/api/remote/hosts").then(function (data) {
+      state.remoteHosts = Array.isArray(data.hosts) ? data.hosts : [];
+      renderRemoteHosts();
+      return state.remoteHosts;
+    }, function (err) {
+      toast("加载远程主机失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function openRemoteHostForm(host, prefill) {
+    var data = host || prefill || {};
+    remoteHostId.value = host ? (host.id || "") : "";
+    remoteHostName.value = data.name || "";
+    remoteHostAddress.value = data.address || "";
+    remoteHostPort.value = data.port || 22;
+    remoteHostUser.value = data.username || "root";
+    remoteHostAuth.value = data.auth_type || "key";
+    remoteHostKeyPath.value = data.key_path || "";
+    remoteHostPassword.value = "";
+    remoteHostNote.value = data.note || "";
+    remoteHostPassword.placeholder = host && host.credential_configured && host.auth_type === "password"
+      ? "已配置，留空表示不修改"
+      : "只保存在本机机密文件";
+    syncRemoteAuthFields(remoteHostAuth, remoteHostKeyField, remoteHostPassField);
+    remoteHostForm.hidden = false;
+    remoteHostName.focus();
+  }
+
+  function saveRemoteHost(event) {
+    if (event) {
+      event.preventDefault();
+    }
+    var payload = {
+      name: remoteHostName.value.trim(),
+      address: remoteHostAddress.value.trim(),
+      port: Number(remoteHostPort.value || 22),
+      username: remoteHostUser.value.trim(),
+      auth_type: remoteHostAuth.value,
+      key_path: remoteHostKeyPath.value.trim(),
+      note: remoteHostNote.value.trim()
+    };
+    if (remoteHostId.value) {
+      payload.id = remoteHostId.value;
+    }
+    if (remoteHostAuth.value === "password" && remoteHostPassword.value.trim()) {
+      payload.password = remoteHostPassword.value.trim();
+    }
+    if (remoteHostAuth.value === "key") {
+      payload.key_path = remoteHostKeyPath.value.trim();
+    }
+    apiJson("/api/remote/hosts", "POST", payload).then(function (data) {
+      if (Array.isArray(data.hosts)) {
+        state.remoteHosts = data.hosts;
+      }
+      remoteHostForm.hidden = true;
+      renderRemoteHosts();
+      toast("已保存远程主机");
+    }, function (err) {
+      toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function testRemoteHost(id) {
+    if (!id || state.remoteBusy) {
+      return;
+    }
+    state.remoteBusy = true;
+    apiJson("/api/remote/test", "POST", { id: id }).then(function (data) {
+      state.remoteBusy = false;
+      state.remoteStatus[id] = {
+        ok: !!data.ok,
+        message: data.message || "",
+        system: data.system || data.system_info || ""
+      };
+      renderRemoteHosts();
+      if (data.ok) {
+        toast("连接成功" + (data.system ? "：" + data.system : ""));
+      } else {
+        toast("连接失败：" + (data.message || "未知原因"));
+      }
+    }, function (err) {
+      state.remoteBusy = false;
+      if (err && err.message) {
+        state.remoteStatus[id] = { ok: false, message: err.message, system: "" };
+        renderRemoteHosts();
+      }
+      toast("测连接失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function deleteRemoteHost(id, name) {
+    if (!id) {
+      return;
+    }
+    if (!window.confirm("确定删除远程主机「" + (name || "") + "」吗？保存的密码或私钥也会一起删掉。")) {
+      return;
+    }
+    api("/api/remote/hosts?id=" + encodeURIComponent(id), { method: "DELETE" }).then(function (data) {
+      if (Array.isArray(data.hosts)) {
+        state.remoteHosts = data.hosts;
+      } else {
+        state.remoteHosts = state.remoteHosts.filter(function (h) { return h.id !== id; });
+      }
+      delete state.remoteStatus[id];
+      if (state.remoteInitHostId === id) {
+        state.remoteInitHostId = null;
+        remoteInitBox.hidden = true;
+      }
+      renderRemoteHosts();
+      toast("已删除远程主机");
+    }).catch(function (err) {
+      toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function selectedInitItems() {
+    var out = [];
+    if (!remoteInitBox) {
+      return out;
+    }
+    var boxes = remoteInitBox.querySelectorAll("[data-init-item]");
+    for (var i = 0; i < boxes.length; i += 1) {
+      if (boxes[i].checked) {
+        out.push(boxes[i].dataset.initItem);
+      }
+    }
+    return out;
+  }
+
+  function renderRemoteStepList(container, steps, showLabel) {
+    if (!container) {
+      return;
+    }
+    container.textContent = "";
+    var list = steps || [];
+    if (!list.length) {
+      return;
+    }
+    list.forEach(function (step, index) {
+      var li = makeEl("li", "remote-step is-" + (step.status || "done"));
+      var head = makeEl("div", "remote-step-head");
+      var label = showLabel
+        ? ((step.label || step.item || "步骤") + " · ")
+        : "";
+      var statusText = step.status === "done"
+        ? "完成"
+        : (step.status === "failed" ? "失败" : (step.status === "skipped" ? "已跳过" : (step.status || "完成")));
+      head.appendChild(makeEl("span", "remote-step-title",
+        label + "第 " + (index + 1) + " 步 · " + statusText));
+      if (step.exit_code !== null && typeof step.exit_code !== "undefined") {
+        head.appendChild(makeEl("span", "remote-step-code", "退出码 " + step.exit_code));
+      }
+      li.appendChild(head);
+      if (step.command) {
+        li.appendChild(makeEl("pre", "remote-step-cmd", "$ " + step.command));
+      }
+      var body = step.output || step.message || "";
+      if (body) {
+        li.appendChild(makeEl("pre", "remote-step-output", body));
+      }
+      container.appendChild(li);
+    });
+  }
+
+  function loadRemoteInitPlan() {
+    if (!state.remoteInitHostId) {
+      toast("请先在主机列表里点「初始化」选择一台主机");
+      return;
+    }
+    var items = selectedInitItems();
+    if (!items.length) {
+      toast("请至少勾选一项要安装的内容");
+      return;
+    }
+    apiJson("/api/remote/init-plan", "POST", {
+      id: state.remoteInitHostId,
+      items: items
+    }).then(function (data) {
+      state.remoteInitPlan = Array.isArray(data.steps) ? data.steps : [];
+      remoteInitPlanList.textContent = "";
+      state.remoteInitPlan.forEach(function (step, index) {
+        var li = makeEl("li", "remote-plan-item");
+        li.appendChild(makeEl("div", "remote-plan-title",
+          (index + 1) + ". " + (step.label || step.item || "")));
+        li.appendChild(makeEl("div", "remote-plan-desc", step.description || ""));
+        li.appendChild(makeEl("pre", "remote-step-cmd", "$ " + (step.command || "")));
+        remoteInitPlanList.appendChild(li);
+      });
+      toast("已生成初始化命令清单（未执行）");
+    }, function (err) {
+      toast("生成清单失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function runRemoteInit() {
+    if (!state.remoteInitHostId) {
+      toast("请先选择要初始化的主机");
+      return;
+    }
+    var items = selectedInitItems();
+    if (!items.length) {
+      toast("请至少勾选一项要安装的内容");
+      return;
+    }
+    if (!remoteInitConfirm || !remoteInitConfirm.checked) {
+      toast("请先勾选「我已确认要在远程主机上执行这些安装命令」");
+      return;
+    }
+    if (state.remoteBusy) {
+      return;
+    }
+    state.remoteBusy = true;
+    remoteInitRunBtn.disabled = true;
+    apiJson("/api/remote/init-run", "POST", {
+      id: state.remoteInitHostId,
+      items: items,
+      confirm: true
+    }).then(function (data) {
+      state.remoteBusy = false;
+      remoteInitRunBtn.disabled = false;
+      state.remoteInitSteps = Array.isArray(data.steps) ? data.steps : [];
+      renderRemoteStepList(remoteInitSteps, state.remoteInitSteps, true);
+      toast(data.ok ? "初始化完成" : (data.message || "初始化有步骤失败"));
+    }, function (err) {
+      state.remoteBusy = false;
+      remoteInitRunBtn.disabled = false;
+      toast("执行失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function openRemoteInit(id) {
+    var host = findRemoteHost(id);
+    if (!host) {
+      return;
+    }
+    state.remoteInitHostId = id;
+    state.remoteInitPlan = [];
+    state.remoteInitSteps = [];
+    remoteInitTitle.textContent = "初始化：" + (host.name || host.address || "远程主机");
+    remoteInitPlanList.textContent = "";
+    remoteInitSteps.textContent = "";
+    remoteInitConfirm.checked = false;
+    remoteInitBox.hidden = false;
+    if (typeof remoteInitBox.scrollIntoView === "function") {
+      remoteInitBox.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function probeCloudPort() {
+    var address = remoteCloudIp.value.trim();
+    var port = Number(remoteCloudPort.value || 22);
+    if (!address) {
+      toast("请先填写公网 IP");
+      remoteCloudIp.focus();
+      return;
+    }
+    remoteProbeResult.textContent = "探测中…";
+    remoteProbeResult.className = "remote-probe-result";
+    apiJson("/api/remote/probe-port", { address: address, port: port }).then(function (data) {
+      remoteProbeResult.textContent = data.message || (data.open ? "端口可以连通" : "端口不通");
+      remoteProbeResult.className = "remote-probe-result " + (data.open ? "is-ok" : "is-fail");
+      toast(data.message || (data.open ? "端口可以连通" : "端口不通"));
+    }, function (err) {
+      var message = err && err.message ? err.message : "网络错误";
+      remoteProbeResult.textContent = message;
+      remoteProbeResult.className = "remote-probe-result is-fail";
+      toast("探测失败：" + message);
+    });
+  }
+
+  function createCloudHost(event) {
+    if (event) {
+      event.preventDefault();
+    }
+    var address = remoteCloudIp.value.trim();
+    if (!address) {
+      toast("请先填写公网 IP");
+      remoteCloudIp.focus();
+      return;
+    }
+    var name = remoteCloudName.value.trim() || ("云主机 " + address);
+    var username = remoteCloudUser.value.trim() || "root";
+    var authType = remoteCloudAuth.value || "key";
+    var payload = {
+      name: name,
+      address: address,
+      port: Number(remoteCloudPort.value || 22),
+      username: username,
+      auth_type: authType,
+      key_path: authType === "key" ? remoteCloudKeyPath.value.trim() : "",
+      note: "来自云主机快速指引"
+    };
+    if (authType === "password" && remoteCloudPassword.value.trim()) {
+      payload.password = remoteCloudPassword.value.trim();
+    }
+    apiJson("/api/remote/hosts", "POST", payload).then(function (data) {
+      if (Array.isArray(data.hosts)) {
+        state.remoteHosts = data.hosts;
+      } else if (data.host) {
+        state.remoteHosts.unshift(data.host);
+      }
+      renderRemoteHosts();
+      remoteCloudName.value = "";
+      remoteCloudPassword.value = "";
+      remoteProbeResult.textContent = "";
+      remoteProbeResult.className = "remote-probe-result";
+      toast("已生成主机记录");
+    }, function (err) {
+      toast("生成失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function runRemoteCommand() {
+    var hostId = remoteRunHost ? remoteRunHost.value : "";
+    var remoteDir = remoteRunDir.value.trim();
+    var cmd = remoteRunCmd.value.trim();
+    if (!hostId) {
+      toast("请先添加并选择一台远程主机");
+      return;
+    }
+    if (!remoteDir) {
+      toast("请填写远端目录");
+      remoteRunDir.focus();
+      return;
+    }
+    if (!cmd) {
+      toast("请输入要执行的命令");
+      remoteRunCmd.focus();
+      return;
+    }
+    if (state.remoteBusy) {
+      return;
+    }
+    state.remoteBusy = true;
+    remoteRunBtn.disabled = true;
+    apiJson("/api/remote/run", {
+      id: hostId,
+      remote_dir: remoteDir,
+      cmd: cmd
+    }).then(function (data) {
+      state.remoteBusy = false;
+      remoteRunBtn.disabled = false;
+      state.remoteRunSteps = Array.isArray(data.steps) ? data.steps : [];
+      renderRemoteStepList(remoteRunSteps, state.remoteRunSteps, false);
+      if (data.ok) {
+        toast("命令执行完成");
+      } else {
+        toast(data.message || "命令执行失败");
+      }
+    }, function (err) {
+      state.remoteBusy = false;
+      remoteRunBtn.disabled = false;
+      toast("执行失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+
 
   function setView(view) {
     if (["sessions", "chat", "task", "git", "settings"].indexOf(view) === -1) {
@@ -2576,9 +3097,11 @@
     if (onSettings) {
       renderMobile();
       renderNotifications();
+      renderRemoteHosts();
       state.lastMobilePollAt = Date.now();
       loadMobileStatus(true);
       loadNotifications();
+      loadRemoteHosts();
     }
     if (view === "chat") {
       messageInput.focus();
@@ -2777,6 +3300,78 @@
   }
   if (notifyTestBtn) {
     notifyTestBtn.addEventListener("click", testNotification);
+  }
+
+  // ---------- T14b 远程主机事件 ----------
+
+  if (remoteCloudAuth) {
+    remoteCloudAuth.addEventListener("change", function () {
+      syncRemoteAuthFields(remoteCloudAuth, remoteCloudKeyField, remoteCloudPassField);
+    });
+  }
+  if (remoteHostAuth) {
+    remoteHostAuth.addEventListener("change", function () {
+      syncRemoteAuthFields(remoteHostAuth, remoteHostKeyField, remoteHostPassField);
+    });
+  }
+  if (remoteProbeBtn) {
+    remoteProbeBtn.addEventListener("click", probeCloudPort);
+  }
+  if (remoteCloudForm) {
+    remoteCloudForm.addEventListener("submit", createCloudHost);
+  }
+  if (remoteAddBtn) {
+    remoteAddBtn.addEventListener("click", function () {
+      openRemoteHostForm(null, null);
+    });
+  }
+  if (remoteCancelBtn) {
+    remoteCancelBtn.addEventListener("click", function () {
+      remoteHostForm.hidden = true;
+    });
+  }
+  if (remoteHostForm) {
+    remoteHostForm.addEventListener("submit", saveRemoteHost);
+  }
+  if (remoteHostList) {
+    remoteHostList.addEventListener("click", function (event) {
+      var btn = event.target.closest("[data-action]");
+      var item = event.target.closest(".remote-host-item");
+      if (!btn || !item) {
+        return;
+      }
+      var id = item.dataset.id;
+      var action = btn.dataset.action;
+      var host = findRemoteHost(id);
+      if (action === "test") {
+        testRemoteHost(id);
+      } else if (action === "edit") {
+        if (host) {
+          openRemoteHostForm(host);
+        }
+      } else if (action === "delete") {
+        deleteRemoteHost(id, host ? host.name : "");
+      } else if (action === "init") {
+        openRemoteInit(id);
+      }
+    });
+  }
+  if (remoteInitPlanBtn) {
+    remoteInitPlanBtn.addEventListener("click", loadRemoteInitPlan);
+  }
+  if (remoteInitRunBtn) {
+    remoteInitRunBtn.addEventListener("click", runRemoteInit);
+  }
+  if (remoteRunBtn) {
+    remoteRunBtn.addEventListener("click", runRemoteCommand);
+  }
+  if (remoteRunCmd) {
+    remoteRunCmd.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        runRemoteCommand();
+      }
+    });
   }
 
   // ---------- T11 Git 事件 ----------

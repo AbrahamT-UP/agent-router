@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config as cfgmod
-from . import db, notifications, runner, workspace
+from . import db, notifications, remote_hosts, runner, workspace
 
 # 权限模式：对外接受中文或英文，内部统一成这两个值
 MODE_READONLY = "readonly"
@@ -628,6 +628,8 @@ def prepare_task(
     meta: dict | None = None,
     model: str = "",
     base_dir: str | None = None,
+    remote_host_id: str = "",
+    remote_dir: str = "",
 ) -> str:
     """只建任务记录（queued），不启动线程；返回新任务 id。"""
     normalized = normalize_mode(mode)
@@ -647,6 +649,8 @@ def prepare_task(
             model=model or "",
             meta=meta or {},
             mode=normalized,
+            remote_host_id=remote_host_id,
+            remote_dir=remote_dir,
         )
     finally:
         conn.close()
@@ -670,6 +674,35 @@ def _make_parser_callbacks(db_path, task_id):
             conn.close()
 
     return on_step, on_step_update
+
+
+def _record_task_step(
+    db_path,
+    task_id: str,
+    action: str,
+    detail: str = "",
+    *,
+    status: str = "running",
+    tool: str = "remote",
+    kind: str = "tool",
+) -> int:
+    conn = _open(db_path)
+    try:
+        return db.add_step(
+            conn, task_id, action, detail, kind=kind, tool=tool, summary="", status=status
+        )
+    finally:
+        conn.close()
+
+
+def _finish_task_step(db_path, step_id, status: str, summary: str = "") -> None:
+    if not step_id:
+        return
+    conn = _open(db_path)
+    try:
+        db.update_step(conn, step_id, status=status, summary=summary[:200])
+    finally:
+        conn.close()
 
 
 def launch_task(db_path, task_id: str, *, timeout=None, on_finish=None) -> TaskHandle | None:
@@ -699,6 +732,8 @@ def start_task(
     timeout=None,
     on_finish=None,
     base_dir: str | None = None,
+    remote_host_id: str = "",
+    remote_dir: str = "",
 ) -> str:
     """建任务并交给调度器，返回任务 id。"""
     tid = prepare_task(
@@ -711,6 +746,8 @@ def start_task(
         workdir=workdir,
         base_dir=base_dir,
         meta=meta,
+        remote_host_id=remote_host_id,
+        remote_dir=remote_dir,
     )
     launch_task(db_path, tid, timeout=timeout, on_finish=on_finish)
     return tid
@@ -810,18 +847,118 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     finally:
                         conn.close()
 
-        argv = None
-        if run_allowed:
-            try:
-                argv, is_stream = build_command(
-                    cli, prompt, mode, continue_=continue_session
-                )
-            except Exception as exc:
+        # T14b：远程任务：先准备远端主机/目录、用 tar over ssh 上传本地工作副本
+        remote_host_id = str(task.get("remote_host_id") or "").strip()
+        remote_dir = str(task.get("remote_dir") or "").strip()
+        remote_host = None
+        remote_uploaded = False
+        if run_allowed and (remote_host_id or remote_dir):
+            if not remote_host_id or not remote_dir:
                 status = "failed"
-                error = str(exc)
-                argv = None
+                error = "远程任务需要同时指定远程主机（remote_host_id）和远端目录（remote_dir）"
+                run_allowed = False
+            else:
+                conn = _open(db_path)
+                try:
+                    remote_host = db.get_remote_host(conn, remote_host_id)
+                finally:
+                    conn.close()
+                if not remote_host:
+                    status = "failed"
+                    error = "任务指定的远程主机不存在，可能已被删除"
+                    run_allowed = False
+                elif not workspace_kind or not actual_workdir:
+                    status = "failed"
+                    error = "远程任务需要先在本地准备一份工作副本，请检查任务目录是否存在"
+                    run_allowed = False
+                else:
+                    try:
+                        remote_dir = remote_hosts.validate_remote_dir(remote_dir)
+                    except Exception as exc:
+                        status = "failed"
+                        error = str(exc)
+                        run_allowed = False
+                    else:
+                        up_step = _record_task_step(
+                            db_path,
+                            task_id,
+                            "上传工作副本到远程主机",
+                            f"{remote_host.get('username', '')}@{remote_host.get('address', '')}:{remote_host.get('port', 22)} {remote_dir}",
+                        )
+                        try:
+                            remote_hosts.upload_dir(remote_host, actual_workdir, remote_dir)
+                        except Exception as exc:
+                            _finish_task_step(db_path, up_step, "error", str(exc))
+                            status = "failed"
+                            error = f"上传工作副本到远程主机失败：{exc}"
+                            run_allowed = False
+                        else:
+                            remote_uploaded = True
+                            _finish_task_step(
+                                db_path, up_step, "done", "已用 tar over ssh 上传到远端目录"
+                            )
 
-        if argv is not None:
+        argv = None
+        remote_cmd = ""
+        if run_allowed:
+            if remote_host is not None:
+                try:
+                    custom_cmd = str(
+                        task_meta.get("remote_command") or task_meta.get("remote_cmd") or ""
+                    ).strip()
+                    if custom_cmd:
+                        remote_cmd = custom_cmd
+                        is_stream = "stream-json" in custom_cmd
+                    else:
+                        cli_path = remote_hosts.remote_which(remote_host, cli)
+                        if not cli_path:
+                            hint = (
+                                f"远端主机上没有找到命令行工具「{cli}」。"
+                                "请先在远端装好它，或者在任务里填写远程命令（remote_command 字段，"
+                                "例如 claude -p ... 或 codex ...）后重试。"
+                            )
+                            status = "needs_input"
+                            error = hint
+                            answer = hint
+                            run_allowed = False
+                            _record_task_step(
+                                db_path,
+                                task_id,
+                                "检查远端命令行工具",
+                                hint,
+                                status="error",
+                            )
+                        else:
+                            _record_task_step(
+                                db_path,
+                                task_id,
+                                "检查远端命令行工具",
+                                f"{cli} -> {cli_path}",
+                                status="done",
+                            )
+                            remote_cmd, is_stream = remote_hosts.build_remote_cli_command(
+                                cli,
+                                cli_path,
+                                prompt,
+                                mode,
+                                continue_=continue_session,
+                            )
+                except Exception as exc:
+                    status = "failed"
+                    error = f"准备远程命令失败：{exc}"
+                    run_allowed = False
+            else:
+                try:
+                    argv, is_stream = build_command(
+                        cli, prompt, mode, continue_=continue_session
+                    )
+                except Exception as exc:
+                    status = "failed"
+                    error = str(exc)
+                    argv = None
+
+        remote_ran = False
+        if argv is not None or (run_allowed and remote_host is not None and remote_cmd):
             if is_stream:
                 on_step, on_step_update = _make_parser_callbacks(db_path, task_id)
                 parser = StreamParser(on_step=on_step, on_step_update=on_step_update)
@@ -830,26 +967,69 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 if parser is not None:
                     parser.feed(line)
 
-            def on_proc(proc: subprocess.Popen) -> None:
-                with handle.lock:
-                    handle.proc = proc
-                    stopping = handle.stop_event.is_set()
-                if stopping:
-                    runner.terminate(proc)
-
             res = None
-            try:
-                res = runner.run_process(
-                    argv,
-                    cwd=actual_workdir,
-                    env=_task_env(),
-                    timeout=timeout_seconds,
-                    on_line=on_line,
-                    on_proc=on_proc,
+            remote_stderr = ""
+            if argv is not None:
+                def on_proc(proc: subprocess.Popen) -> None:
+                    with handle.lock:
+                        handle.proc = proc
+                        stopping = handle.stop_event.is_set()
+                    if stopping:
+                        runner.terminate(proc)
+
+                try:
+                    res = runner.run_process(
+                        argv,
+                        cwd=actual_workdir,
+                        env=_task_env(),
+                        timeout=timeout_seconds,
+                        on_line=on_line,
+                        on_proc=on_proc,
+                    )
+                except Exception as exc:
+                    status = "failed"
+                    error = f"启动或执行失败：{exc}"
+            else:
+                remote_step = _record_task_step(
+                    db_path,
+                    task_id,
+                    "在远端执行任务",
+                    f"{cli} @ {remote_dir}",
                 )
-            except Exception as exc:
-                status = "failed"
-                error = f"启动或执行失败：{exc}"
+                try:
+                    rr = remote_hosts.run_in_dir(
+                        remote_host,
+                        remote_dir,
+                        remote_cmd,
+                        timeout=timeout_seconds,
+                        on_line=on_line,
+                    )
+                    remote_stderr = rr.stderr or ""
+                    output_parts = []
+                    if rr.stdout.strip():
+                        output_parts.append(rr.stdout.strip())
+                    if rr.stderr.strip() and rr.stderr.strip() not in rr.stdout:
+                        output_parts.append(rr.stderr.strip())
+                    res = runner.RunResult(
+                        returncode=rr.returncode,
+                        output="\n".join(output_parts),
+                        duration_ms=rr.duration_ms,
+                        timed_out=rr.timed_out,
+                        lines=rr.lines,
+                    )
+                except Exception as exc:
+                    status = "failed"
+                    error = f"在远端执行失败：{exc}"
+                remote_ran = res is not None
+                if res is not None:
+                    _finish_task_step(
+                        db_path,
+                        remote_step,
+                        "done" if res.returncode == 0 and not res.timed_out else "error",
+                        f"退出码 {res.returncode}" if res.returncode else "远程任务完成",
+                    )
+                else:
+                    _finish_task_step(db_path, remote_step, "error", error)
 
             if res is None:
                 if parser is not None:
@@ -871,6 +1051,12 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     status = "failed"
                     if parser is not None and parser.is_error:
                         error = _preview(parser.final_answer(), 300) or f"任务执行出错（退出码 {res.returncode}）"
+                    elif remote_stderr and (
+                        res.returncode == 255 or remote_hosts.looks_like_ssh_error(remote_stderr)
+                    ):
+                        error = remote_hosts.classify_ssh_error(
+                            remote_stderr, res.returncode, res.timed_out
+                        )
                     else:
                         tail = _preview(res.output, 300)
                         error = f"命令退出码 {res.returncode}" + (f"：{tail}" if tail else "")
@@ -898,6 +1084,24 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 else:
                     # 非 stream-json 的 CLI：整段输出当最终答复
                     answer = res.output.strip()
+
+        # T14b：远程命令跑完后把远端目录打包拉回，覆盖本地工作副本（供 T10 收集改动）
+        if remote_host is not None and remote_uploaded and actual_workdir and remote_ran:
+            dl_step = _record_task_step(
+                db_path, task_id, "拉回远端改动", f"从 {remote_dir} 用 tar over ssh 拉回"
+            )
+            try:
+                remote_hosts.download_dir(remote_host, remote_dir, actual_workdir)
+            except Exception as exc:
+                _finish_task_step(db_path, dl_step, "error", str(exc))
+                if status == "done":
+                    status = "failed"
+                extra = f"拉回远端改动失败：{exc}"
+                error = (error + "；" + extra) if error else extra
+            else:
+                _finish_task_step(
+                    db_path, dl_step, "done", "已拉回远端目录并覆盖本地工作副本"
+                )
 
         # T10：跟进任务如果接不上原会话，在结果里明确标注
         review_notice = str(task_meta.get("review_notice") or "").strip()
@@ -1069,6 +1273,8 @@ def retry_task(
             model=old.get("model") or "",
             meta=meta,
             mode=old.get("mode") or MODE_READONLY,
+            remote_host_id=old.get("remote_host_id") or "",
+            remote_dir=old.get("remote_dir") or "",
         )
     finally:
         conn.close()

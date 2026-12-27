@@ -241,6 +241,43 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        9,
+        """
+        -- T14b SSH 与云主机：远程主机记录（密码/私钥只存机密文件，这里只存引用）、
+        -- 远程命令运行记录，以及任务上的远程主机/远端目录字段
+        ALTER TABLE tasks ADD COLUMN remote_host_id TEXT NOT NULL DEFAULT '';
+        ALTER TABLE tasks ADD COLUMN remote_dir TEXT NOT NULL DEFAULT '';
+
+        CREATE TABLE IF NOT EXISTS remote_hosts (
+            id             TEXT PRIMARY KEY,
+            name           TEXT NOT NULL DEFAULT '',
+            address        TEXT NOT NULL DEFAULT '',
+            port           INTEGER NOT NULL DEFAULT 22,
+            username       TEXT NOT NULL DEFAULT '',
+            auth_type      TEXT NOT NULL DEFAULT 'key',
+            key_path       TEXT NOT NULL DEFAULT '',
+            credential_ref TEXT NOT NULL DEFAULT '',
+            note           TEXT NOT NULL DEFAULT '',
+            created_at     INTEGER NOT NULL,
+            updated_at     INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_remote_hosts_created ON remote_hosts(created_at);
+
+        CREATE TABLE IF NOT EXISTS remote_runs (
+            id          TEXT PRIMARY KEY,
+            host_id     TEXT NOT NULL DEFAULT '',
+            kind        TEXT NOT NULL DEFAULT 'run',
+            remote_dir  TEXT NOT NULL DEFAULT '',
+            cmd         TEXT NOT NULL DEFAULT '',
+            status      TEXT NOT NULL DEFAULT 'done',
+            steps_json  TEXT NOT NULL DEFAULT '[]',
+            output      TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_remote_runs_created ON remote_runs(created_at);
+        """,
+    ),
 ]
 
 
@@ -447,6 +484,8 @@ def create_task(
     base_dir: str | None = None,
     kind: str = "task",
     parent_id: str = "",
+    remote_host_id: str = "",
+    remote_dir: str = "",
 ) -> str:
     tid = new_id("t_")
     ts = now_ms()
@@ -454,12 +493,12 @@ def create_task(
     original_dir = workdir if base_dir is None else base_dir
     with conn:
         conn.execute(
-            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta, base_dir, changed_files, kind, parent_id)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, mode, created_at, meta, base_dir, changed_files, kind, parent_id, remote_host_id, remote_dir)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 tid, session_id, title, prompt, "queued", workdir, branch, cli, model, mode,
                 ts, json.dumps(meta or {}, ensure_ascii=False), original_dir, "[]",
-                kind or "task", parent_id or "",
+                kind or "task", parent_id or "", remote_host_id or "", remote_dir or "",
             ),
         )
     return tid
@@ -474,6 +513,7 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
         "tokens_in", "tokens_out", "cached_tokens", "cost_usd", "num_turns",
         "assistant_message_id", "base_dir", "changed_files",
         "kind", "parent_id", "diff_json",
+        "remote_host_id", "remote_dir",
     }
     bad = set(fields) - allowed
     if bad:
@@ -522,6 +562,10 @@ def _parse_task_row(row) -> dict:
         d["kind"] = "task"
     if d.get("parent_id") is None:
         d["parent_id"] = ""
+    if d.get("remote_host_id") is None:
+        d["remote_host_id"] = ""
+    if d.get("remote_dir") is None:
+        d["remote_dir"] = ""
     return d
 
 
@@ -1070,3 +1114,148 @@ def has_notification_event(conn: sqlite3.Connection, task_id: str, event: str) -
         "SELECT 1 FROM notification_sent WHERE task_id=? AND event=?", (task_id, event)
     ).fetchone()
     return row is not None
+
+
+# ---------- 远程主机（T14b） ----------
+
+def create_remote_host(
+    conn: sqlite3.Connection,
+    name: str,
+    address: str,
+    *,
+    port: int = 22,
+    username: str = "root",
+    auth_type: str = "key",
+    key_path: str = "",
+    credential_ref: str = "",
+    note: str = "",
+    host_id: str | None = None,
+) -> str:
+    """新增一台远程主机（密码/私钥本体绝不进这里，只存 credential_ref）。"""
+    hid = host_id or new_id("h_")
+    ts = now_ms()
+    with conn:
+        conn.execute(
+            "INSERT INTO remote_hosts(id, name, address, port, username, auth_type,"
+            " key_path, credential_ref, note, created_at, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                hid,
+                name,
+                address,
+                int(port),
+                username,
+                auth_type,
+                key_path,
+                credential_ref,
+                note,
+                ts,
+                ts,
+            ),
+        )
+    return hid
+
+
+def get_remote_host(conn: sqlite3.Connection, host_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM remote_hosts WHERE id=?", (host_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_remote_hosts(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM remote_hosts ORDER BY created_at DESC, rowid DESC"
+    )
+    return [dict(r) for r in rows]
+
+
+def update_remote_host(conn: sqlite3.Connection, host_id: str, **fields) -> bool:
+    """修改远程主机记录；只允许已知列，返回是否改到了。"""
+    allowed = {
+        "name", "address", "port", "username", "auth_type",
+        "key_path", "credential_ref", "note", "updated_at",
+    }
+    bad = set(fields) - allowed
+    if bad:
+        raise ValueError(f"远程主机没有这些字段：{', '.join(sorted(bad))}")
+    if "port" in fields:
+        fields["port"] = int(fields["port"])
+    fields.setdefault("updated_at", now_ms())
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn:
+        cur = conn.execute(
+            f"UPDATE remote_hosts SET {cols} WHERE id=?", (*fields.values(), host_id)
+        )
+    return cur.rowcount > 0
+
+
+def delete_remote_host(conn: sqlite3.Connection, host_id: str) -> bool:
+    with conn:
+        cur = conn.execute("DELETE FROM remote_hosts WHERE id=?", (host_id,))
+    return cur.rowcount > 0
+
+
+# ---------- 远程命令运行记录（T14b） ----------
+
+def create_remote_run(
+    conn: sqlite3.Connection,
+    host_id: str,
+    *,
+    kind: str = "run",
+    remote_dir: str = "",
+    cmd: str = "",
+    status: str = "done",
+    steps: list[dict] | None = None,
+    output: str = "",
+    run_id: str | None = None,
+) -> str:
+    rid = run_id or new_id("rr_")
+    with conn:
+        conn.execute(
+            "INSERT INTO remote_runs(id, host_id, kind, remote_dir, cmd, status,"
+            " steps_json, output, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                rid,
+                host_id,
+                kind,
+                remote_dir,
+                cmd,
+                status,
+                json.dumps(list(steps or []), ensure_ascii=False),
+                output,
+                now_ms(),
+            ),
+        )
+    return rid
+
+
+def _parse_remote_run_row(row) -> dict:
+    d = dict(row)
+    try:
+        steps = json.loads(d.get("steps_json") or "[]")
+    except (TypeError, ValueError):
+        steps = []
+    d["steps"] = steps if isinstance(steps, list) else []
+    d.pop("steps_json", None)
+    return d
+
+
+def get_remote_run(conn: sqlite3.Connection, run_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM remote_runs WHERE id=?", (run_id,)).fetchone()
+    return _parse_remote_run_row(row) if row else None
+
+
+def list_remote_runs(
+    conn: sqlite3.Connection, host_id: str | None = None, limit: int = 20
+) -> list[dict]:
+    lim = max(1, min(int(limit), 200))
+    if host_id:
+        rows = conn.execute(
+            "SELECT * FROM remote_runs WHERE host_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (host_id, lim),
+        )
+    else:
+        rows = conn.execute(
+            "SELECT * FROM remote_runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (lim,),
+        )
+    return [_parse_remote_run_row(r) for r in rows]

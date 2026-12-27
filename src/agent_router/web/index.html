@@ -276,7 +276,7 @@
       <div class="lane-head">
         <div class="lane-id">
           <div class="lane-title">设置</div>
-          <div class="lane-sub">手机接入与消息通知</div>
+          <div class="lane-sub">手机接入、消息通知与远程主机</div>
         </div>
         <div class="lane-side">
           <button type="button" class="task-btn" id="settingsBackBtn">返回工作台</button>
@@ -369,6 +369,173 @@
             </div>
             <div class="settings-subtitle">最近发送记录</div>
             <ul class="notify-records" id="notifyRecords"></ul>
+          </div>
+
+          <div class="settings-card" id="remotePanel">
+            <div class="settings-head">
+              <span class="task-section-title">远程主机（SSH）</span>
+              <span class="settings-state" id="remoteCount">0 台</span>
+            </div>
+            <p class="settings-hint">用系统自带的 ssh / tar 连接云主机或局域网机器。密码和密钥只保存在本机机密文件（权限 600），不会写进配置文件，界面只显示已配置或未配置。</p>
+
+            <div class="settings-subtitle">云主机快速指引（三步入网）</div>
+            <div class="remote-cloud-links" id="remoteCloudLinks">
+              <a class="remote-cloud-link" href="https://www.aliyun.com/product/swas" target="_blank" rel="noopener noreferrer">阿里云轻量应用服务器</a>
+              <a class="remote-cloud-link" href="https://cloud.tencent.com/act/pro/lighthouse" target="_blank" rel="noopener noreferrer">腾讯云轻量应用服务器</a>
+              <a class="remote-cloud-link" href="https://www.huaweicloud.com/product/flexus-l.html" target="_blank" rel="noopener noreferrer">华为云耀云服务器 L 实例</a>
+              <a class="remote-cloud-link" href="https://www.volcengine.com/product/las" target="_blank" rel="noopener noreferrer">火山引擎轻量应用服务器</a>
+            </div>
+            <ol class="remote-cloud-steps">
+              <li>填公网 IP：在云控制台实例详情里找到轻量服务器的公网 IP（不要填内网 IP）。</li>
+              <li>测 22 端口：点「测 22 端口」（纯 socket 探测，超时 3 秒），确认安全组已放行 22 端口。</li>
+              <li>选认证方式并生成主机记录：默认用户名一般是 root 或 ubuntu，选密钥文件或密码后点「生成主机记录」。</li>
+            </ol>
+            <ul class="remote-cloud-tips">
+              <li>安全组 / 防火墙一定要放行 22 端口，否则会提示端口不通或超时。</li>
+              <li>默认用户名常见是 root；部分系统（如 Ubuntu 镜像）默认是 ubuntu。</li>
+              <li>轻量服务器的公网 IP 在云控制台实例详情里看，不要填内网 IP。</li>
+              <li>密码认证需要本机装 sshpass；没装就选密钥文件认证。</li>
+            </ul>
+            <form class="remote-cloud-form" id="remoteCloudForm">
+              <div class="remote-form-grid">
+                <label class="remote-field">
+                  <span>公网 IP</span>
+                  <input id="remoteCloudIp" type="text" placeholder="例如 203.0.113.10" autocomplete="off">
+                </label>
+                <label class="remote-field narrow">
+                  <span>端口</span>
+                  <input id="remoteCloudPort" type="number" min="1" max="65535" value="22">
+                </label>
+              </div>
+              <div class="remote-cloud-actions">
+                <button type="button" class="task-btn" id="remoteProbeBtn">测 22 端口</button>
+                <span class="remote-probe-result" id="remoteProbeResult"></span>
+              </div>
+              <div class="remote-form-grid">
+                <label class="remote-field">
+                  <span>主机名称</span>
+                  <input id="remoteCloudName" type="text" placeholder="例如 我的云主机" autocomplete="off">
+                </label>
+                <label class="remote-field">
+                  <span>用户名</span>
+                  <input id="remoteCloudUser" type="text" value="root" autocomplete="off">
+                </label>
+              </div>
+              <div class="remote-form-grid">
+                <label class="remote-field">
+                  <span>认证方式</span>
+                  <select id="remoteCloudAuth">
+                    <option value="key">密钥文件</option>
+                    <option value="password">密码</option>
+                  </select>
+                </label>
+                <label class="remote-field" id="remoteCloudKeyField">
+                  <span>密钥文件路径</span>
+                  <input id="remoteCloudKeyPath" type="text" placeholder="例如 ~/.ssh/id_ed25519" autocomplete="off">
+                </label>
+                <label class="remote-field" id="remoteCloudPassField" hidden>
+                  <span>密码</span>
+                  <input id="remoteCloudPassword" type="password" placeholder="只保存在本机机密文件" autocomplete="new-password">
+                </label>
+              </div>
+              <div class="settings-actions">
+                <button type="submit" class="task-btn primary" id="remoteCloudCreateBtn">生成主机记录</button>
+              </div>
+            </form>
+
+            <div class="settings-subtitle">主机列表</div>
+            <div class="settings-actions">
+              <button type="button" class="task-btn" id="remoteAddBtn">＋ 添加主机</button>
+            </div>
+            <ul class="remote-host-list" id="remoteHostList"></ul>
+
+            <form class="remote-host-form" id="remoteHostForm" hidden>
+              <input type="hidden" id="remoteHostId">
+              <div class="remote-form-grid">
+                <label class="remote-field">
+                  <span>名称</span>
+                  <input id="remoteHostName" type="text" maxlength="100" placeholder="例如 开发机" autocomplete="off">
+                </label>
+                <label class="remote-field">
+                  <span>地址（IP 或域名）</span>
+                  <input id="remoteHostAddress" type="text" placeholder="例如 203.0.113.10" autocomplete="off">
+                </label>
+                <label class="remote-field narrow">
+                  <span>端口</span>
+                  <input id="remoteHostPort" type="number" min="1" max="65535" value="22">
+                </label>
+                <label class="remote-field">
+                  <span>用户名</span>
+                  <input id="remoteHostUser" type="text" value="root" autocomplete="off">
+                </label>
+                <label class="remote-field">
+                  <span>认证方式</span>
+                  <select id="remoteHostAuth">
+                    <option value="key">密钥文件</option>
+                    <option value="password">密码</option>
+                  </select>
+                </label>
+                <label class="remote-field" id="remoteHostKeyField">
+                  <span>密钥文件路径</span>
+                  <input id="remoteHostKeyPath" type="text" placeholder="例如 ~/.ssh/id_rsa" autocomplete="off">
+                </label>
+                <label class="remote-field" id="remoteHostPassField" hidden>
+                  <span>密码（编辑时留空表示不修改）</span>
+                  <input id="remoteHostPassword" type="password" placeholder="只保存在本机机密文件" autocomplete="new-password">
+                </label>
+                <label class="remote-field wide">
+                  <span>备注</span>
+                  <input id="remoteHostNote" type="text" maxlength="500" placeholder="可选" autocomplete="off">
+                </label>
+              </div>
+              <div class="git-form-actions">
+                <button type="submit" class="task-btn primary" id="remoteSaveBtn">保存</button>
+                <button type="button" class="task-btn" id="remoteCancelBtn">取消</button>
+              </div>
+            </form>
+
+            <div class="remote-init-box" id="remoteInitBox" hidden>
+              <div class="settings-head">
+                <span class="task-section-title" id="remoteInitTitle">初始化远程主机</span>
+              </div>
+              <div class="remote-init-checks">
+                <label class="remote-check"><input type="checkbox" data-init-item="docker" checked><span>Docker</span></label>
+                <label class="remote-check"><input type="checkbox" data-init-item="node"><span>Node.js</span></label>
+                <label class="remote-check"><input type="checkbox" data-init-item="git" checked><span>Git</span></label>
+                <label class="remote-check"><input type="checkbox" data-init-item="python" checked><span>Python 3</span></label>
+              </div>
+              <div class="settings-actions">
+                <button type="button" class="task-btn" id="remoteInitPlanBtn">生成命令清单</button>
+              </div>
+              <ul class="remote-init-list" id="remoteInitPlanList"></ul>
+              <label class="remote-check remote-confirm">
+                <input type="checkbox" id="remoteInitConfirm">
+                <span>我已确认要在远程主机上执行这些安装命令</span>
+              </label>
+              <div class="settings-actions">
+                <button type="button" class="task-btn primary" id="remoteInitRunBtn">确认并执行</button>
+              </div>
+              <ul class="remote-steps" id="remoteInitSteps"></ul>
+            </div>
+
+            <div class="settings-subtitle">在远程跑命令</div>
+            <div class="remote-run-box" id="remoteRunBox">
+              <div class="remote-form-grid">
+                <label class="remote-field">
+                  <span>主机</span>
+                  <select id="remoteRunHost"></select>
+                </label>
+                <label class="remote-field">
+                  <span>远端目录</span>
+                  <input id="remoteRunDir" type="text" placeholder="例如 /home/ubuntu/project" autocomplete="off">
+                </label>
+              </div>
+              <div class="remote-run-row">
+                <input id="remoteRunCmd" type="text" placeholder="输入要在远程执行的命令，例如 ls -la" aria-label="远程命令" autocomplete="off">
+                <button type="button" class="task-btn primary" id="remoteRunBtn">运行</button>
+              </div>
+              <ul class="remote-steps" id="remoteRunSteps"></ul>
+            </div>
           </div>
         </div>
       </div>

@@ -936,4 +936,99 @@ button:focus-visible{outline-offset:1px}
   .notify-input-row input,.notify-custom-form input,.notify-custom-form select{font-size:16px;height:36px}
   .notify-input-row .task-btn,.notify-custom-form .task-btn{height:34px}
   .settings-actions .task-btn{height:36px;padding:0 12px}
+  .remote-form-grid{grid-template-columns:minmax(0,1fr)}
+  .remote-field input,.remote-field select,.remote-run-row input{font-size:16px;height:36px}
+  .remote-run-row{flex-direction:column;align-items:stretch}
+  .remote-run-row .task-btn{height:36px}
+  .remote-host-item{align-items:stretch}
+  .remote-host-acts{justify-content:flex-start}
+}
+
+/* T14b SSH 与云主机 */
+#remotePanel{grid-column:1 / -1}
+.remote-cloud-links{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.remote-cloud-link{
+  font-size:11px;color:#9fe7c0;text-decoration:none;border:1px solid #24312b;
+  border-radius:99px;background:#0c1210;padding:3px 9px;overflow-wrap:anywhere;
+}
+.remote-cloud-link:hover{border-color:rgba(127,240,171,.4);background:rgba(127,240,171,.06)}
+.remote-cloud-steps,.remote-cloud-tips{
+  margin:0;padding-left:18px;font-size:11px;color:#8ea297;line-height:1.7;overflow-wrap:anywhere;
+}
+.remote-cloud-tips{color:#a6a27a}
+.remote-cloud-form,.remote-host-form,.remote-run-box{
+  display:flex;flex-direction:column;gap:8px;min-width:0;
+  border:1px solid #202725;border-radius:8px;background:#0f1312;padding:9px;
+}
+.remote-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;min-width:0}
+.remote-field{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:10.5px;color:#8ca699}
+.remote-field.wide{grid-column:1 / -1}
+.remote-field.narrow{max-width:130px}
+.remote-field input,.remote-field select,.remote-run-row input{
+  width:100%;min-width:0;height:29px;border:1px solid #26312c;border-radius:6px;
+  background:#0b0f0e;color:var(--text);font-family:var(--sans);font-size:11.5px;
+  padding:0 8px;outline:none;box-sizing:border-box;
+}
+.remote-field input:focus,.remote-field select:focus,.remote-run-row input:focus{
+  border-color:rgba(127,240,171,.4);
+}
+.remote-cloud-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.remote-probe-result{font-size:11px;color:#8a9d93;overflow-wrap:anywhere;line-height:1.5}
+.remote-probe-result.is-ok{color:var(--green)}
+.remote-probe-result.is-fail{color:var(--red)}
+.remote-host-list,.remote-init-list,.remote-steps{
+  list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;min-width:0;
+}
+.remote-empty{font-size:11px;color:#63746b;line-height:1.6}
+.remote-host-item{
+  border:1px solid #202725;border-radius:8px;background:#0f1312;
+  padding:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;
+}
+.remote-host-main{flex:1;min-width:150px;display:flex;flex-direction:column;gap:2px;min-width:0}
+.remote-host-name{font-size:12px;font-weight:600;color:#d6e4dc;overflow-wrap:anywhere}
+.remote-host-sub{font-size:10.5px;color:#6f8279;overflow-wrap:anywhere;line-height:1.5}
+.remote-host-status{font-size:10.5px;overflow-wrap:anywhere;line-height:1.5}
+.remote-host-status.is-ok{color:var(--green)}
+.remote-host-status.is-fail{color:#ffb0b0}
+.remote-host-acts{display:flex;gap:5px;flex-wrap:wrap}
+.remote-host-act{
+  height:24px;padding:0 8px;font-size:10.5px;border:1px solid #26312c;border-radius:6px;
+  background:#111614;color:#b9c8c0;cursor:pointer;font-family:inherit;
+}
+.remote-host-act:hover{background:#1b2420;color:#e6f2ea}
+.remote-host-act.danger{color:#ffb0b0;border-color:rgba(255,138,138,.3)}
+.remote-init-box{
+  display:flex;flex-direction:column;gap:7px;min-width:0;
+  border:1px solid rgba(127,240,171,.22);border-radius:8px;background:#0c1210;padding:9px;
+}
+.remote-init-checks{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.remote-check{display:flex;align-items:center;gap:5px;font-size:11px;color:#b9c8c0;min-width:0}
+.remote-confirm{color:#e7cf85;line-height:1.5}
+.remote-plan-item,.remote-step{
+  border:1px solid #202725;border-radius:7px;background:#0d1110;padding:6px 7px;min-width:0;
+}
+.remote-plan-title,.remote-step-title{font-size:11px;font-weight:600;color:#d6e4dc;overflow-wrap:anywhere}
+.remote-plan-desc{font-size:10.5px;color:#7b8d84;line-height:1.5;overflow-wrap:anywhere}
+.remote-step-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.remote-step-code{font-family:var(--mono);font-size:10px;color:#8a9d93}
+.remote-step.is-done .remote-step-title{color:var(--green)}
+.remote-step.is-error .remote-step-title,.remote-step.is-failed .remote-step-title{color:var(--red)}
+.remote-step.is-skipped .remote-step-title{color:#8a9d93}
+.remote-step-cmd,.remote-step-output{
+  margin:4px 0 0;font-family:var(--mono);font-size:10px;line-height:1.55;color:#c3d2ca;
+  white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-height:180px;overflow:auto;
+}
+.remote-step-cmd{color:#9fe7c0}
+.remote-run-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.remote-run-row input{flex:1;min-width:140px}
+
+@media (max-width:759px){
+  #remotePanel{grid-column:auto}
+  .remote-form-grid{grid-template-columns:minmax(0,1fr)}
+  .remote-field.narrow{max-width:none}
+  .remote-field input,.remote-field select,.remote-run-row input{font-size:16px;height:36px}
+  .remote-run-row{flex-direction:column;align-items:stretch}
+  .remote-run-row .task-btn{height:36px}
+  .remote-host-item{align-items:stretch}
+  .remote-host-main{min-width:0}
 }
