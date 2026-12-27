@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from . import compress
 from . import config as cfgmod
 from . import db, executor
 
@@ -125,10 +126,20 @@ def call_model(prompt: str, *, timeout: float = MODEL_TIMEOUT_SECONDS) -> str:
     raise ModelError("模型返回里没有文字内容")
 
 
-def _ask_model(prompt: str, model_fn=None) -> str:
-    """统一入口：注入的假实现优先；没有内容就当失败。"""
+def _ask_model(prompt: str, model_fn=None, *, task_id: str = "", kind: str = "long") -> str:
+    """统一入口：注入的假实现优先；没有内容就当失败。
+
+    T15：发给模型的长提示词（拆任务原话、审查草稿等）先压短，原文可回查。
+    """
+    send_prompt = prompt
     try:
-        text = model_fn(prompt) if model_fn is not None else call_model(prompt)
+        send_prompt = compress.compress_for_model(
+            prompt, kind=kind, task_id=task_id
+        )
+    except Exception:
+        send_prompt = prompt
+    try:
+        text = model_fn(send_prompt) if model_fn is not None else call_model(send_prompt)
     except ModelError:
         raise
     except Exception as exc:

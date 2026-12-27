@@ -151,6 +151,22 @@
   var remoteRunBtn = document.getElementById("remoteRunBtn");
   var remoteRunSteps = document.getElementById("remoteRunSteps");
 
+  // T15 省 token 引擎
+  var compressStateEl = document.getElementById("compressState");
+  var compressEnabled = document.getElementById("compressEnabled");
+  var compressStats = document.getElementById("compressStats");
+  var taskCompress = document.getElementById("taskCompress");
+  var taskCompressText = document.getElementById("taskCompressText");
+  var taskRawBtn = document.getElementById("taskRawBtn");
+  var taskCompressToggle = document.getElementById("taskCompressToggle");
+  var rawModal = document.getElementById("rawModal");
+  var rawCloseBtn = document.getElementById("rawCloseBtn");
+  var rawMeta = document.getElementById("rawMeta");
+  var rawPrevBtn = document.getElementById("rawPrevBtn");
+  var rawNextBtn = document.getElementById("rawNextBtn");
+  var rawPos = document.getElementById("rawPos");
+  var rawText = document.getElementById("rawText");
+
   var toastTimer = null;
   var taskPollBusy = false;
   var overviewBusy = false;
@@ -211,7 +227,17 @@
     remoteRunSteps: [],
     remoteBusy: false,
     mobileBusy: false,
-    lastMobilePollAt: 0
+    lastMobilePollAt: 0,
+    compress: {
+      enabled: true,
+      stats: null,
+      busy: false
+    },
+    raw: {
+      items: [],
+      index: 0,
+      loading: false
+    }
   };
 
   // ---------- 小工具 ----------
@@ -1145,6 +1171,9 @@
       taskDot.className = "task-dot";
       taskMeta.hidden = true;
       taskActions.hidden = true;
+      if (taskCompress) {
+        taskCompress.hidden = true;
+      }
       state.steps = [];
       renderSteps();
       renderReview();
@@ -1187,10 +1216,204 @@
     stopTaskBtn.disabled = !isTaskActive(task.status);
     retryTaskBtn.disabled = isTaskActive(task.status);
 
+    renderTaskCompress(task);
     ensureReviewFor(task);
     renderReview();
     renderGitTask();
     renderSteps();
+  }
+
+  // ---------- T15 省 token 引擎 ----------
+
+  function compressStatsText(stats) {
+    var s = stats || {};
+    var count = Number(s.count || 0);
+    if (!count) {
+      return "还没有压缩记录";
+    }
+    var orig = Number(s.orig_chars || 0);
+    var comp = Number(s.comp_chars || 0);
+    var pct = Number(s.saved_percent || 0);
+    var savedTok = Number(s.saved_tokens || 0);
+    return "省 token：原始 " + orig + " 字 → 压缩后 " + comp + " 字，省 " + pct +
+      "%（共 " + count + " 次，约省 " + savedTok + " token）";
+  }
+
+  function renderCompressSetting() {
+    if (!compressEnabled || !compressStateEl) {
+      return;
+    }
+    var enabled = !!(state.compress && state.compress.enabled);
+    compressEnabled.checked = enabled;
+    compressStateEl.textContent = enabled ? "已开启" : "已关闭";
+    compressStateEl.classList.toggle("is-on", enabled);
+    if (compressStats) {
+      compressStats.textContent = compressStatsText(state.compress && state.compress.stats);
+    }
+  }
+
+  function loadCompressSetting() {
+    return api("/api/compress/setting").then(function (data) {
+      state.compress.enabled = !!(data && (data.enabled !== undefined ? data.enabled : data.effective_enabled));
+      renderCompressSetting();
+    }, function (err) {
+      toast("读取省 token 设置失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function loadCompressStats() {
+    return api("/api/compress/stats").then(function (data) {
+      state.compress.stats = data;
+      renderCompressSetting();
+    }, function () {});
+  }
+
+  function saveCompressSetting(enabled) {
+    if (state.compress.busy) {
+      return;
+    }
+    state.compress.busy = true;
+    apiJson("/api/compress/setting", "POST", { enabled: !!enabled }).then(function (data) {
+      state.compress.busy = false;
+      state.compress.enabled = !!(data && data.enabled);
+      renderCompressSetting();
+      toast(state.compress.enabled ? "已开启省 token 压缩" : "已关闭省 token 压缩");
+      return loadCompressStats();
+    }, function (err) {
+      state.compress.busy = false;
+      renderCompressSetting();
+      toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function renderTaskCompress(task) {
+    if (!taskCompress) {
+      return;
+    }
+    if (!task) {
+      taskCompress.hidden = true;
+      return;
+    }
+    taskCompress.hidden = false;
+    var stats = task.compress_stats || {};
+    var count = Number(stats.count || 0);
+    var orig = Number(stats.orig_chars || 0);
+    var comp = Number(stats.comp_chars || 0);
+    var pct = Number(stats.saved_percent || 0);
+    if (taskCompressText) {
+      taskCompressText.textContent = "省 token：原始 " + orig + " 字 → 压缩后 " + comp +
+        " 字，省 " + pct + "%（共 " + count + " 次）" +
+        (task.compress_global_enabled === false ? "（总开关已关）" : "");
+    }
+    if (taskRawBtn) {
+      taskRawBtn.disabled = count <= 0;
+    }
+    if (taskCompressToggle) {
+      taskCompressToggle.checked = !!task.compress_task_disabled;
+    }
+  }
+
+  function toggleTaskCompress(task, disabled) {
+    if (!task || !task.id) {
+      return;
+    }
+    apiJson("/api/compress/setting", "POST", {
+      task_id: task.id,
+      enabled: !disabled
+    }).then(function (data) {
+      task.compress_task_disabled = !!disabled;
+      task.compress_enabled = !!data.effective_enabled;
+      task.compress_global_enabled = !!data.global_enabled;
+      renderTaskCompress(task);
+      toast(disabled ? "本任务已关闭压缩" : "本任务已恢复压缩");
+    }, function (err) {
+      if (taskCompressToggle) {
+        taskCompressToggle.checked = !disabled;
+      }
+      toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function rawItemMeta(item) {
+    var parts = [];
+    parts.push("类型：" + (item.kind || "auto"));
+    parts.push("原始 " + Number(item.orig_chars || 0) + " 字 → 压缩后 " + Number(item.comp_chars || 0) + " 字");
+    if (item.truncated) {
+      parts.push("原文超过 2MB 已截断");
+    }
+    if (item.created_at) {
+      parts.push(formatTime(item.created_at));
+    }
+    return parts.join(" · ");
+  }
+
+  function renderRawViewer() {
+    if (!rawModal) {
+      return;
+    }
+    var r = state.raw;
+    if (!r.items.length) {
+      rawPos.textContent = "";
+      rawPrevBtn.disabled = true;
+      rawNextBtn.disabled = true;
+      return;
+    }
+    rawPos.textContent = "第 " + (r.index + 1) + " / " + r.items.length + " 条（最新在前）";
+    rawPrevBtn.disabled = r.index <= 0;
+    rawNextBtn.disabled = r.index >= r.items.length - 1;
+  }
+
+  function loadRawItemAt(index) {
+    var r = state.raw;
+    if (index < 0 || index >= r.items.length) {
+      return Promise.resolve();
+    }
+    r.index = index;
+    renderRawViewer();
+    var meta = r.items[index];
+    return api("/api/compress/item?id=" + encodeURIComponent(meta.id)).then(function (data) {
+      if (state.raw.index !== index) {
+        return;
+      }
+      var item = data && data.item ? data.item : data;
+      rawMeta.textContent = rawItemMeta(item);
+      rawText.textContent = item.original || "";
+    }, function (err) {
+      rawMeta.textContent = "读取原文失败：" + (err && err.message ? err.message : "网络错误");
+      rawText.textContent = "";
+    });
+  }
+
+  function openRawViewer(taskId) {
+    if (!rawModal || !taskId) {
+      return;
+    }
+    state.raw.loading = true;
+    api("/api/compress/items?task_id=" + encodeURIComponent(taskId) + "&limit=200").then(function (data) {
+      state.raw.loading = false;
+      state.raw.items = Array.isArray(data.items) ? data.items : [];
+      state.raw.index = 0;
+      rawModal.hidden = false;
+      if (!state.raw.items.length) {
+        rawMeta.textContent = "这个任务还没有压过的原文";
+        rawText.textContent = "";
+        renderRawViewer();
+        return;
+      }
+      renderRawViewer();
+      loadRawItemAt(0);
+    }, function (err) {
+      state.raw.loading = false;
+      toast("加载原文列表失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function closeRawViewer() {
+    if (!rawModal) {
+      return;
+    }
+    rawModal.hidden = true;
+    rawText.textContent = "";
   }
 
   function renderTaskOverview() {
@@ -3098,10 +3321,13 @@
       renderMobile();
       renderNotifications();
       renderRemoteHosts();
+      renderCompressSetting();
       state.lastMobilePollAt = Date.now();
       loadMobileStatus(true);
       loadNotifications();
       loadRemoteHosts();
+      loadCompressSetting();
+      loadCompressStats();
     }
     if (view === "chat") {
       messageInput.focus();
@@ -3251,6 +3477,48 @@
       setView("chat");
     });
   }
+  if (compressEnabled) {
+    compressEnabled.addEventListener("change", function () {
+      saveCompressSetting(compressEnabled.checked);
+    });
+  }
+  if (taskRawBtn) {
+    taskRawBtn.addEventListener("click", function () {
+      if (state.task && state.task.id) {
+        openRawViewer(state.task.id);
+      }
+    });
+  }
+  if (taskCompressToggle) {
+    taskCompressToggle.addEventListener("change", function () {
+      toggleTaskCompress(state.task, taskCompressToggle.checked);
+    });
+  }
+  if (rawCloseBtn) {
+    rawCloseBtn.addEventListener("click", closeRawViewer);
+  }
+  if (rawModal) {
+    rawModal.addEventListener("click", function (event) {
+      if (event.target === rawModal) {
+        closeRawViewer();
+      }
+    });
+  }
+  if (rawPrevBtn) {
+    rawPrevBtn.addEventListener("click", function () {
+      loadRawItemAt(state.raw.index - 1);
+    });
+  }
+  if (rawNextBtn) {
+    rawNextBtn.addEventListener("click", function () {
+      loadRawItemAt(state.raw.index + 1);
+    });
+  }
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && rawModal && !rawModal.hidden) {
+      closeRawViewer();
+    }
+  });
   if (mobileEnableBtn) {
     mobileEnableBtn.addEventListener("click", enableMobile);
   }

@@ -278,7 +278,33 @@ MIGRATIONS: list[tuple[int, str]] = [
         CREATE INDEX IF NOT EXISTS idx_remote_runs_created ON remote_runs(created_at);
         """,
     ),
+    (
+        10,
+        """
+        -- T15 省 token 引擎：压过的原文回查（单条原文最多 2MB，表里最多留最近 5000 条）
+        CREATE TABLE IF NOT EXISTS compress_items (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id     TEXT NOT NULL DEFAULT '',
+            kind        TEXT NOT NULL DEFAULT '',
+            original    TEXT NOT NULL DEFAULT '',
+            compressed  TEXT NOT NULL DEFAULT '',
+            orig_chars  INTEGER NOT NULL DEFAULT 0,
+            comp_chars  INTEGER NOT NULL DEFAULT 0,
+            orig_tokens INTEGER NOT NULL DEFAULT 0,
+            comp_tokens INTEGER NOT NULL DEFAULT 0,
+            truncated   INTEGER NOT NULL DEFAULT 0,
+            created_at  INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_compress_items_task ON compress_items(task_id, id);
+        CREATE INDEX IF NOT EXISTS idx_compress_items_created ON compress_items(created_at);
+        """,
+    ),
 ]
+
+# T15：压缩原文限制
+COMPRESS_MAX_BYTES = 2 * 1024 * 1024
+COMPRESS_MAX_ITEMS = 5000
+COMPRESS_TRUNCATED_NOTE = "\n…（原文超过 2MB，已截断）…"
 
 
 def now_ms() -> int:
@@ -1259,3 +1285,142 @@ def list_remote_runs(
             (lim,),
         )
     return [_parse_remote_run_row(r) for r in rows]
+
+
+# ---------- T15 省 token 引擎：原文回查与统计 ----------
+
+def _truncate_compress_original(original: str) -> tuple[str, bool]:
+    """超过 2MB 的原文按 UTF-8 字节截断并注明；返回 (存库文本, 是否截断)。"""
+    if original is None:
+        return "", False
+    raw = original.encode("utf-8", errors="replace")
+    if len(raw) <= COMPRESS_MAX_BYTES:
+        return original, False
+    note = COMPRESS_TRUNCATED_NOTE
+    budget = max(0, COMPRESS_MAX_BYTES - len(note.encode("utf-8")))
+    kept = raw[:budget].decode("utf-8", errors="ignore")
+    return kept + note, True
+
+
+def save_compress_item(
+    conn: sqlite3.Connection,
+    task_id: str = "",
+    kind: str = "",
+    original: str = "",
+    compressed: str = "",
+    orig_chars: int | None = None,
+    comp_chars: int | None = None,
+    orig_tokens: int = 0,
+    comp_tokens: int = 0,
+) -> int:
+    """存一条压缩原文；超出限制会自动截断，并只保留最近 5000 条。"""
+    original_text = "" if original is None else str(original)
+    compressed_text = "" if compressed is None else str(compressed)
+    stored, truncated = _truncate_compress_original(original_text)
+    oc = len(original_text) if orig_chars is None else int(orig_chars)
+    cc = len(compressed_text) if comp_chars is None else int(comp_chars)
+    ts = now_ms()
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO compress_items"
+            "(task_id, kind, original, compressed, orig_chars, comp_chars,"
+            " orig_tokens, comp_tokens, truncated, created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(task_id or ""),
+                str(kind or ""),
+                stored,
+                compressed_text,
+                oc,
+                cc,
+                int(orig_tokens or 0),
+                int(comp_tokens or 0),
+                1 if truncated else 0,
+                ts,
+            ),
+        )
+        item_id = int(cur.lastrowid)
+        count = int(conn.execute("SELECT COUNT(*) FROM compress_items").fetchone()[0])
+        if count > COMPRESS_MAX_ITEMS:
+            row = conn.execute(
+                "SELECT id FROM compress_items ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (COMPRESS_MAX_ITEMS - 1,),
+            ).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM compress_items WHERE id < ?", (int(row["id"]),))
+    return item_id
+
+
+def _compress_item_public(row, include_text: bool = False) -> dict:
+    d = dict(row)
+    d["truncated"] = bool(d.get("truncated"))
+    if not include_text:
+        d.pop("original", None)
+        d.pop("compressed", None)
+    return d
+
+
+def get_compress_item(conn: sqlite3.Connection, item_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT * FROM compress_items WHERE id=?", (int(item_id),)
+    ).fetchone()
+    return _compress_item_public(row, include_text=True) if row else None
+
+
+def list_compress_items(
+    conn: sqlite3.Connection,
+    task_id: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict]:
+    """按时间倒序列压缩记录（默认不带大段原文）。"""
+    lim = max(1, min(int(limit), 500))
+    off = max(0, int(offset))
+    if task_id:
+        rows = conn.execute(
+            "SELECT id, task_id, kind, orig_chars, comp_chars, orig_tokens,"
+            " comp_tokens, truncated, created_at"
+            " FROM compress_items WHERE task_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (task_id, lim, off),
+        )
+    else:
+        rows = conn.execute(
+            "SELECT id, task_id, kind, orig_chars, comp_chars, orig_tokens,"
+            " comp_tokens, truncated, created_at"
+            " FROM compress_items ORDER BY id DESC LIMIT ? OFFSET ?",
+            (lim, off),
+        )
+    return [_compress_item_public(r) for r in rows]
+
+
+def compress_stats(conn: sqlite3.Connection, task_id: str | None = None) -> dict:
+    """某任务（或全部）省了多少：次数、原始→压缩字符数、省百分比、估算 token。"""
+    sql = (
+        "SELECT COUNT(*) n, COALESCE(SUM(orig_chars),0) oc,"
+        " COALESCE(SUM(comp_chars),0) cc, COALESCE(SUM(orig_tokens),0) ot,"
+        " COALESCE(SUM(comp_tokens),0) ct FROM compress_items"
+    )
+    args: tuple = ()
+    if task_id:
+        sql += " WHERE task_id=?"
+        args = (task_id,)
+    r = conn.execute(sql, args).fetchone()
+    count = int(r["n"])
+    orig_chars = int(r["oc"])
+    comp_chars = int(r["cc"])
+    orig_tokens = int(r["ot"])
+    comp_tokens = int(r["ct"])
+    saved_chars = orig_chars - comp_chars
+    saved_tokens = orig_tokens - comp_tokens
+    saved_percent = round(saved_chars / orig_chars * 100.0, 1) if orig_chars else 0.0
+    return {
+        "task_id": task_id or "",
+        "count": count,
+        "orig_chars": orig_chars,
+        "comp_chars": comp_chars,
+        "saved_chars": saved_chars,
+        "orig_tokens": orig_tokens,
+        "comp_tokens": comp_tokens,
+        "saved_tokens": saved_tokens,
+        "saved_percent": saved_percent,
+    }

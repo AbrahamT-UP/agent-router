@@ -12,7 +12,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -47,6 +51,110 @@ def main() -> int:
             pass
 
     emit({"type": "system", "subtype": "init", "session_id": "fake"})
+
+    # T15：省 token 引擎集成测试——通过 SHELL 跑一条会输出大量重复行的命令，
+    # 压缩开着时 shell 垫片会把输出压短，关着时拿到原文；用量 token 按收到的字符数算。
+    if "压缩测试" in prompt:
+        shell = os.environ.get("SHELL") or ""
+        if os.name == "nt":
+            if not shell or not os.path.exists(shell.replace(".cmd", "").replace(".bat", "")):
+                shell = os.environ.get("COMSPEC") or "cmd.exe"
+        elif not shell or not os.path.exists(shell):
+            shell = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".py", delete=False, encoding="utf-8"
+        ) as fh:
+            fh.write(
+                "import sys\n"
+                "if hasattr(sys.stdout, 'reconfigure'):\n"
+                "    sys.stdout.reconfigure(encoding='utf-8')\n"
+                "for _ in range(60):\n"
+                "    print('重复日志行 repeat-abcdef')\n"
+                "print('最后一行：真实输出保留')\n"
+            )
+            script_path = fh.name
+        try:
+            if os.name == "nt":
+                inner = f'"{sys.executable}" "{script_path}"'
+            else:
+                inner = shlex.quote(sys.executable) + " " + shlex.quote(script_path)
+            proc = subprocess.run(
+                [shell, "-c", inner],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=os.environ,
+            )
+            content = proc.stdout or ""
+            if proc.stderr:
+                content += ("" if not content or content.endswith("\n") else "\n") + proc.stderr
+        finally:
+            try:
+                os.unlink(script_path)
+            except OSError:
+                pass
+        emit(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tool_compress",
+                            "name": "Bash",
+                            "input": {"command": "python 输出重复日志"},
+                        }
+                    ],
+                },
+            }
+        )
+        emit(
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tool_compress",
+                            "content": content,
+                        }
+                    ],
+                },
+            }
+        )
+        emit(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "压缩测试完成，收到 " + str(len(content)) + " 字符",
+                        }
+                    ],
+                },
+            }
+        )
+        emit(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "压缩测试完成，收到 " + str(len(content)) + " 字符",
+                "total_cost_usd": 0.001,
+                "num_turns": 1,
+                "duration_ms": 20,
+                "usage": {
+                    "input_tokens": max(1, len(content) // 4),
+                    "output_tokens": 5,
+                },
+            }
+        )
+        return 0
 
     if "慢" in prompt:
         emit(

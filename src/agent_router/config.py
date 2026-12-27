@@ -46,6 +46,11 @@ DEFAULTS: dict = {
         "code_map": True,      # K 代码地图
         "auto_model": False,   # 按任务自动挑模型
     },
+    # T15 省 token 引擎：总开关（默认开）与按任务关闭（tasks 里 task_id: false）
+    "compress": {
+        "enabled": True,
+        "tasks": {},
+    },
     "ui": {"language": "zh", "theme": "dark"},
     # 任务执行器：单个任务最长运行时间（秒），默认 30 分钟，超时整组终止
     "tasks": {

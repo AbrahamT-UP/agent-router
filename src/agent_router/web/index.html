@@ -144,6 +144,14 @@
             <span id="taskElapsed">用时 0 秒</span>
             <span id="taskTokens">Token 0</span>
           </div>
+          <div class="task-compress" id="taskCompress" hidden>
+            <span class="task-compress-text" id="taskCompressText">省 token：原始 0 字 → 压缩后 0 字，省 0%（共 0 次）</span>
+            <button type="button" class="task-btn" id="taskRawBtn">看原文</button>
+            <label class="compress-task-toggle">
+              <input type="checkbox" id="taskCompressToggle">
+              <span>本任务关闭压缩</span>
+            </label>
+          </div>
           <div class="task-actions" id="taskActions" hidden>
             <button type="button" class="task-btn danger" id="stopTaskBtn">停止</button>
             <button type="button" class="task-btn" id="retryTaskBtn">重试</button>
@@ -284,6 +292,20 @@
       </div>
       <div class="settings-scroll">
         <div class="settings-layout">
+          <div class="settings-card" id="compressPanel">
+            <div class="settings-head">
+              <span class="task-section-title">省 token</span>
+              <span class="settings-state is-on" id="compressState">已开启</span>
+            </div>
+            <p class="settings-hint">工具输出压短了再给模型看，原文随时能查。</p>
+            <label class="remote-check compress-toggle">
+              <input type="checkbox" id="compressEnabled" checked>
+              <span>总开关：开启省 token 压缩</span>
+            </label>
+            <div class="settings-subtitle">最近节省统计</div>
+            <div class="compress-stats" id="compressStats">还没有压缩记录</div>
+          </div>
+
           <div class="settings-card" id="mobilePanel">
             <div class="settings-head">
               <span class="task-section-title">手机</span>
@@ -551,6 +573,21 @@
   </nav>
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="modal-backdrop" id="rawModal" hidden>
+  <div class="raw-modal" role="dialog" aria-modal="true" aria-labelledby="rawTitle">
+    <div class="raw-head">
+      <span class="task-section-title" id="rawTitle">原文回查</span>
+      <button type="button" class="task-btn" id="rawCloseBtn">关闭</button>
+    </div>
+    <div class="raw-meta" id="rawMeta"></div>
+    <div class="raw-nav">
+      <button type="button" class="task-btn" id="rawPrevBtn">上一条</button>
+      <span class="raw-pos" id="rawPos"></span>
+      <button type="button" class="task-btn" id="rawNextBtn">下一条</button>
+    </div>
+    <pre class="raw-text" id="rawText"></pre>
+  </div>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>

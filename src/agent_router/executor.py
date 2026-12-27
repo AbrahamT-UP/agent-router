@@ -19,6 +19,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import compress
 from . import config as cfgmod
 from . import db, notifications, remote_hosts, runner, workspace
 
@@ -583,17 +584,26 @@ def _load_timeout(timeout) -> float:
     return DEFAULT_TIMEOUT_SECONDS
 
 
-def _task_env() -> dict | None:
-    """默认供应商填了 Key 就按它组装环境变量，否则沿用当前环境（官方登录态）。"""
+def _task_env(task_id: str = "", db_path=None) -> dict | None:
+    """默认供应商填了 Key 就按它组装环境变量，否则沿用当前环境（官方登录态）。
+
+    T15：压缩开启时把垫片目录前置到 PATH、把 SHELL 指到垫片，
+    CLI 的 shell 工具输出就会先压短再进模型上下文；垫片出问题不影响任务。
+    """
+    env: dict | None = None
     try:
         cfg = cfgmod.load_config()
         provider_id = cfg.get("provider", {}).get("default", "")
         info = cfg.get("provider", {}).get("providers", {}).get(provider_id)
         if isinstance(info, dict) and (info.get("api_key") or "").strip():
-            return runner.build_env(info)
+            env = runner.build_env(info)
     except Exception:
-        pass
-    return None
+        env = None
+    try:
+        base = env if env is not None else dict(os.environ)
+        return compress.build_shim_env(base, task_id=task_id, db_path=db_path)
+    except Exception:
+        return env
 
 
 def default_base_dir() -> str:
@@ -981,7 +991,7 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     res = runner.run_process(
                         argv,
                         cwd=actual_workdir,
-                        env=_task_env(),
+                        env=_task_env(task_id, db_path),
                         timeout=timeout_seconds,
                         on_line=on_line,
                         on_proc=on_proc,
@@ -1082,8 +1092,19 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     if parser.duration_ms:
                         duration_ms = parser.duration_ms
                 else:
-                    # 非 stream-json 的 CLI：整段输出当最终答复
+                    # 非 stream-json 的 CLI：整段输出当最终答复；
+                    # T15：输出很长时按任务日志规则压短（原文入库可回查）
                     answer = res.output.strip()
+                    try:
+                        answer, _, _ = compress.compress_and_store(
+                            db_path,
+                            answer,
+                            task_id=task_id,
+                            kind="auto",
+                            enabled_check=True,
+                        )
+                    except Exception:
+                        pass
 
         # T14b：远程命令跑完后把远端目录打包拉回，覆盖本地工作副本（供 T10 收集改动）
         if remote_host is not None and remote_uploaded and actual_workdir and remote_ran:

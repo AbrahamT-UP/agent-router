@@ -308,7 +308,9 @@ def build_commit_draft(task: dict, diff_info: dict, *, model_fn=None) -> tuple[s
         "diff 节选：\n" + (diff_text or "（无）")
     )
     try:
-        reply = coordinator._ask_model(prompt, model_fn)
+        reply = coordinator._ask_model(
+            prompt, model_fn, task_id=str(task.get("id") or ""), kind="long"
+        )
     except Exception:
         return local_commit_draft(task, diff_info), "local"
     cleaned = _clean_model_draft(reply)

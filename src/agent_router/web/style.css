@@ -1032,3 +1032,45 @@ button:focus-visible{outline-offset:1px}
   .remote-host-item{align-items:stretch}
   .remote-host-main{min-width:0}
 }
+
+/* T15 省 token 引擎 */
+.compress-stats{
+  border:1px solid #202725;border-radius:8px;background:#0f1312;
+  padding:8px;font-size:11px;color:#9fb3a8;line-height:1.65;overflow-wrap:anywhere;
+}
+.compress-stats-list{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:4px}
+.compress-stats-item{
+  font-size:10px;color:#7b8d84;display:flex;justify-content:space-between;gap:8px;
+  border-top:1px dashed #1d2421;padding-top:4px;
+}
+.compress-toggle{margin-top:2px}
+.task-compress{
+  margin-top:9px;padding:7px 8px;border:1px solid #202725;border-radius:8px;
+  background:#0f1312;display:flex;align-items:center;gap:7px;flex-wrap:wrap;
+}
+.task-compress-text{font-size:11px;color:#a9bbb1;line-height:1.5;flex:1;min-width:140px;overflow-wrap:anywhere}
+.compress-task-toggle{display:flex;align-items:center;gap:4px;font-size:10.5px;color:#8ca699}
+.task-compress .task-btn{height:24px;padding:0 8px;font-size:10.5px}
+.modal-backdrop{
+  position:fixed;inset:0;background:rgba(3,5,4,.72);z-index:50;
+  display:flex;align-items:center;justify-content:center;padding:16px;
+}
+.raw-modal{
+  width:min(860px,100%);max-height:86vh;display:flex;flex-direction:column;gap:8px;
+  border:1px solid var(--line-2);border-radius:12px;background:var(--panel);padding:12px;
+  box-shadow:0 18px 60px rgba(0,0,0,.5);
+}
+.raw-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.raw-head .task-section-title{margin:0}
+.raw-meta{font-size:11px;color:#8a9d93;overflow-wrap:anywhere;line-height:1.5}
+.raw-nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.raw-pos{font-family:var(--mono);font-size:11px;color:#9fb3a8}
+.raw-text{
+  margin:0;flex:1;min-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+  font-family:var(--mono);font-size:11px;line-height:1.6;color:#cbd9d1;
+  border:1px solid #202725;border-radius:8px;background:#0b0f0e;padding:9px;
+}
+@media (max-width:759px){
+  .raw-modal{max-height:92vh;padding:10px}
+  .raw-text{font-size:11.5px}
+}

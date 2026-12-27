@@ -82,6 +82,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
+from . import compress
 from . import config as cfgmod
 from . import coordinator, db, executor, git_hosts, mobile, notifications, remote_hosts, review
 
@@ -773,9 +774,32 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 steps = db.list_steps(conn, tid)
                 overview = _overview_tasks(conn)
                 current = next((t for t in overview if t.get("id") == tid), None)
+                cstats = db.compress_stats(conn, tid)
             finally:
                 conn.close()
+            if current is not None:
+                snap = compress.settings_snapshot(tid)
+                current["compress_stats"] = cstats
+                current["compress_enabled"] = snap["effective_enabled"]
+                current["compress_global_enabled"] = snap["global_enabled"]
+                current["compress_task_disabled"] = snap["task_disabled"]
             self._send_json({"task": current or {}, "steps": steps})
+            return
+
+        if path == "/api/compress/item":
+            self._compress_get_item()
+            return
+
+        if path == "/api/compress/items":
+            self._compress_items()
+            return
+
+        if path == "/api/compress/stats":
+            self._compress_stats()
+            return
+
+        if path == "/api/compress/setting":
+            self._compress_setting_get()
             return
 
         if path == "/api/mobile/status":
@@ -860,6 +884,11 @@ class UIRequestHandler(BaseHTTPRequestHandler):
 
         if method == "POST" and path == "/api/review/send":
             self._send_review_notes()
+            return
+
+        # ---------- T15 省 token 引擎 ----------
+        if method == "POST" and path == "/api/compress/setting":
+            self._compress_setting_post()
             return
 
         m = _MESSAGES_PATH_RE.match(path)
@@ -1298,6 +1327,126 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             on_finish=self._message_finalizer(assistant_mid),
         )
         self._send_json({"task": task_public(new_task)}, status=201)
+
+    # ---------- T15 省 token 引擎接口 ----------
+
+    def _compress_get_item(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        raw = ((query.get("id") or [""])[0] or "").strip()
+        if not raw:
+            self._api_error(400, "缺少 id 参数")
+            return
+        try:
+            item_id = int(raw)
+        except (TypeError, ValueError):
+            self._api_error(400, "id 必须是正整数")
+            return
+        if item_id <= 0:
+            self._api_error(400, "id 必须是正整数")
+            return
+        conn = self._connect()
+        try:
+            item = db.get_compress_item(conn, item_id)
+        finally:
+            conn.close()
+        if not item:
+            self._api_error(404, "压缩记录不存在")
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "item": item,
+                "id": item["id"],
+                "task_id": item["task_id"],
+                "kind": item["kind"],
+                "original": item["original"],
+                "compressed": item["compressed"],
+                "orig_chars": item["orig_chars"],
+                "comp_chars": item["comp_chars"],
+                "truncated": item["truncated"],
+                "created_at": item["created_at"],
+            }
+        )
+
+    def _compress_items(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        task_id = ((query.get("task_id") or [""])[0] or "").strip()
+        try:
+            limit = int((query.get("limit") or ["50"])[0])
+            offset = int((query.get("offset") or ["0"])[0])
+        except (TypeError, ValueError):
+            self._api_error(400, "limit/offset 必须是整数")
+            return
+        if len(task_id) > 128 or "\x00" in task_id:
+            self._api_error(400, "task_id 不合法")
+            return
+        conn = self._connect()
+        try:
+            items = db.list_compress_items(
+                conn, task_id=task_id or None, limit=limit, offset=offset
+            )
+            stats = db.compress_stats(conn, task_id or None)
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "items": items, "stats": stats})
+
+    def _compress_stats(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        task_id = ((query.get("task_id") or [""])[0] or "").strip()
+        if len(task_id) > 128 or "\x00" in task_id:
+            self._api_error(400, "task_id 不合法")
+            return
+        conn = self._connect()
+        try:
+            stats = db.compress_stats(conn, task_id or None)
+            recent = db.list_compress_items(conn, task_id=task_id or None, limit=10)
+        finally:
+            conn.close()
+        payload = {"ok": True, "stats": stats, "recent": recent}
+        payload.update(stats)
+        self._send_json(payload)
+
+    def _compress_setting_get(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        task_id = ((query.get("task_id") or [""])[0] or "").strip()
+        if len(task_id) > 128 or "\x00" in task_id:
+            self._api_error(400, "task_id 不合法")
+            return
+        snap = compress.get_setting(task_id)
+        payload = {"ok": True, "task_id": task_id}
+        payload.update(snap)
+        self._send_json(payload)
+
+    def _compress_setting_post(self) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=False)
+        if data is None:
+            return
+        if "task_id" in data and data.get("task_id") not in (None, ""):
+            raw_tid = data.get("task_id")
+            if not isinstance(raw_tid, str):
+                self._api_error(400, "task_id 必须是字符串")
+                return
+            tid = raw_tid.strip()
+            if not tid or len(tid) > 128 or "\x00" in tid:
+                self._api_error(400, "task_id 不合法")
+                return
+        else:
+            tid = ""
+        if "enabled" not in data:
+            self._api_error(400, "缺少 enabled 参数")
+            return
+        enabled = data.get("enabled")
+        if not isinstance(enabled, bool):
+            self._api_error(400, "enabled 必须是 true 或 false")
+            return
+        try:
+            snap = compress.set_setting(enabled, task_id=tid or None)
+        except Exception as exc:
+            self._api_error(400, f"保存压缩开关失败：{exc}")
+            return
+        payload = {"ok": True, "task_id": tid}
+        payload.update(snap)
+        self._send_json(payload)
 
     # ---------- T10 diff 审查接口 ----------
 
