@@ -301,7 +301,10 @@ class ParallelTest(unittest.TestCase):
             [git, "-C", str(repo), "worktree", "list", "--porcelain"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
         ).stdout
-        self.assertIn(str(workdir), listed)
+        # git 打出来的路径在 Windows 上是正斜杠、在 mac 上 /var 会变 /private/var，两侧统一取真实路径再比
+        listed_norm = {os.path.normcase(os.path.realpath(ln[9:].strip()))
+                       for ln in listed.splitlines() if ln.startswith("worktree ")}
+        self.assertIn(os.path.normcase(os.path.realpath(str(workdir))), listed_norm)
 
     def test_non_git_repo_uses_copy_and_ignores_node_modules(self):
         os.environ["AGENT_ROUTER_MAX_WORKERS"] = "3"
