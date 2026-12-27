@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import sys
 import unicodedata
 
 from . import __version__
-from . import autostart, clis, lifecycle
+from . import autostart, clis, lifecycle, providers
 from .config import ConfigError, config_path, get_value, load_config, save_config, set_value
 from .lifecycle import AlreadyRunningError, DaemonRuntime, LifecycleError
 
@@ -212,6 +213,109 @@ def _cmd_cli(args) -> int:
     return 2
 
 
+def _cmd_provider(args) -> int:
+    action = args.action or "list"
+
+    if action == "list":
+        cfg = load_config()
+        rows = providers.provider_rows(cfg)
+        table_rows = []
+        for row in rows:
+            if row["is_default"]:
+                status = "默认"
+            elif row["configured"]:
+                status = "已添加"
+            else:
+                status = "未添加"
+            table_rows.append(
+                [
+                    row["id"],
+                    row["name"],
+                    row["protocol_text"],
+                    status,
+                    row["key_masked"],
+                    row["model"],
+                    row["console_url"],
+                ]
+            )
+        _print_table(
+            ["编号", "名字", "协议", "状态", "Key", "默认模型", "控制台"],
+            table_rows,
+        )
+        if rows:
+            print(
+                "\n添加：agent-router provider add <编号>；"
+                "填 Key：agent-router provider set-key <编号>；"
+                "测连接：agent-router provider test <编号>"
+            )
+        return 0
+
+    target = (args.target or "").strip()
+    if not target:
+        print(
+            "用法：agent-router provider add|set-key|use|test <供应商编号>",
+            file=sys.stderr,
+        )
+        return 2
+
+    if action == "add":
+        cfg, preset, created = providers.add_provider(target)
+        if created:
+            print(
+                f"已添加供应商：{preset.name}（{preset.id}），"
+                f"协议：{providers.protocol_text(preset.protocol)}，"
+                f"默认模型：{preset.default_model}"
+            )
+            print(f"接口地址：{preset.base_url}")
+            print(f"控制台：{preset.console_url}")
+            print(f"下一步：agent-router provider set-key {preset.id}")
+        else:
+            entry = cfg["provider"]["providers"][preset.id]
+            print(
+                f"供应商已存在：{preset.name}（{preset.id}），"
+                f"默认模型：{entry.get('model') or preset.default_model}（未改动配置）"
+            )
+        return 0
+
+    if action == "set-key":
+        cfg = load_config()
+        # 先确认供应商已添加，再提示输入，免得白输一遍 Key
+        pid, _entry = providers.require_configured(cfg, target)
+        name = providers.provider_display_name(pid, cfg)
+        try:
+            key = getpass.getpass(
+                f"请输入 {name}（{pid}）的 API Key（输入不回显，直接回车取消）："
+            )
+        except (KeyboardInterrupt, EOFError):
+            print("\n已取消", file=sys.stderr)
+            return 1
+        masked = providers.set_provider_key(pid, key, cfg)
+        print(f"已保存 {name}（{pid}）的 API Key：{masked}")
+        return 0
+
+    if action == "use":
+        cfg, entry = providers.use_provider(target, model=args.extra)
+        pid = providers.canonical_provider_id(target)
+        name = providers.provider_display_name(pid, cfg)
+        print(
+            f"默认供应商已切换为：{name}（{pid}），"
+            f"默认模型：{entry.get('model')}"
+        )
+        return 0
+
+    if action == "test":
+        result = providers.test_provider(target)
+        print(result.message)
+        return 0 if result.ok else 1
+
+    print(
+        "用法：agent-router provider list | add <id> | set-key <id> | "
+        "use <id> [模型] | test <id>",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-router", description="agent router 工作台")
     parser.add_argument("--version", action="version", version=f"agent router {__version__}")
@@ -241,6 +345,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     cli_p.add_argument("target", nargs="?", help="install 的目标：node 或 CLI id（claude/qwen/opencode/codex）")
 
+    prov_p = sub.add_parser("provider", help="供应商管理：预设、Key、默认供应商、测连接")
+    prov_p.add_argument(
+        "action",
+        choices=["list", "add", "set-key", "use", "test"],
+        nargs="?",
+        default="list",
+        help="list 列表 / add 添加预设 / set-key 填 Key / use 切默认 / test 测连接",
+    )
+    prov_p.add_argument("target", nargs="?", help="供应商编号（如 deepseek/kimi/qwen）")
+    prov_p.add_argument("extra", nargs="?", help="可选：use <id> <模型> 时同时改默认模型")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "config":
@@ -257,7 +372,15 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_uninstall(args)
         if args.command == "cli":
             return _cmd_cli(args)
-    except (ConfigError, LifecycleError, autostart.AutostartError, clis.CliError) as exc:
+        if args.command == "provider":
+            return _cmd_provider(args)
+    except (
+        ConfigError,
+        LifecycleError,
+        autostart.AutostartError,
+        clis.CliError,
+        providers.ProviderError,
+    ) as exc:
         print(f"出错：{exc}", file=sys.stderr)
         return 1
     parser.print_help()

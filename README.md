@@ -2,7 +2,7 @@
 
 面向国内所有人（懂不懂代码都能用）的免费开源多 AI 干活工作台：Windows 优先、全中文、默认接国内模型。
 
-> 状态：开发中（已做到 T12 CLI 管理）。功能按 `~/.hermes/plans/agent_router_任务与计划.md` 22 项推进。
+> 状态：开发中（已做到 T13 供应商管理）。功能按 `~/.hermes/plans/agent_router_任务与计划.md` 22 项推进。
 
 ## 它是什么
 
@@ -28,6 +28,7 @@ agent-router/
 │   ├── logs.py          中文日志（数据目录 logs/，按大小滚动）
 │   ├── autostart.py     开机自启（macOS LaunchAgent / Windows 启动文件夹）
 │   ├── clis.py          CLI 注册表、检测 Node/CLI、显式安装（T12）
+│   ├── providers.py     供应商预设、密钥单独存放、测连接（T13）
 │   └── tray.py          托盘接口预留（T20 pywebview 壳实现）
 ├── tests/               unittest 测试
 ├── pyproject.toml       项目元数据（纯标准库，无第三方依赖）
@@ -60,9 +61,17 @@ python3 -m agent_router cli list             # 内置 CLI 清单（有没有/版
 python3 -m agent_router cli check            # 检测 Node 和四个 CLI，给中文提示
 python3 -m agent_router cli install node     # 显式安装 Node（Windows winget / macOS brew）
 python3 -m agent_router cli install claude   # 显式安装某个 CLI（npm install -g）
+
+python3 -m agent_router provider list        # 看内置供应商预设、Key 打码、当前默认
+python3 -m agent_router provider add kimi    # 添加一个供应商预设
+python3 -m agent_router provider set-key kimi  # 填 API Key（输入不回显）
+python3 -m agent_router provider use kimi    # 切换默认供应商（可再跟一个模型名）
+python3 -m agent_router provider test kimi   # 测连接（10 秒超时，中文结果）
 ```
 
 `cli list/check` 只做检测，不会自动安装；装 Node/CLI 只在你手动执行 `cli install`（或以后界面上的按钮）时才会跑，输出写进中文日志。CLI 注册表字段可以在数据目录的 `clis.json` 里覆盖。
+
+供应商预设包括 DeepSeek、Kimi、通义千问（DashScope）、智谱 GLM、硅基流动、火山方舟（豆包）、MiniMax、OpenAI、Anthropic、腾讯混元。API Key 单独存在数据目录的 `keys.json`（POSIX 权限 0600，与 `config.json` 分开），日志和命令行只显示前 4 后 4 打码；加密接口已预留（标准库没有 AES，后续接系统钥匙串或 AES-GCM）。
 
 运行时的锁和状态在数据目录的 `runtime/` 下，中文日志在数据目录的 `logs/agent-router.log`（默认 5MB 滚动、保留 3 份）。
 
