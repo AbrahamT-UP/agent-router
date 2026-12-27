@@ -1,0 +1,390 @@
+"""SQLite 数据层：任务、消息、用量、原文回查、地图缓存。
+
+- 数据库文件默认在 配置目录/agent-router.db（可用环境变量 AGENT_ROUTER_HOME 改）
+- 建表走版本迁移（PRAGMA user_version），旧库升级不丢数据
+- 只用标准库 sqlite3
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+
+from . import config as cfgmod
+
+TASK_STATUSES = ("queued", "running", "needs_input", "done", "failed", "cancelled", "interrupted")
+
+MIGRATIONS: list[tuple[int, str]] = [
+    (
+        1,
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            id          TEXT PRIMARY KEY,
+            title       TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL,
+            updated_at  INTEGER NOT NULL,
+            deleted_at  INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id          TEXT PRIMARY KEY,
+            session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            role        TEXT NOT NULL,
+            content     TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL,
+            tokens_in   INTEGER NOT NULL DEFAULT 0,
+            tokens_out  INTEGER NOT NULL DEFAULT 0,
+            meta        TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            id          TEXT PRIMARY KEY,
+            session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+            title       TEXT NOT NULL DEFAULT '',
+            prompt      TEXT NOT NULL DEFAULT '',
+            status      TEXT NOT NULL DEFAULT 'queued',
+            workdir     TEXT NOT NULL DEFAULT '',
+            branch      TEXT NOT NULL DEFAULT '',
+            cli         TEXT NOT NULL DEFAULT '',
+            model       TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL,
+            started_at  INTEGER,
+            finished_at INTEGER,
+            error       TEXT NOT NULL DEFAULT '',
+            meta        TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+
+        CREATE TABLE IF NOT EXISTS task_events (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            ts          INTEGER NOT NULL,
+            kind        TEXT NOT NULL,
+            data        TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, id);
+
+        CREATE TABLE IF NOT EXISTS usage (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id       TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+            ts            INTEGER NOT NULL,
+            model         TEXT NOT NULL DEFAULT '',
+            tokens_in     INTEGER NOT NULL DEFAULT 0,
+            tokens_out    INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_fen      REAL NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_usage_task ON usage(task_id);
+
+        CREATE TABLE IF NOT EXISTS blobs (
+            handle      TEXT PRIMARY KEY,
+            task_id     TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+            created_at  INTEGER NOT NULL,
+            label       TEXT NOT NULL DEFAULT '',
+            orig_bytes  INTEGER NOT NULL DEFAULT 0,
+            comp_bytes  INTEGER NOT NULL DEFAULT 0,
+            orig_tokens INTEGER NOT NULL DEFAULT 0,
+            comp_tokens INTEGER NOT NULL DEFAULT 0,
+            content     TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS code_maps (
+            project     TEXT PRIMARY KEY,
+            built_at    INTEGER NOT NULL,
+            file_hash   TEXT NOT NULL DEFAULT '',
+            graph_json  TEXT NOT NULL DEFAULT '{}'
+        );
+        """,
+    ),
+]
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def new_id(prefix: str = "") -> str:
+    return prefix + uuid.uuid4().hex[:12]
+
+
+def default_db_path() -> Path:
+    return cfgmod.app_dir() / "agent-router.db"
+
+
+def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    """打开数据库（不存在就建），每连接统一设置。"""
+    p = Path(db_path) if db_path else default_db_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(p), timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    init_db(conn)
+    return conn
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    """把库升到最新版本（可重复调用）。"""
+    cur = schema_version(conn)
+    for ver, sql in MIGRATIONS:
+        if ver > cur:
+            with conn:
+                conn.executescript(sql)
+                conn.execute(f"PRAGMA user_version = {ver}")
+            cur = ver
+
+
+# ---------- 会话与消息 ----------
+
+def create_session(conn: sqlite3.Connection, title: str = "") -> str:
+    sid = new_id("s_")
+    ts = now_ms()
+    with conn:
+        conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at) VALUES(?,?,?,?)",
+            (sid, title, ts, ts),
+        )
+    return sid
+
+
+def rename_session(conn: sqlite3.Connection, session_id: str, title: str) -> None:
+    with conn:
+        conn.execute(
+            "UPDATE sessions SET title=?, updated_at=? WHERE id=? AND deleted_at IS NULL",
+            (title, now_ms(), session_id),
+        )
+
+
+def delete_session(conn: sqlite3.Connection, session_id: str) -> None:
+    with conn:
+        conn.execute("UPDATE sessions SET deleted_at=? WHERE id=?", (now_ms(), session_id))
+
+
+def list_sessions(conn: sqlite3.Connection, include_deleted: bool = False) -> list[dict]:
+    sql = "SELECT id, title, created_at, updated_at FROM sessions"
+    if not include_deleted:
+        sql += " WHERE deleted_at IS NULL"
+    sql += " ORDER BY updated_at DESC"
+    return [dict(r) for r in conn.execute(sql)]
+
+
+def add_message(
+    conn: sqlite3.Connection,
+    session_id: str,
+    role: str,
+    content: str,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    meta: dict | None = None,
+) -> str:
+    mid = new_id("m_")
+    ts = now_ms()
+    with conn:
+        conn.execute(
+            "INSERT INTO messages(id, session_id, role, content, created_at, tokens_in, tokens_out, meta)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (mid, session_id, role, content, ts, tokens_in, tokens_out, json.dumps(meta or {}, ensure_ascii=False)),
+        )
+        conn.execute("UPDATE sessions SET updated_at=? WHERE id=?", (ts, session_id))
+    return mid
+
+
+def list_messages(conn: sqlite3.Connection, session_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, role, content, created_at, tokens_in, tokens_out, meta FROM messages"
+        " WHERE session_id=? ORDER BY created_at, rowid",
+        (session_id,),
+    )
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["meta"] = json.loads(d["meta"] or "{}")
+        out.append(d)
+    return out
+
+
+# ---------- 任务 ----------
+
+def create_task(
+    conn: sqlite3.Connection,
+    prompt: str,
+    title: str = "",
+    session_id: str | None = None,
+    workdir: str = "",
+    cli: str = "",
+    model: str = "",
+    branch: str = "",
+    meta: dict | None = None,
+) -> str:
+    tid = new_id("t_")
+    ts = now_ms()
+    with conn:
+        conn.execute(
+            "INSERT INTO tasks(id, session_id, title, prompt, status, workdir, branch, cli, model, created_at, meta)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                tid, session_id, title, prompt, "queued", workdir, branch, cli, model,
+                ts, json.dumps(meta or {}, ensure_ascii=False),
+            ),
+        )
+    return tid
+
+
+def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
+    """改任务字段；只允许已知列，状态必须是允许的几种。"""
+    allowed = {
+        "title", "status", "workdir", "branch", "cli", "model",
+        "started_at", "finished_at", "error", "meta", "session_id",
+    }
+    bad = set(fields) - allowed
+    if bad:
+        raise ValueError(f"任务没有这些字段：{', '.join(sorted(bad))}")
+    if "status" in fields and fields["status"] not in TASK_STATUSES:
+        raise ValueError(f"状态不对：{fields['status']}")
+    if "meta" in fields and not isinstance(fields["meta"], str):
+        fields["meta"] = json.dumps(fields["meta"], ensure_ascii=False)
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with conn:
+        conn.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
+
+
+def get_task(conn: sqlite3.Connection, task_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    d["meta"] = json.loads(d["meta"] or "{}")
+    return d
+
+
+def list_tasks(conn: sqlite3.Connection, session_id: str | None = None, status: str | None = None) -> list[dict]:
+    sql = "SELECT * FROM tasks"
+    where, args = [], []
+    if session_id:
+        where.append("session_id=?")
+        args.append(session_id)
+    if status:
+        where.append("status=?")
+        args.append(status)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC"
+    out = []
+    for r in conn.execute(sql, args):
+        d = dict(r)
+        d["meta"] = json.loads(d["meta"] or "{}")
+        out.append(d)
+    return out
+
+
+def add_task_event(conn: sqlite3.Connection, task_id: str, kind: str, data: dict | None = None) -> int:
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO task_events(task_id, ts, kind, data) VALUES(?,?,?,?)",
+            (task_id, now_ms(), kind, json.dumps(data or {}, ensure_ascii=False)),
+        )
+    return cur.lastrowid
+
+
+def list_task_events(conn: sqlite3.Connection, task_id: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, ts, kind, data FROM task_events WHERE task_id=? ORDER BY id", (task_id,)
+    )
+    return [{**dict(r), "data": json.loads(r["data"] or "{}")} for r in rows]
+
+
+# ---------- 用量 ----------
+
+def add_usage(
+    conn: sqlite3.Connection,
+    task_id: str | None,
+    model: str = "",
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    cached_tokens: int = 0,
+    cost_fen: float = 0,
+) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO usage(task_id, ts, model, tokens_in, tokens_out, cached_tokens, cost_fen)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (task_id, now_ms(), model, tokens_in, tokens_out, cached_tokens, cost_fen),
+        )
+
+
+def usage_summary(conn: sqlite3.Connection, task_id: str | None = None) -> dict:
+    sql = "SELECT COALESCE(SUM(tokens_in),0) ti, COALESCE(SUM(tokens_out),0) to_, COALESCE(SUM(cached_tokens),0) ct, COALESCE(SUM(cost_fen),0) cf FROM usage"
+    args: tuple = ()
+    if task_id:
+        sql += " WHERE task_id=?"
+        args = (task_id,)
+    r = conn.execute(sql, args).fetchone()
+    return {"tokens_in": r["ti"], "tokens_out": r["to_"], "cached_tokens": r["ct"], "cost_fen": r["cf"]}
+
+
+# ---------- 原文回查（J 省 token 引擎用） ----------
+
+def save_blob(
+    conn: sqlite3.Connection,
+    content: str,
+    label: str = "",
+    task_id: str | None = None,
+    orig_tokens: int = 0,
+    comp_tokens: int = 0,
+    comp_bytes: int = 0,
+) -> str:
+    handle = new_id("ccr_")
+    with conn:
+        conn.execute(
+            "INSERT INTO blobs(handle, task_id, created_at, label, orig_bytes, comp_bytes, orig_tokens, comp_tokens, content)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (handle, task_id, now_ms(), label, len(content.encode("utf-8")), comp_bytes,
+             orig_tokens, comp_tokens, content),
+        )
+    return handle
+
+
+def get_blob(conn: sqlite3.Connection, handle: str) -> str | None:
+    r = conn.execute("SELECT content FROM blobs WHERE handle=?", (handle,)).fetchone()
+    return r["content"] if r else None
+
+
+def blob_stats(conn: sqlite3.Connection, task_id: str | None = None) -> dict:
+    sql = "SELECT COUNT(*) n, COALESCE(SUM(orig_tokens),0) ot, COALESCE(SUM(comp_tokens),0) ct FROM blobs"
+    args: tuple = ()
+    if task_id:
+        sql += " WHERE task_id=?"
+        args = (task_id,)
+    r = conn.execute(sql, args).fetchone()
+    return {"blobs": r["n"], "orig_tokens": r["ot"], "comp_tokens": r["ct"]}
+
+
+# ---------- 代码地图缓存（K 用） ----------
+
+def save_code_map(conn: sqlite3.Connection, project: str, file_hash: str, graph: dict) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO code_maps(project, built_at, file_hash, graph_json) VALUES(?,?,?,?)"
+            " ON CONFLICT(project) DO UPDATE SET built_at=excluded.built_at, file_hash=excluded.file_hash, graph_json=excluded.graph_json",
+            (project, now_ms(), file_hash, json.dumps(graph, ensure_ascii=False)),
+        )
+
+
+def get_code_map(conn: sqlite3.Connection, project: str) -> dict | None:
+    r = conn.execute("SELECT * FROM code_maps WHERE project=?", (project,)).fetchone()
+    if not r:
+        return None
+    d = dict(r)
+    d["graph"] = json.loads(d.pop("graph_json") or "{}")
+    return d
