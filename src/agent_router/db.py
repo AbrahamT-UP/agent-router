@@ -17,8 +17,8 @@ from pathlib import Path
 
 from . import config as cfgmod
 
-# 同一进程里多条连接同时升级数据库时，只让一条先跑
-_INIT_LOCK = threading.Lock()
+# 同一进程里多条连接同时升级数据库时，只让一条先跑（可重入：connect() 里套着 init_db()）
+_INIT_LOCK = threading.RLock()
 
 TASK_STATUSES = (
     "queued", "running", "needs_input", "waiting_confirm", "done", "failed",
@@ -409,8 +409,14 @@ def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(p), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    init_db(conn)
+    # 设 WAL 也要拿写锁：别的线程正在升级库时这里会立刻报「database is locked」，
+    # 所以跟升级放在同一把锁里，并且设不上也不致命（库已经是最新态时 WAL 早设过了）。
+    with _INIT_LOCK:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.OperationalError:
+            pass
+        init_db(conn)
     return conn
 
 
