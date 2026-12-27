@@ -29,6 +29,8 @@ agent-router/
 │   ├── autostart.py     开机自启（macOS LaunchAgent / Windows 启动文件夹）
 │   ├── clis.py          CLI 注册表、检测 Node/CLI、显式安装（T12）
 │   ├── providers.py     供应商预设、密钥单独存放、测连接（T13）
+│   ├── web.py           网页界面服务（标准库 ThreadingHTTPServer，T5）
+│   ├── web/             公开版界面：index.html / style.css / app.js
 │   └── tray.py          托盘接口预留（T20 pywebview 壳实现）
 ├── tests/               unittest 测试
 ├── pyproject.toml       项目元数据（纯标准库，无第三方依赖）
@@ -52,6 +54,8 @@ python3 -m agent_router config get server.port
 python3 -m agent_router config set server.port 9000   # 改一项，立即存盘
 
 python3 -m agent_router start                # 前台启动（单实例；端口被占自动后移）
+python3 -m agent_router ui                   # 前台启动网页界面（默认 server.host/server.port）
+python3 -m agent_router ui --port 9001       # 临时指定端口
 python3 -m agent_router status               # 看是否在运行和实际端口
 python3 -m agent_router stop                 # 优雅停止（SIGTERM 清理子进程）
 python3 -m agent_router install              # 安装开机自启（加 --dry-run 只看位置）

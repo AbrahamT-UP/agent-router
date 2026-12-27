@@ -9,7 +9,7 @@ import sys
 import unicodedata
 
 from . import __version__
-from . import autostart, clis, lifecycle, providers
+from . import autostart, clis, lifecycle, providers, web
 from .config import ConfigError, config_path, get_value, load_config, save_config, set_value
 from .lifecycle import AlreadyRunningError, DaemonRuntime, LifecycleError
 
@@ -316,6 +316,39 @@ def _cmd_provider(args) -> int:
     return 2
 
 
+def _cmd_ui(args) -> int:
+    cfg = load_config()
+    server_cfg = cfg.get("server", {}) or {}
+    host = str(server_cfg.get("host", "127.0.0.1"))
+    port = args.port if args.port is not None else int(server_cfg.get("port", 8790))
+    if not (0 <= port <= 65535):
+        print(f"出错：端口不对：{port}（应该在 0~65535 之间）", file=sys.stderr)
+        return 2
+
+    try:
+        server = web.create_server(host=host, port=port)
+    except OSError as exc:
+        print(
+            f"出错：界面服务启动失败（{host}:{port}）：{exc}。可以用 --port 换一个端口。",
+            file=sys.stderr,
+        )
+        return 1
+
+    actual_port = server.server_address[1]
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    if ":" in display_host and not display_host.startswith("["):
+        display_host = f"[{display_host}]"
+    print(f"agent router 界面已启动：http://{display_host}:{actual_port}/", flush=True)
+    print("按 Ctrl+C 停止。", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        print("\n界面服务已停止", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-router", description="agent router 工作台")
     parser.add_argument("--version", action="version", version=f"agent router {__version__}")
@@ -356,6 +389,9 @@ def main(argv: list[str] | None = None) -> int:
     prov_p.add_argument("target", nargs="?", help="供应商编号（如 deepseek/kimi/qwen）")
     prov_p.add_argument("extra", nargs="?", help="可选：use <id> <模型> 时同时改默认模型")
 
+    ui_p = sub.add_parser("ui", help="前台启动网页界面（默认用配置里的 server.host/server.port）")
+    ui_p.add_argument("--port", type=int, default=None, help="临时指定端口（方便测试）")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "config":
@@ -374,6 +410,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_cli(args)
         if args.command == "provider":
             return _cmd_provider(args)
+        if args.command == "ui":
+            return _cmd_ui(args)
     except (
         ConfigError,
         LifecycleError,

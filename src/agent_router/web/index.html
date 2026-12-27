@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>agent router 工作台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 4.5h10M3 8h6.5M3 11.5h10"/>
+          <path d="m11.5 6.5 2 2-2 2"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <span class="brand-label">AGENT ROUTER</span>
+        <h1 class="brand-name">多 AI 干活工作台</h1>
+      </div>
+    </div>
+    <div class="top-right">
+      <span class="status-chip" id="serviceChip">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="serviceText">本地服务</span>
+      </span>
+      <span class="version" id="versionText">v0.1.0</span>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace" data-view="chat">
+    <!-- 左栏：会话列表 -->
+    <aside class="panel left-panel" id="panel-sessions" aria-label="会话列表">
+      <div class="pane-head">
+        <div class="pane-title">
+          <span>会话</span>
+          <span class="pane-count" id="sessionCount">2</span>
+          <button type="button" class="new-btn" id="newSessionBtn">＋ 新建</button>
+        </div>
+        <label class="search">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
+            <circle cx="7" cy="7" r="4.1"/>
+            <path d="m10.2 10.2 3 3"/>
+          </svg>
+          <input id="searchInput" type="search" placeholder="搜索会话" aria-label="搜索会话" autocomplete="off">
+        </label>
+      </div>
+      <ul class="conv-list" id="sessionList">
+        <li class="conv-item active" data-id="s1">
+          <button type="button" class="conv-select" data-action="select">
+            <span class="conv-line">
+              <span class="conv-title">欢迎使用工作台</span>
+              <span class="conv-time">刚刚</span>
+            </span>
+            <span class="conv-sum">三栏布局与基本操作说明</span>
+          </button>
+          <div class="conv-acts">
+            <button type="button" class="conv-act" data-action="rename">改名</button>
+            <button type="button" class="conv-act danger" data-action="delete">删除</button>
+          </div>
+        </li>
+        <li class="conv-item" data-id="s2">
+          <button type="button" class="conv-select" data-action="select">
+            <span class="conv-line">
+              <span class="conv-title">今天的任务</span>
+              <span class="conv-time">10:24</span>
+            </span>
+            <span class="conv-sum">整理待办事项与进度</span>
+          </button>
+          <div class="conv-acts">
+            <button type="button" class="conv-act" data-action="rename">改名</button>
+            <button type="button" class="conv-act danger" data-action="delete">删除</button>
+          </div>
+        </li>
+      </ul>
+    </aside>
+
+    <!-- 中栏：聊天区 -->
+    <section class="panel center-panel" id="panel-chat" aria-label="聊天">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title" id="chatTitle">欢迎使用工作台</div>
+          <div class="lane-sub" id="chatSub">本地演示会话</div>
+        </div>
+        <div class="lane-side">
+          <span class="lane-chip">本地</span>
+        </div>
+      </div>
+      <div class="feed-scroll" id="feedScroll">
+        <div class="feed" id="messageFeed">
+          <div class="date-divider">今天</div>
+          <div class="msg agent">
+            <div class="msg-meta"><span class="who">助手</span><span class="time">刚刚</span></div>
+            <div class="msg-body"><div class="msg-text">你好，欢迎使用 agent router 工作台。左侧管理会话，中间聊天，右侧查看任务进度。</div></div>
+          </div>
+          <div class="msg owner">
+            <div class="msg-meta"><span class="who">我</span><span class="time">刚刚</span></div>
+            <div class="msg-body"><div class="msg-text">你好，我想整理一下今天的任务。</div></div>
+          </div>
+          <div class="msg agent">
+            <div class="msg-meta"><span class="who">助手</span><span class="time">刚刚</span></div>
+            <div class="msg-body"><div class="msg-text">收到。当前是界面演示版，后续版本会接入真实模型，并在这里返回结果。</div></div>
+          </div>
+        </div>
+      </div>
+      <form class="composer" id="composer">
+        <div class="composer-toolbar">
+          <div class="tool-left">
+            <button type="button" class="tool-btn" id="attachBtn" title="添加附件（占位）">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 10.6V2.4M8 2.4 5.1 5.3M8 2.4l2.9 2.9"/>
+                <path d="M2.7 10.2v2.4a1 1 0 0 0 1 1h8.6a1 1 0 0 0 1-1v-2.4"/>
+              </svg>
+              <span>附件</span>
+            </button>
+          </div>
+          <div class="tool-right">
+            <span class="hint-text">Enter 发送 · Shift+Enter 换行</span>
+          </div>
+        </div>
+        <div class="input-card">
+          <textarea id="messageInput" rows="1" placeholder="输入消息…" aria-label="输入消息"></textarea>
+          <button type="submit" class="send-btn" id="sendBtn">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.1 7.4 13.5 2.3 9.7 13.8 7.2 9.9Z"/>
+              <path d="m7.2 9.9 3-3.4"/>
+            </svg>
+            <span>发送</span>
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 右栏：任务面板 -->
+    <aside class="panel right-panel" id="panel-task" aria-label="任务面板">
+      <div class="pane-head">
+        <div class="pane-title">
+          <span>任务面板</span>
+          <span class="pane-count" id="taskCount">占位</span>
+        </div>
+      </div>
+      <div class="task-body">
+        <div class="task-card">
+          <div class="task-status-row">
+            <span class="task-dot" id="taskDot" aria-hidden="true"></span>
+            <span id="taskStatus">当前任务：暂无进行中的任务</span>
+          </div>
+          <p class="task-desc" id="taskDesc">在聊天区发送消息后，这里会显示任务状态和步骤进度。</p>
+        </div>
+        <div class="task-section-title">步骤条</div>
+        <ol class="steps" id="stepList">
+          <li class="step is-active">
+            <span class="step-num">1</span>
+            <div><b>理解需求</b><small>等待开始</small></div>
+          </li>
+          <li class="step">
+            <span class="step-num">2</span>
+            <div><b>拆解计划</b><small>占位</small></div>
+          </li>
+          <li class="step">
+            <span class="step-num">3</span>
+            <div><b>执行任务</b><small>占位</small></div>
+          </li>
+          <li class="step">
+            <span class="step-num">4</span>
+            <div><b>检查结果</b><small>占位</small></div>
+          </li>
+        </ol>
+        <div class="task-placeholder">更多任务能力将在后续版本接入。</div>
+      </div>
+    </aside>
+  </main>
+
+  <nav class="tabbar" id="tabbar" aria-label="视图切换">
+    <button type="button" class="tab-btn" data-view="sessions" aria-pressed="false">会话</button>
+    <button type="button" class="tab-btn is-active" data-view="chat" aria-pressed="true">聊天</button>
+    <button type="button" class="tab-btn" data-view="task" aria-pressed="false">任务</button>
+  </nav>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>
