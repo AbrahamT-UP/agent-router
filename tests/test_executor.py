@@ -64,6 +64,10 @@ class FakeCliMixin:
             os.environ.pop("AGENT_ROUTER_HOME", None)
         else:
             os.environ["AGENT_ROUTER_HOME"] = self._old_home
+        # Windows 上没被回收的 sqlite 连接会锁住 test.db，删目录就报「另一个程序正在使用此文件」
+        import gc
+
+        gc.collect()
         self.tmp.cleanup()
 
 

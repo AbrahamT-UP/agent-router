@@ -461,8 +461,17 @@ class VoiceReplyFlowTest(VoiceHomeMixin, unittest.TestCase):
             time.sleep(0.05)
         else:
             self.fail("任务超时未结束")
-        status, msgs = self.api("GET", f"/api/sessions/{sid}/messages")
-        assistant = [m for m in msgs["messages"] if m["role"] == "assistant"][-1]
+        deadline = time.monotonic() + 6
+        assistant = None
+        while True:
+            status, msgs = self.api("GET", f"/api/sessions/{sid}/messages")
+            assistant = [m for m in msgs["messages"] if m["role"] == "assistant"][-1]
+            content = assistant.get("content") or ""
+            if content and not content.startswith("（任务进行中"):
+                break
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
         return {"task": detail["task"], "assistant": assistant}
 
     def test_normal_reply_meta_and_content_unchanged(self):
