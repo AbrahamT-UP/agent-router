@@ -195,6 +195,11 @@
 
   // T15 省 token 引擎
   var compressStateEl = document.getElementById("compressState");
+  // T29 设置页「智能体与模型」
+  var agentCliState = document.getElementById("agentCliState");
+  var agentCliRefreshBtn = document.getElementById("agentCliRefreshBtn");
+  var agentCliList = document.getElementById("agentCliList");
+  var agentProviderList = document.getElementById("agentProviderList");
   var compressEnabled = document.getElementById("compressEnabled");
   var compressStats = document.getElementById("compressStats");
   var taskCompress = document.getElementById("taskCompress");
@@ -475,6 +480,10 @@
       enabled: true,
       stats: null,
       busy: false
+    },
+    agent: {
+      cli: { current: "", items: [] },
+      providers: { current: "", items: [] }
     },
     voice: {
       level: "normal",
@@ -1649,6 +1658,233 @@
       state.compress.busy = false;
       renderCompressSetting();
       toast("保存失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  // ---------- T29 设置页「智能体与模型」 ----------
+
+  function renderAgentCliList() {
+    if (!agentCliList) {
+      return;
+    }
+    agentCliList.textContent = "";
+    var cli = state.agent.cli || {};
+    var items = Array.isArray(cli.items) ? cli.items : [];
+    if (!items.length) {
+      agentCliList.appendChild(makeEl("div", "agent-empty", "还没有可检测的命令行 AI"));
+      return;
+    }
+    items.forEach(function (item) {
+      var row = makeEl("div", "agent-row" + (item.found ? "" : " is-missing"));
+      var head = makeEl("div", "agent-row-head");
+      head.appendChild(makeEl("span", "agent-name", item.name || item.id || ""));
+      var isCurrent = !!item.id && item.id === cli.current;
+      if (isCurrent) {
+        head.appendChild(makeEl("span", "agent-badge is-default", "当前默认"));
+      }
+      head.appendChild(makeEl("span", "agent-status" + (item.found ? " is-ok" : ""),
+        item.status_text || (item.found ? "已找到" : "没找到")));
+      row.appendChild(head);
+      if (item.found && item.path) {
+        row.appendChild(makeEl("div", "agent-path", item.path));
+      }
+      if (!item.found && item.install_hint) {
+        row.appendChild(makeEl("div", "agent-install-hint", "安装提示：" + item.install_hint));
+      }
+      var acts = makeEl("div", "agent-row-acts");
+      var btn = makeEl("button", "task-btn", isCurrent ? "已是默认" : "设为默认");
+      btn.type = "button";
+      btn.disabled = isCurrent || !item.found;
+      btn.addEventListener("click", function () {
+        btn.disabled = true;
+        apiJson("/api/agent/cli", "POST", { id: item.id }).then(function (data) {
+          if (data && data.cli && data.providers) {
+            renderAgentSettings(data);
+          } else {
+            return loadAgentSettings();
+          }
+          toast((data && data.message) || "默认命令行 AI 已切换");
+        }, function (err) {
+          btn.disabled = false;
+          toast("切换默认命令行 AI 失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      });
+      acts.appendChild(btn);
+      row.appendChild(acts);
+      agentCliList.appendChild(row);
+    });
+  }
+
+  function renderAgentProviderList() {
+    if (!agentProviderList) {
+      return;
+    }
+    agentProviderList.textContent = "";
+    var group = state.agent.providers || {};
+    var items = Array.isArray(group.items) ? group.items : [];
+    if (!items.length) {
+      agentProviderList.appendChild(makeEl("div", "agent-empty", "还没有模型供应商配置"));
+      return;
+    }
+    items.forEach(function (item) {
+      var row = makeEl("div", "agent-row");
+      var head = makeEl("div", "agent-row-head");
+      head.appendChild(makeEl("span", "agent-name", item.name || item.id || ""));
+      var isDefault = !!item.is_default || (!!item.id && item.id === group.current);
+      if (isDefault) {
+        head.appendChild(makeEl("span", "agent-badge is-default", "当前默认"));
+      }
+      var keySpan = makeEl("span", "agent-key" + (item.has_key ? "" : " is-empty"),
+        item.has_key ? (item.key_masked || "已设置") : "未设置");
+      head.appendChild(keySpan);
+      row.appendChild(head);
+      var metaParts = [];
+      if (item.model) {
+        metaParts.push("模型 " + item.model);
+      }
+      if (item.base_url) {
+        metaParts.push(item.base_url);
+      }
+      if (metaParts.length) {
+        row.appendChild(makeEl("div", "agent-path", metaParts.join(" · ")));
+      }
+
+      var inputRow = makeEl("div", "agent-input-row");
+      var input = makeEl("input");
+      input.type = "password";
+      input.placeholder = "输入新的 API Key";
+      input.autocomplete = "new-password";
+      input.setAttribute("aria-label", (item.name || item.id || "供应商") + " 的 API Key");
+      inputRow.appendChild(input);
+
+      var saveBtn = makeEl("button", "task-btn primary", "保存");
+      saveBtn.type = "button";
+      var testBtn = makeEl("button", "task-btn", "测试");
+      testBtn.type = "button";
+      var defBtn = makeEl("button", "task-btn", isDefault ? "已是默认" : "设为默认");
+      defBtn.type = "button";
+      defBtn.disabled = isDefault;
+      inputRow.appendChild(saveBtn);
+      inputRow.appendChild(testBtn);
+      inputRow.appendChild(defBtn);
+      row.appendChild(inputRow);
+
+      var result = makeEl("div", "agent-result");
+      row.appendChild(result);
+
+      saveBtn.addEventListener("click", function () {
+        var value = input.value.trim();
+        if (!value) {
+          result.textContent = "请先输入 API Key";
+          result.className = "agent-result is-fail";
+          return;
+        }
+        saveBtn.disabled = true;
+        result.textContent = "正在保存…";
+        result.className = "agent-result";
+        apiJson("/api/agent/provider-key", "POST", { id: item.id, api_key: value }).then(function (data) {
+          saveBtn.disabled = false;
+          var masked = (data && data.key_masked) ? data.key_masked : "（已保存）";
+          item.has_key = true;
+          item.key_masked = masked;
+          keySpan.textContent = masked;
+          keySpan.className = "agent-key";
+          input.value = "";
+          result.textContent = (data && data.message) ? data.message : ("已保存：" + masked);
+          result.className = "agent-result is-ok";
+          toast("已保存 " + (item.name || item.id) + " 的 Key：" + masked);
+        }, function (err) {
+          saveBtn.disabled = false;
+          result.textContent = "保存失败：" + (err && err.message ? err.message : "网络错误");
+          result.className = "agent-result is-fail";
+        });
+      });
+
+      testBtn.addEventListener("click", function () {
+        testBtn.disabled = true;
+        result.textContent = "正在测试连通…";
+        result.className = "agent-result";
+        apiJson("/api/agent/provider-test", "POST", { id: item.id }).then(function (data) {
+          testBtn.disabled = false;
+          var ok = !!(data && data.ok);
+          result.textContent = (data && data.message) ? data.message : (ok ? "连接成功" : "连接失败");
+          result.className = "agent-result " + (ok ? "is-ok" : "is-fail");
+        }, function (err) {
+          testBtn.disabled = false;
+          result.textContent = "测试失败：" + (err && err.message ? err.message : "网络错误");
+          result.className = "agent-result is-fail";
+        });
+      });
+
+      defBtn.addEventListener("click", function () {
+        defBtn.disabled = true;
+        result.textContent = "正在切换默认供应商…";
+        result.className = "agent-result";
+        apiJson("/api/agent/provider", "POST", { id: item.id }).then(function (data) {
+          if (data && data.cli && data.providers) {
+            renderAgentSettings(data);
+          } else {
+            return loadAgentSettings();
+          }
+          toast((data && data.message) || "默认模型供应商已切换");
+        }, function (err) {
+          defBtn.disabled = false;
+          result.textContent = "设为默认失败：" + (err && err.message ? err.message : "网络错误");
+          result.className = "agent-result is-fail";
+        });
+      });
+
+      agentProviderList.appendChild(row);
+    });
+  }
+
+  function renderAgentSettings(data) {
+    var d = data || {};
+    state.agent.cli = d.cli || { current: "", items: [] };
+    state.agent.providers = d.providers || { current: "", items: [] };
+    var items = state.agent.cli.items || [];
+    var foundCount = 0;
+    items.forEach(function (it) {
+      if (it.found) {
+        foundCount += 1;
+      }
+    });
+    if (agentCliState) {
+      agentCliState.textContent = items.length ? ("已找到 " + foundCount + " / " + items.length + " 个") : "未检测";
+      agentCliState.classList.toggle("is-on", foundCount > 0);
+    }
+    renderAgentCliList();
+    renderAgentProviderList();
+  }
+
+  function loadAgentSettings() {
+    if (agentCliState) {
+      agentCliState.textContent = "检测中…";
+      agentCliState.classList.remove("is-on");
+    }
+    return api("/api/agent/settings").then(function (data) {
+      renderAgentSettings(data);
+      return data;
+    }, function (err) {
+      var msg = "读取智能体与模型设置失败：" + (err && err.message ? err.message : "网络错误");
+      if (agentCliList) {
+        agentCliList.textContent = "";
+        agentCliList.appendChild(makeEl("div", "agent-empty", msg));
+      }
+      if (agentProviderList) {
+        agentProviderList.textContent = "";
+        agentProviderList.appendChild(makeEl("div", "agent-empty", msg));
+      }
+      if (agentCliState) {
+        agentCliState.textContent = "读取失败";
+        agentCliState.classList.remove("is-on");
+      }
+    });
+  }
+
+  if (agentCliRefreshBtn) {
+    agentCliRefreshBtn.addEventListener("click", function () {
+      loadAgentSettings();
     });
   }
 
@@ -9268,6 +9504,7 @@
       loadMobileStatus(true);
       loadNotifications();
       loadRemoteHosts();
+      loadAgentSettings();
       loadCompressSetting();
       loadCompressStats();
       loadAbout();

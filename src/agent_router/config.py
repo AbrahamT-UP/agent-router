@@ -28,6 +28,8 @@ DEFAULTS: dict = {
         # T19a 文件浏览额外允许的目录列表（当前会话项目目录和主目录白名单之外）
         "allowed_dirs": [],
     },
+    # T29 设置页里选的默认命令行 AI（claude / codex / opencode / qwen），留空表示没设
+    "cli": "",
     # 模型供应商：默认用 DeepSeek，key 由首次向导填
     "provider": {
         "default": "deepseek",

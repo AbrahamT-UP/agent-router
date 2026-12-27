@@ -964,6 +964,54 @@ button:focus-visible{outline-offset:1px}
   .remote-host-acts{justify-content:flex-start}
 }
 
+/* T29 设置页「智能体与模型」 */
+#agentPanel{grid-column:1 / -1}
+.agent-cli-list,.agent-provider-list{display:flex;flex-direction:column;gap:6px;min-width:0}
+.agent-empty{font-size:11px;color:#7b8d84;line-height:1.6}
+.agent-row{
+  border:1px solid #202725;border-radius:8px;background:#0f1312;
+  padding:8px;display:flex;flex-direction:column;gap:5px;min-width:0;
+}
+.agent-row.is-missing{border-color:#2a3330;background:#0d1110}
+.agent-row-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.agent-name{font-size:11.5px;font-weight:600;color:#d6e4dc;overflow-wrap:anywhere}
+.agent-badge{
+  font-size:10px;padding:1px 7px;border-radius:99px;white-space:nowrap;
+  border:1px solid #2b3731;color:#8a9d93;background:#111614;
+}
+.agent-badge.is-default{border-color:rgba(127,240,171,.35);color:var(--green);background:rgba(127,240,171,.08)}
+.agent-status{font-size:10.5px;color:#8a9d93;margin-left:auto;white-space:nowrap}
+.agent-status.is-ok{color:var(--green)}
+.agent-key{
+  font-family:var(--mono);font-size:10.5px;color:#c8f0d9;margin-left:auto;
+  overflow-wrap:anywhere;
+}
+.agent-key.is-empty{color:#7b8d84;font-family:var(--sans)}
+.agent-path{font-family:var(--mono);font-size:10px;color:#6f8279;line-height:1.5;overflow-wrap:anywhere}
+.agent-install-hint{
+  font-size:10.5px;color:#a6a27a;line-height:1.5;overflow-wrap:anywhere;
+  font-family:var(--mono);
+}
+.agent-row-acts{display:flex;gap:5px;flex-wrap:wrap}
+.agent-row .task-btn{height:25px;padding:0 9px;font-size:10.5px}
+.agent-input-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
+.agent-input-row input{
+  flex:1;min-width:120px;height:29px;border:1px solid #26312c;border-radius:6px;
+  background:#0b0f0e;color:var(--text);font-family:var(--sans);font-size:11.5px;
+  padding:0 8px;outline:none;box-sizing:border-box;
+}
+.agent-input-row input:focus{border-color:rgba(127,240,171,.4)}
+.agent-input-row .task-btn{height:29px;padding:0 9px;font-size:11px;flex:0 0 auto}
+.agent-result{font-size:10.5px;line-height:1.55;color:#8a9d93;overflow-wrap:anywhere}
+.agent-result:empty{display:none}
+.agent-result.is-ok{color:var(--green)}
+.agent-result.is-fail{color:var(--red)}
+@media (max-width:759px){
+  .agent-input-row input{font-size:16px;height:36px}
+  .agent-input-row .task-btn{height:34px}
+  .agent-row .task-btn{height:34px}
+}
+
 /* T14b SSH 与云主机 */
 #remotePanel{grid-column:1 / -1}
 .remote-cloud-links{display:flex;flex-wrap:wrap;gap:6px;min-width:0}

@@ -123,6 +123,13 @@ T20 首次向导与升级检查接口：
   GET    /api/update/check                   检查更新（不抛错，失败返回中文说明）
   GET    /api/update/config                  读更新地址
   POST   /api/update/config                  保存更新地址 {"url"}
+
+T29 设置页「智能体与模型」接口：
+  GET    /api/agent/settings                 本机 CLI 检测状态 + 模型供应商列表（Key 打码）
+  POST   /api/agent/cli                      切换默认 CLI {"id"}
+  POST   /api/agent/provider                 切换默认供应商 {"id"}（必须已填 Key）
+  POST   /api/agent/provider-key             保存/覆盖供应商 Key {"id","api_key"}（只回打码）
+  POST   /api/agent/provider-test            用已存 Key 测连通 {"id"}
 """
 
 from __future__ import annotations
@@ -147,6 +154,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__
+from . import agent_settings
 from . import android
 from . import automation
 from . import codemap
@@ -1129,6 +1137,11 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._update_config_get()
             return
 
+        # ---------- T29 设置页「智能体与模型」 ----------
+        if path == "/api/agent/settings":
+            self._agent_settings_get()
+            return
+
         self._api_error(404, "接口不存在")
 
     def _handle_mutation(self, method: str) -> None:
@@ -1386,6 +1399,20 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/update/config" and method == "POST":
             self._update_config_post()
+            return
+
+        # ---------- T29 设置页「智能体与模型」 ----------
+        if path == "/api/agent/cli" and method == "POST":
+            self._agent_cli_post()
+            return
+        if path == "/api/agent/provider" and method == "POST":
+            self._agent_provider_post()
+            return
+        if path == "/api/agent/provider-key" and method == "POST":
+            self._agent_provider_key_post()
+            return
+        if path == "/api/agent/provider-test" and method == "POST":
+            self._agent_provider_test_post()
             return
 
         # ---------- T28 转换与 PDF 编辑 ----------
@@ -5835,6 +5862,106 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._api_error(500, f"保存更新地址失败：{exc}")
             return
+        self._send_json(result)
+
+    # ---------- T29 设置页「智能体与模型」 ----------
+
+    def _agent_settings_get(self) -> None:
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            result = agent_settings.get_settings(cfg)
+        except Exception as exc:
+            self._api_error(500, f"读取智能体与模型设置失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _agent_cli_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        try:
+            result = agent_settings.set_default_cli(str(data.get("id") or ""), cfg)
+        except agent_settings.AgentSettingsError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"切换默认命令行 AI 失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _agent_provider_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        pid = data.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            self._api_error(400, "缺少供应商编号 id")
+            return
+        try:
+            result = agent_settings.set_default_provider(pid, cfg)
+        except agent_settings.AgentSettingsError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"切换默认模型供应商失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _agent_provider_key_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        pid = data.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            self._api_error(400, "缺少供应商编号 id")
+            return
+        api_key = data.get("api_key", data.get("key", ""))
+        try:
+            result = agent_settings.save_provider_key(pid, api_key, cfg)
+        except agent_settings.AgentSettingsError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            # 不把异常详情里的任何输入（可能是 Key）带进返回
+            self._api_error(500, f"保存 API Key 失败：{type(exc).__name__}")
+            return
+        self._send_json(result)
+
+    def _agent_provider_test_post(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        cfg = self._load_cfg_or_error()
+        if cfg is None:
+            return
+        pid = data.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            self._api_error(400, "缺少供应商编号 id")
+            return
+        try:
+            result = agent_settings.test_provider(pid, cfg)
+        except agent_settings.AgentSettingsError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:  # 兜底：连通测试接口绝不抛错
+            result = {
+                "ok": False,
+                "message": f"连接失败：发生了未知错误（{type(exc).__name__}）",
+                "provider": pid.strip().lower(),
+                "status": None,
+                "url": "",
+            }
         self._send_json(result)
 
     # ---------- 响应 ----------

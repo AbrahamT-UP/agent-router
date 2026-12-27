@@ -311,6 +311,26 @@
       </div>
       <div class="settings-scroll">
         <div class="settings-layout">
+          <!-- T29 智能体与模型：命令行 AI 检测/切换默认 + 模型供应商 Key 管理 -->
+          <div class="settings-card" id="agentPanel">
+            <div class="settings-head">
+              <span class="task-section-title">智能体与模型</span>
+              <span class="settings-state" id="agentCliState">检测中</span>
+            </div>
+            <p class="settings-hint">本机已装的命令行 AI 和各家模型供应商的 Key 都在这里管理。Key 只保存在本机，界面只显示打码后的样子。</p>
+            <div class="settings-subtitle">命令行 AI</div>
+            <div class="settings-actions">
+              <button type="button" class="task-btn" id="agentCliRefreshBtn">重新检测</button>
+            </div>
+            <div class="agent-cli-list" id="agentCliList">
+              <div class="agent-empty">正在检测本机命令行 AI…</div>
+            </div>
+            <div class="settings-subtitle">模型供应商</div>
+            <div class="agent-provider-list" id="agentProviderList">
+              <div class="agent-empty">正在读取模型供应商…</div>
+            </div>
+          </div>
+
           <div class="settings-card" id="compressPanel">
             <div class="settings-head">
               <span class="task-section-title">省 token</span>
