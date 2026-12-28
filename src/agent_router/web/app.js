@@ -465,6 +465,9 @@
   // T19b 分屏、快捷键与命令面板
   var splitToggleBtn = document.getElementById("splitToggleBtn");
   var shortcutsBtn = document.getElementById("shortcutsBtn");
+  // T41 亮色 / 暗色主题切换
+  var THEME_STORAGE_KEY = "ar-theme";
+  var themeToggleBtn = document.getElementById("themeToggleBtn");
   var shortcutsModal = document.getElementById("shortcutsModal");
   var shortcutsCloseBtn = document.getElementById("shortcutsCloseBtn");
   var shortcutList = document.getElementById("shortcutList");
@@ -10358,6 +10361,9 @@
         setSplitEnabled(!state.split.enabled);
       });
     }
+    if (themeToggleBtn) {
+      themeToggleBtn.addEventListener("click", toggleTheme);
+    }
     if (shortcutsBtn) {
       shortcutsBtn.addEventListener("click", openShortcutsModal);
     }
@@ -13262,7 +13268,53 @@
       });
   }
 
+  function currentTheme() {
+    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  }
+
+  function syncThemeButton(theme) {
+    if (!themeToggleBtn) {
+      return;
+    }
+    themeToggleBtn.textContent = theme === "light" ? "🌙 暗色" : "☀ 亮色";
+    themeToggleBtn.title = "切换亮色 / 暗色界面";
+  }
+
+  function applyTheme(theme, persist) {
+    var next = theme === "light" ? "light" : "dark";
+    if (next === "light") {
+      document.documentElement.dataset.theme = "light";
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    if (persist) {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch (e) {
+        /* 隐私模式下 localStorage 不可用，忽略即可 */
+      }
+    }
+    syncThemeButton(next);
+  }
+
+  function toggleTheme() {
+    var next = currentTheme() === "light" ? "dark" : "light";
+    applyTheme(next, true);
+    toast(next === "light" ? "已切换为亮色界面" : "已切换为暗色界面");
+  }
+
+  function initTheme() {
+    var saved = null;
+    try {
+      saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    } catch (e) {
+      /* 隐私模式下 localStorage 不可用，按默认暗色显示 */
+    }
+    applyTheme(saved === "light" ? "light" : "dark", false);
+  }
+
   function boot() {
+    initTheme();
     loadDesktopPrefs();
     loadSessionAgents();
     renderAll();

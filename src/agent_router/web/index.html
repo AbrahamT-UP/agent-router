@@ -3,8 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <title>agent router 工作台</title>
+<script>
+/* T41 主题：渲染前先读本地保存的亮/暗设置，避免页面先闪一下暗色 */
+(function () {
+  try {
+    if (window.localStorage.getItem("ar-theme") === "light") {
+      document.documentElement.dataset.theme = "light";
+    }
+  } catch (e) {
+    /* 隐私模式下 localStorage 不可用，按默认暗色显示 */
+  }
+})();
+</script>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -35,6 +47,7 @@
       <button type="button" class="top-git-btn" id="settingsOpenBtn" aria-pressed="false">设置</button>
       <button type="button" class="top-git-btn split-toggle-btn" id="splitToggleBtn" aria-pressed="false" title="分屏（Ctrl+\）">分屏</button>
       <button type="button" class="top-git-btn" id="shortcutsBtn" title="快捷键清单">? 快捷键</button>
+      <button type="button" class="top-git-btn" id="themeToggleBtn" title="切换亮色 / 暗色界面">☀ 亮色</button>
       <span class="status-chip" id="serviceChip">
         <span class="dot" aria-hidden="true"></span>
         <span id="serviceText">本地服务</span>
