@@ -12086,6 +12086,11 @@
     if (source.url) {
       return "出处：" + source.url + ":" + (source.line || "?");
     }
+    if (typeof source.offset === "number") {
+      var hex = source.offset.toString(16).toUpperCase();
+      var enc = source.encoding ? "，" + source.encoding : "";
+      return "出处：" + (source.file || "?") + "（第 " + source.offset + " 字节 / 偏移 0x" + hex + enc + "）";
+    }
     return "出处：" + (source.file || "?") + ":" + (source.line || "?");
   }
 
@@ -12177,8 +12182,11 @@
     }).join("；"));
     var paths = Array.isArray(report.local_paths) ? report.local_paths : [];
     addRow("读写本地路径", paths.map(function (p) {
-      var op = p.op === "read" ? "读" : (p.op === "append" ? "追加写" : "写");
-      return op + " " + p.path + "（" + p.file + ":" + p.line + "）";
+      var op = p.op === "read" ? "读" : (p.op === "append" ? "追加写" : (p.op === "write" || !p.op ? "写" : p.op));
+      var where = typeof p.offset === "number"
+        ? (p.file || "?") + " 第 " + p.offset + " 字节"
+        : (p.file || "?") + ":" + (p.line || "?");
+      return op + " " + p.path + "（" + where + "）";
     }).join("；"));
     var urls = Array.isArray(report.network_urls) ? report.network_urls : [];
     addRow("联网地址", urls.map(function (u) { return u.url; }).join("、"));
@@ -12265,7 +12273,7 @@
     hideUnderstandError();
     var target = understandTarget ? understandTarget.value.trim() : "";
     if (!target) {
-      showUnderstandError("请填写要分析的本地文件夹 / 文件（支持 .apk）或网址");
+      showUnderstandError("请填写要分析的本地文件夹 / 文件（支持 APK、exe、dll、ELF、Mach-O）或网址");
       return;
     }
     if (!understandAuth || !understandAuth.checked) {

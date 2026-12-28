@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -59,9 +60,13 @@ class TaskEnvKeyFileTest(unittest.TestCase):
         self.assertEqual(env.get("ANTHROPIC_AUTH_TOKEN"), "sk-inline-999")
 
     def test_no_key_keeps_current_env(self):
-        with mock.patch.object(executor.cfgmod, "load_config", return_value=self.CFG), \
-                mock.patch.object(provmod, "get_api_key", return_value=""):
-            env = executor._task_env()
+        # 去掉外部环境可能带的 token，保证用例在任何机器上都能验证“没配 Key 不塞空 token”
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
+            os.environ.pop("ANTHROPIC_API_KEY", None)
+            with mock.patch.object(executor.cfgmod, "load_config", return_value=self.CFG), \
+                    mock.patch.object(provmod, "get_api_key", return_value=""):
+                env = executor._task_env()
         # 没配 Key 就沿用当前环境（官方登录态），不能塞空 token
         env = env or {}
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)

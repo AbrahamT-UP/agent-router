@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import threading
@@ -343,15 +344,16 @@ class UnderstandApiTest(unittest.TestCase):
         else:
             self.assertTrue(has_chinese(data["error"]))
 
-    # ---- 7. exe 提示 / 不存在路径 ----
+    # ---- 7. 损坏 exe 提示 / 不存在路径 ----
 
     def test_exe_and_missing_target_errors_are_chinese(self):
         exe = self.root / "demo.exe"
         exe.write_bytes(b"MZ")
         status, data, raw = self._run(str(exe))
         self.assertEqual(status, 400, raw)
-        self.assertIn("这一版支持 Electron 目录、网页目录、单个 js/html 文件和 APK", data["error"])
-        self.assertIn("exe 和原生二进制暂不支持", data["error"])
+        self.assertTrue(has_chinese(data["error"]), data["error"])
+        self.assertIn("PE 头不完整或已损坏", data["error"])
+        self.assertNotIn("Traceback", raw.decode("utf-8", errors="replace"))
 
         status, data, _raw = self._run(str(self.root / "不存在目录"))
         self.assertEqual(status, 400)
@@ -895,6 +897,438 @@ class ApkUnderstandTest(unittest.TestCase):
         self.assertTrue(has_chinese(msg), msg)
         self.assertIn("jadx", msg)
         self.assertNotIn("bad dex", msg)
+
+
+def build_minimal_pe32plus(
+    imports: dict[str, list[str]] | None = None,
+    strings_blob: bytes = b"",
+    *,
+    timestamp: int = 0x60000000,
+    subsystem: int = 3,
+    is_dotnet: bool = False,
+    signed: bool = False,
+    upx: bool = False,
+) -> bytes:
+    """用 struct 手工拼一个最小可解析的 PE32+（x64）文件。"""
+    if imports is None:
+        imports = {
+            "KERNEL32.dll": ["CreateProcessA", "WinExec", "WriteFile", "IsDebuggerPresent"],
+            "WS2_32.dll": ["WSAStartup", "socket"],
+        }
+    pe_off = 0x80
+    opt_off = pe_off + 24
+    opt_size = 0xF0
+    sec_table = opt_off + opt_size
+    sections = [
+        (b".text", 0x200, 0x1000, 0x200, 0x200, 0x60000020),
+        (b".rdata", 0x1000, 0x2000, 0x1000, 0x400, 0x40000040),
+    ]
+    data = bytearray(0x400 + 0x1000)
+    data[0:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, pe_off)
+    data[pe_off:pe_off + 4] = b"PE\x00\x00"
+    struct.pack_into(
+        "<HHIIIHH", data, pe_off + 4,
+        0x8664, len(sections), timestamp, 0, 0, opt_size, 0x22,
+    )
+    opt = bytearray(opt_size)
+    struct.pack_into("<H", opt, 0, 0x20B)
+    struct.pack_into("<I", opt, 16, 0x1000)
+    struct.pack_into("<Q", opt, 24, 0x140000000)
+    struct.pack_into("<II", opt, 32, 0x1000, 0x200)
+    struct.pack_into("<II", opt, 56, 0x3000, 0x400)
+    struct.pack_into("<H", opt, 68, subsystem)
+    struct.pack_into("<I", opt, 108, 16)
+
+    rdata = bytearray(0x1000)
+    cursor = (len(imports) + 1) * 20
+
+    def add_blob(blob: bytes, align: int = 2) -> int:
+        nonlocal cursor
+        if cursor % align:
+            cursor += align - (cursor % align)
+        off = cursor
+        rdata[off:off + len(blob)] = blob
+        cursor += len(blob)
+        return off
+
+    records: list[tuple[int, int]] = []
+    for dll, funcs in imports.items():
+        dll_rel = add_blob(dll.encode("ascii", "replace") + b"\x00")
+        name_rels = []
+        for fn in funcs:
+            name_rels.append(add_blob(b"\x00\x00" + fn.encode("ascii", "replace") + b"\x00", 2))
+        thunk = b"".join(struct.pack("<Q", 0x2000 + rel) for rel in name_rels) + struct.pack("<Q", 0)
+        thunk_rel = add_blob(thunk, 8)
+        records.append((dll_rel, thunk_rel))
+    for idx, (dll_rel, thunk_rel) in enumerate(records):
+        struct.pack_into(
+            "<IIIII", rdata, idx * 20,
+            0x2000 + thunk_rel, 0, 0, 0x2000 + dll_rel, 0x2000 + thunk_rel,
+        )
+    imp_size = (len(imports) + 1) * 20
+    struct.pack_into("<II", opt, 112 + 1 * 8, 0x2000, imp_size)
+    if is_dotnet:
+        struct.pack_into("<II", opt, 112 + 14 * 8, 0x3000, 0x48)
+    if signed:
+        struct.pack_into("<II", opt, 112 + 4 * 8, 0x200, 0x100)
+    if strings_blob:
+        rdata[0x500:0x500 + len(strings_blob)] = strings_blob
+    if upx:
+        rdata[0x4F0:0x4F4] = b"UPX!"
+
+    data[opt_off:opt_off + opt_size] = opt
+    for idx, (name, vsize, va, rawsize, rawptr, chars) in enumerate(sections):
+        off = sec_table + idx * 40
+        struct.pack_into(
+            "<8sIIIIIIHHI", data, off,
+            name.ljust(8, b"\x00"), vsize, va, rawsize, rawptr, 0, 0, 0, 0, chars,
+        )
+    data[0x400:0x400 + 0x1000] = rdata
+    return bytes(data)
+
+
+def build_minimal_elf64(
+    elf_type: int = 2,
+    *,
+    with_interp: bool = False,
+) -> bytes:
+    """用 struct 手工拼一个最小 ELF64（.dynstr/.dynsym/.dynamic，无 .symtab）。"""
+    buf = bytearray(64)
+    buf[0:16] = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+    ph_off = 64 if with_interp else 0
+    if with_interp:
+        ph = struct.pack("<IIQQQQQQ", 3, 4, 0, 0, 0, 0, 0, 0)
+        buf.extend(ph)
+    dynstr = b"\x00libc.so.6\x00socket\x00connect\x00ptrace\x00printf\x00main\x00"
+
+    def off_of(name: str) -> int:
+        return dynstr.index(b"\x00" + name.encode() + b"\x00") + 1
+
+    dynstr_off = len(buf)
+    buf.extend(dynstr)
+    while len(buf) % 8:
+        buf.append(0)
+    dynsym_off = len(buf)
+    dynsym = bytearray(24)
+    for fn in ("socket", "connect", "ptrace"):
+        dynsym.extend(struct.pack("<IBBHQQ", off_of(fn), 0x12, 0, 0, 0, 0))
+    for fn in ("printf", "main"):
+        dynsym.extend(struct.pack("<IBBHQQ", off_of(fn), 0x12, 0, 1, 0x401000, 0))
+    buf.extend(dynsym)
+    while len(buf) % 8:
+        buf.append(0)
+    dyn_off = len(buf)
+    dyn = struct.pack("<QQ", 1, off_of("libc.so.6")) + struct.pack("<QQ", 0, 0)
+    buf.extend(dyn)
+    buf.extend(b"https://api.example.org/v1\x00")
+    buf.extend(b"https://api.example.org/v1\x00")
+    buf.extend("https://api.example.org/v1".encode("utf-16le") + b"\x00\x00")
+    buf.extend(b"10.1.2.3\x00C:\\Users\\demo\\a.exe\x00--quiet\x00")
+    while len(buf) % 8:
+        buf.append(0)
+    shoff = len(buf)
+    secs = [
+        b"\x00" * 64,
+        struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, dynstr_off, len(dynstr), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", 0, 11, 0, 0, dynsym_off, len(dynsym), 1, 0, 8, 24),
+        struct.pack("<IIQQQQIIQQ", 0, 6, 0, 0, dyn_off, len(dyn), 1, 0, 8, 16),
+    ]
+    buf.extend(b"".join(secs))
+    struct.pack_into(
+        "<HHIQQQIHHHHHH", buf, 16,
+        elf_type, 62, 1, 0x401000, ph_off, shoff, 0,
+        64, 56, 1 if with_interp else 0, 64, 4, 0,
+    )
+    return bytes(buf)
+
+
+def build_minimal_macho64() -> bytes:
+    """用 struct 手工拼一个最小 64 位 little-endian Mach-O 可执行文件。"""
+    dylib_name = b"/usr/lib/libSystem.B.dylib\x00"
+    dylib_size = 24 + len(dylib_name)
+    if dylib_size % 8:
+        dylib_size += 8 - (dylib_size % 8)
+    cmds_total = dylib_size + 24
+    data = bytearray(32)
+    struct.pack_into("<IIIIIIII", data, 0, 0xFEEDFACF, 0x01000007, 3, 2, 2, cmds_total, 0, 0)
+    cmd1 = struct.pack("<IIIIII", 0xC, dylib_size, 24, 2, 0x10000, 0x10000) + dylib_name
+    cmd1 += b"\x00" * (dylib_size - len(cmd1))
+    data.extend(cmd1)
+    symtab_cmd_off = len(data)
+    data.extend(b"\x00" * 24)
+    symoff = len(data)
+    strtab = b"\x00_socket\x00_ptrace\x00_main\x00"
+
+    def strx(name: bytes) -> int:
+        return strtab.index(b"\x00" + name + b"\x00") + 1
+
+    syms = bytearray()
+    for nm in (b"_socket", b"_ptrace"):
+        syms.extend(struct.pack("<IBBHQ", strx(nm), 0x01, 0, 0, 0))
+    syms.extend(struct.pack("<IBBHQ", strx(b"_main"), 0x0F, 1, 0, 0x1000))
+    data.extend(syms)
+    stroff = len(data)
+    data.extend(strtab)
+    struct.pack_into(
+        "<IIIIII", data, symtab_cmd_off,
+        2, 24, symoff, 3, stroff, len(strtab),
+    )
+    data.extend(b"https://mac.example.org/v1\x00")
+    data.extend(b"10.2.3.4\x00")
+    return bytes(data)
+
+
+PE_STRINGS = (
+    b"https://evil.example.com/api\x00"
+    b"https://evil.example.com/api\x00"
+    b"http://192.168.1.50/update\x00"
+    b"10.0.0.9\x00"
+    b"admin@example.com\x00"
+    b"C:\\Temp\\drop.exe\x00"
+    b"--silent\x00"
+    b"/install\x00"
+    b"HKEY_LOCAL_MACHINE\\Software\\Demo\x00"
+    + "https://evil.example.com/api".encode("utf-16le")
+    + b"\x00\x00"
+)
+
+
+class NativeBinaryUnderstandTest(unittest.TestCase):
+    """T24b：PE / ELF / Mach-O 静态体检（手工拼最小样本，不依赖外部工具）。"""
+
+    def setUp(self):
+        self._old_env = os.environ.get("AGENT_ROUTER_HOME")
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        data = self.root / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        os.environ["AGENT_ROUTER_HOME"] = str(data)
+
+        def restore():
+            if self._old_env is None:
+                os.environ.pop("AGENT_ROUTER_HOME", None)
+            else:
+                os.environ["AGENT_ROUTER_HOME"] = self._old_env
+
+        self.addCleanup(restore)
+
+    def _write(self, name: str, content: bytes) -> Path:
+        path = self.root / name
+        path.write_bytes(content)
+        return path
+
+    def _report_for(self, name: str, content: bytes) -> dict:
+        path = self._write(name, content)
+        return understand.analyze(str(path))
+
+    def test_pe32plus_parse_and_report(self):
+        pe = build_minimal_pe32plus(strings_blob=PE_STRINGS)
+        info = understand.parse_pe(pe)
+        self.assertEqual(info["format"], "pe")
+        self.assertEqual(info["kind"], "PE32+")
+        self.assertEqual(info["bits"], 64)
+        self.assertEqual(info["machine"], "x64")
+        self.assertIn("UTC", info["compile_time"])
+        self.assertIn("2021", info["compile_time"])
+        self.assertIn("控制台", info["subsystem"])
+        self.assertFalse(info["is_dotnet"])
+        self.assertFalse(info["signed"])
+        self.assertFalse(info["is_upx"])
+        self.assertEqual(info["libraries"], ["KERNEL32.dll", "WS2_32.dll"])
+        names = {imp["name"] for imp in info["imports"]}
+        self.assertTrue({"CreateProcessA", "WinExec", "WriteFile", "IsDebuggerPresent",
+                         "WSAStartup", "socket"} <= names)
+        self.assertIn("进程/命令执行", understand.classify_native_api("CreateProcessA"))
+        self.assertIn("写/删文件", understand.classify_native_api("WriteFile"))
+        self.assertIn("网络", understand.classify_native_api("socket"))
+        self.assertIn("反调试", understand.classify_native_api("IsDebuggerPresent"))
+        self.assertIn("加解密", understand.classify_native_api("CryptEncrypt"))
+        self.assertIn("服务/驱动", understand.classify_native_api("CreateServiceW"))
+        self.assertIn("提权/令牌", understand.classify_native_api("AdjustTokenPrivileges"))
+        self.assertIn("键盘钩子/截图", understand.classify_native_api("SetWindowsHookExW"))
+
+        report = self._report_for("demo.exe", pe)
+        self.assertEqual(report["target_kind"], "pe")
+        self.assertEqual(report["title"], "Windows 程序：demo.exe")
+        self.assertIn("Windows 可执行文件（PE32+，x64）", report["summary"])
+        self.assertIn("demo.exe", report["summary"])
+        self.assertIn("共导入 2 个库、6 个函数", report["summary"])
+        self.assertIn("扫到 2 个网址", report["summary"])
+        self.assertIn("识别出 4 类敏感动作", report["summary"])
+        self.assertEqual(report["dependencies"], ["KERNEL32.dll", "WS2_32.dll"])
+
+        items = report["items"]
+        titles = [it["title"] for it in items]
+        self.assertTrue(any("编译时间：" in t for t in titles))
+        self.assertTrue(any("子系统：" in t for t in titles))
+        self.assertTrue(any(".NET 程序：否" in t for t in titles))
+        self.assertTrue(any("数字签名：未发现数字签名" in t for t in titles))
+        self.assertTrue(any("UPX 压缩：否" in t for t in titles))
+
+        sens_cats = {f["category"] for f in report["sensitive_actions"]}
+        self.assertTrue({"进程/命令执行", "写/删文件", "网络", "反调试"} <= sens_cats)
+        create_item = next(
+            it for it in items
+            if it["title"] == "进程/命令执行：CreateProcessA"
+        )
+        self.assertIn("【证据】", create_item["detail"])
+        self.assertIn("第 ", create_item["detail"])
+        self.assertIn("字节", create_item["detail"])
+        self.assertIsInstance(create_item["source"]["offset"], int)
+
+        # 字符串去重：同一网址 ASCII 两次 + UTF-16LE 一次，只留一条
+        url_values = [u["url"] for u in report["network_urls"] if u["kind"] == "url"]
+        self.assertEqual(url_values.count("https://evil.example.com/api"), 1)
+        self.assertEqual(len(url_values), 2)
+        self.assertIn("10.0.0.9", [u["url"] for u in report["network_urls"] if u["kind"] == "ip"])
+        self.assertIn("admin@example.com", report["emails"])
+        self.assertIn("--silent", report["command_args"])
+        self.assertIn("/install", report["command_args"])
+        self.assertIn("C:\\Temp\\drop.exe", [p["path"] for p in report["local_paths"]])
+        self.assertIn("HKEY_LOCAL_MACHINE\\Software\\Demo", report["registry_paths"])
+        url_item = next(it for it in items if it["title"] == "网址：https://evil.example.com/api")
+        self.assertIsInstance(url_item["source"]["offset"], int)
+        self.assertNotIn("line", url_item["source"])
+
+        unknown = [it for it in items if it["kind"] == "unknown"]
+        self.assertTrue(unknown)
+        unknown_text = "\n".join(it["title"] + it["detail"] for it in unknown)
+        self.assertIn("不反编译", unknown_text)
+        self.assertIn("加壳", unknown_text)
+        self.assertIn("签名", unknown_text)
+        self.assertIn("真伪", unknown_text)
+        self.assertTrue(all(it.get("detail") for it in unknown))
+
+    def test_pe_dotnet_signed_upx_and_string_limit(self):
+        urls = b"".join(f"http://x{i}.example/p\x00".encode("ascii") for i in range(55))
+        pe = build_minimal_pe32plus(
+            strings_blob=urls, is_dotnet=True, signed=True, upx=True,
+        )
+        info = understand.parse_pe(pe)
+        self.assertTrue(info["is_dotnet"])
+        self.assertTrue(info["signed"])
+        self.assertTrue(info["is_upx"])
+        report = self._report_for("packed.exe", pe)
+        titles = [it["title"] for it in report["items"]]
+        self.assertTrue(any("数字签名：有签名（未验真伪）" in t for t in titles))
+        self.assertTrue(any(".NET 程序：是" in t for t in titles))
+        self.assertTrue(any("UPX 压缩：是" in t for t in titles))
+        self.assertTrue(any("壳 / 自解压特征：命中" in t for t in titles))
+        self.assertIn("扫到 55 个网址", report["summary"])
+        self.assertTrue(any("只列前 50 条，共 55 条" in t for t in titles))
+        self.assertEqual(len([u for u in report["network_urls"] if u["kind"] == "url"]), 50)
+        unknown_text = "\n".join(
+            it["title"] + it["detail"] for it in report["items"] if it["kind"] == "unknown"
+        )
+        self.assertIn("检测到壳", unknown_text)
+        self.assertIn("签名真伪未验证", unknown_text)
+
+    def test_elf64_parse_and_report(self):
+        elf = build_minimal_elf64(2)
+        info = understand.parse_elf(elf)
+        self.assertEqual(info["format"], "elf")
+        self.assertEqual(info["bits"], 64)
+        self.assertEqual(info["machine"], "x86-64")
+        self.assertEqual(info["type"], "可执行")
+        self.assertTrue(info["stripped"])
+        self.assertEqual(info["libraries"], ["libc.so.6"])
+        names = {imp["name"] for imp in info["imports"]}
+        self.assertEqual(names, {"socket", "connect", "ptrace"})
+        # 动态库 / PIE 类型判断
+        self.assertEqual(
+            understand.parse_elf(build_minimal_elf64(3, with_interp=False))["type"], "动态库"
+        )
+        self.assertEqual(
+            understand.parse_elf(build_minimal_elf64(3, with_interp=True))["type"], "PIE"
+        )
+        self.assertIn("网络", understand.classify_native_api("connect"))
+        self.assertIn("反调试", understand.classify_native_api("ptrace"))
+
+        report = self._report_for("demo.elf", elf)
+        self.assertEqual(report["target_kind"], "elf")
+        self.assertIn("demo.elf", report["title"])
+        self.assertIn("ELF64", report["summary"])
+        self.assertIn("x86-64", report["summary"])
+        self.assertIn("已 strip", report["summary"])
+        self.assertIn("共读到 1 个依赖库、3 个导入符号", report["summary"])
+        self.assertIn("扫到 1 个网址", report["summary"])
+        self.assertEqual(report["dependencies"], ["libc.so.6"])
+        url_values = [u["url"] for u in report["network_urls"] if u["kind"] == "url"]
+        self.assertEqual(url_values, ["https://api.example.org/v1"])
+        self.assertIn("10.1.2.3", [u["url"] for u in report["network_urls"] if u["kind"] == "ip"])
+        sens_cats = {f["category"] for f in report["sensitive_actions"]}
+        self.assertTrue({"网络", "反调试"} <= sens_cats)
+        unknown = [it for it in report["items"] if it["kind"] == "unknown"]
+        self.assertTrue(unknown)
+        self.assertTrue(any("不反编译" in it["title"] for it in unknown))
+        self.assertTrue(any("签名" in it["title"] or "真伪" in it["detail"] for it in unknown))
+
+    def test_macho64_parse_and_report(self):
+        macho = build_minimal_macho64()
+        info = understand.parse_macho(macho)
+        self.assertEqual(info["format"], "macho")
+        self.assertEqual(info["bits"], 64)
+        self.assertEqual(info["cpu"], "x86_64")
+        self.assertEqual(info["filetype"], "可执行文件")
+        self.assertIn("/usr/lib/libSystem.B.dylib", info["libraries"])
+        import_names = {imp["name"] for imp in info["imports"]}
+        self.assertIn("_socket", import_names)
+        self.assertIn("_ptrace", import_names)
+        export_names = {exp["name"] for exp in info["exports"]}
+        self.assertIn("_main", export_names)
+
+        report = self._report_for("demo.dylib", macho)
+        self.assertEqual(report["target_kind"], "macho")
+        self.assertIn("demo.dylib", report["title"])
+        self.assertIn("Mach-O 可执行文件（64 位，x86_64）", report["summary"])
+        self.assertIn("/usr/lib/libSystem.B.dylib", report["dependencies"])
+        self.assertIn("https://mac.example.org/v1",
+                      [u["url"] for u in report["network_urls"] if u["kind"] == "url"])
+        sens_cats = {f["category"] for f in report["sensitive_actions"]}
+        self.assertTrue({"网络", "反调试"} <= sens_cats)
+        unknown = [it for it in report["items"] if it["kind"] == "unknown"]
+        self.assertTrue(any("不反编译" in it["title"] for it in unknown))
+        self.assertTrue(any("Mach-O" in it["title"] for it in unknown))
+
+    def test_string_scanner_dedup_and_limit(self):
+        data = (
+            b"https://a.example/x\x00https://a.example/x\x00"
+            + "https://a.example/x".encode("utf-16le")
+            + b"\x00\x00"
+            + b"".join(f"https://b{i}.example/y\x00".encode("ascii") for i in range(59))
+        )
+        result = understand.scan_binary_strings(data, "x.bin")
+        urls = result["urls"]
+        self.assertEqual(urls["total"], 60)
+        self.assertEqual(len(urls["items"]), 50)
+        self.assertTrue(urls["truncated"])
+        first = urls["items"][0]
+        self.assertEqual(first["value"], "https://a.example/x")
+        self.assertEqual(first["source"]["offset"], 0)
+        self.assertEqual(first["source"]["file"], "x.bin")
+
+    def test_garbage_and_truncated_files_give_chinese_errors(self):
+        pe = build_minimal_pe32plus()
+        macho = build_minimal_macho64()
+        cases = {
+            "垃圾.exe": b"this is not a windows executable at all",
+            "乱码.elf": b"not an elf file",
+            "截断.exe": pe[:0x120],
+            "坏头.dll": b"MZ" + b"\x00" * 62,
+            "截断.elf": b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8,
+            "截断.macho": macho[:0x10],
+            "坏通用.macho": b"\xca\xfe\xba\xbe" + b"\x00\x00\x00\x02" + b"\x00" * 8,
+        }
+        for name, content in cases.items():
+            path = self._write(name, content)
+            with self.subTest(name=name):
+                with self.assertRaises(understand.UnderstandError) as ctx:
+                    understand.analyze(str(path))
+                msg = str(ctx.exception)
+                self.assertTrue(has_chinese(msg), msg)
+                self.assertNotIn("Traceback", msg)
 
 
 if __name__ == "__main__":

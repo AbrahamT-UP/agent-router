@@ -1,4 +1,4 @@
-"""T23/T24a「看懂它」：纯静态分析 Electron 应用目录 / 网页目录 / 单个 js、html / 网址 / APK。
+"""T23/T24a/T24b「看懂它」：纯静态分析 Electron 目录 / 网页目录 / 单个 js、html / 网址 / APK / PE、ELF、Mach-O。
 
 设计要点：
 - 只用 Python 标准库，纯静态：不调用 LLM、不执行目标代码、不导入目标模块；
@@ -14,12 +14,15 @@
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import html
 import json
 import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -56,7 +59,13 @@ _SKIP_DIRS = {
     ".idea",
     ".vscode",
 }
-_UNSUPPORTED_BIN_EXTS = {".exe", ".msi", ".dmg", ".ipa", ".appimage"}
+_UNSUPPORTED_BIN_EXTS = {".msi", ".dmg", ".ipa", ".appimage"}
+
+# T24b：原生二进制（PE / ELF / Mach-O）候选后缀；是否真的按原生二进制分析仍以文件头魔数为准
+_NATIVE_CANDIDATE_EXTS = {
+    ".exe", ".dll", ".sys", ".scr", ".ocx", ".cpl", ".com",
+    ".so", ".dylib", ".bundle", ".o", ".obj", ".elf", ".bin", ".out", ".dyld", ".kext",
+}
 
 _HANDLEABLE_EXTS = _JS_EXTS | _HTML_EXTS | {".json"}
 
@@ -625,7 +634,8 @@ def _load_target(target: str) -> tuple[list[SourceFile], str, list[str]]:
     for ext in _UNSUPPORTED_BIN_EXTS:
         if lower.endswith(ext):
             raise UnderstandError(
-                "这一版支持 Electron 目录、网页目录、单个 js/html 文件和 APK；exe 和原生二进制暂不支持"
+                "这一版暂不支持这种格式（.msi/.dmg/.ipa/.appimage）；"
+                "支持 Electron 目录、网页目录、网址、APK，以及 exe / dll / ELF / Mach-O 静态体检"
             )
     path = Path(target).expanduser()
     try:
@@ -638,11 +648,13 @@ def _load_target(target: str) -> tuple[list[SourceFile], str, list[str]]:
         ext = path.suffix.lower()
         if ext in _UNSUPPORTED_BIN_EXTS:
             raise UnderstandError(
-                "这一版支持 Electron 目录、网页目录、单个 js/html 文件和 APK；exe 和原生二进制暂不支持"
+                "这一版暂不支持这种格式（.msi/.dmg/.ipa/.appimage）；"
+                "支持 Electron 目录、网页目录、网址、APK，以及 exe / dll / ELF / Mach-O 静态体检"
             )
         if ext not in (_JS_EXTS | _HTML_EXTS):
             raise UnderstandError(
-                "这一版只能分析 Electron 目录、网页目录、单个 js/html 文件或 APK 文件"
+                "这一版只能分析 Electron 目录、网页目录、单个 js/html 文件、APK、网址，"
+                "以及 exe / dll / ELF / Mach-O 原生二进制"
             )
         try:
             with path.open("rb") as fh:
@@ -2929,6 +2941,2302 @@ def _analyze_apk(target_text: str, apk_path: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# T24b 原生二进制静态体检：PE / ELF / Mach-O（只读文件头、导入表/符号表、字符串）
+# ---------------------------------------------------------------------------
+
+_NATIVE_MAX_BYTES = 64 * 1024 * 1024
+_NATIVE_STR_LIMIT = 50
+_NATIVE_SENSITIVE_PER_CATEGORY = 40
+_NATIVE_LIST_LIMIT = 50
+_NATIVE_STRING_SCAN_MAX_LEN = 4096
+_NATIVE_MAX_IMPORT_SCAN = 20000
+
+_MACHO_MAGICS: dict[bytes, tuple[int, str]] = {
+    b"\xfe\xed\xfa\xce": (32, "big"),
+    b"\xce\xfa\xed\xfe": (32, "little"),
+    b"\xfe\xed\xfa\xcf": (64, "big"),
+    b"\xcf\xfa\xed\xfe": (64, "little"),
+}
+
+
+def _bin_u16(data: bytes, off: int, endian: str = "little") -> int | None:
+    if off < 0 or off + 2 > len(data):
+        return None
+    return int.from_bytes(data[off:off + 2], "little" if endian == "little" else "big")
+
+
+def _bin_u32(data: bytes, off: int, endian: str = "little") -> int | None:
+    if off < 0 or off + 4 > len(data):
+        return None
+    return int.from_bytes(data[off:off + 4], "little" if endian == "little" else "big")
+
+
+def _bin_u64(data: bytes, off: int, endian: str = "little") -> int | None:
+    if off < 0 or off + 8 > len(data):
+        return None
+    return int.from_bytes(data[off:off + 8], "little" if endian == "little" else "big")
+
+
+def _bin_cstr(data: bytes, off: int | None, max_len: int = 512) -> str:
+    if off is None or off < 0 or off >= len(data):
+        return ""
+    end = data.find(b"\x00", off, min(len(data), off + max_len))
+    if end < 0:
+        end = min(len(data), off + max_len)
+    return data[off:end].decode("utf-8", errors="replace")
+
+
+def _bin_hex(data: bytes, off: int, n: int = 16) -> str:
+    if off < 0:
+        off = 0
+    chunk = data[off:off + n]
+    return " ".join(f"{b:02X}" for b in chunk)
+
+
+def _bin_snippet(text: str, limit: int = _SNIPPET_LIMIT) -> str:
+    value = str(text or "").replace("\x00", "")
+    if len(value) > limit:
+        return value[:limit] + "…"
+    return value
+
+
+def _native_source(filename: str, offset: int, snippet: str, encoding: str | None = None) -> dict:
+    src: dict[str, Any] = {
+        "file": filename,
+        "offset": int(offset),
+        "snippet": _bin_snippet(snippet),
+    }
+    if encoding:
+        src["encoding"] = encoding
+    return src
+
+
+def detect_binary_format(data: bytes) -> str:
+    """按文件头魔数识别原生二进制格式，返回 pe / elf / macho / 空字符串。"""
+    if not data:
+        return ""
+    if len(data) >= 2 and data[:2] == b"MZ":
+        if len(data) >= 0x40:
+            e_lfanew = _bin_u32(data, 0x3C)
+            if e_lfanew is not None and 0 <= e_lfanew <= len(data) - 4:
+                if data[e_lfanew:e_lfanew + 4] == b"PE\x00\x00":
+                    return "pe"
+        return ""
+    if data[:4] == b"\x7fELF":
+        return "elf"
+    if data[:4] in _MACHO_MAGICS or data[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        return "macho"
+    return ""
+
+
+# ---------- 壳 / 自解压特征 ----------
+
+_SECTION_PACKER_RULES: list[tuple[str, str, str]] = [
+    ("upx", "UPX", "加壳"),
+    ("aspack", "ASPack", "加壳"),
+    ("adata", "ASPack", "加壳"),
+    ("themida", "Themida", "加壳"),
+    ("winlice", "Themida/WinLicense", "加壳"),
+    ("vmp", "VMProtect", "加壳"),
+    ("mpress", "MPRESS", "加壳"),
+    ("pec2", "PECompact", "加壳"),
+    ("pecompact", "PECompact", "加壳"),
+    ("enigma", "Enigma Protector", "加壳"),
+    ("armadillo", "Armadillo", "加壳"),
+    ("petite", "Petite", "加壳"),
+    ("nsp0", "NsPack", "加壳"),
+    ("nsp1", "NsPack", "加壳"),
+    ("fsg", "FSG", "加壳"),
+    ("y0da", "yoda 壳", "加壳"),
+]
+
+_SIGNATURE_PACKER_RULES: list[tuple[str, str, tuple[bytes, ...]]] = [
+    ("UPX", "加壳", (b"UPX!",)),
+    ("ASPack", "加壳", (b"ASPack",)),
+    ("Themida/WinLicense", "加壳", (b"Themida", b"WinLicense")),
+    ("VMProtect", "加壳", (b"VMProtect",)),
+    ("MPRESS", "加壳", (b"MPRESS",)),
+    ("PECompact", "加壳", (b"PECompact",)),
+    ("Enigma Protector", "加壳", (b"Enigma protector", b"Enigma Protector")),
+    ("7-Zip 自解压", "自解压/安装包", (b"7-Zip SFX", b"7z\xbc\xaf\x27\x1c")),
+    ("WinRAR 自解压", "自解压/安装包", (b"WinRAR SFX", b"Rar!\x1a\x07")),
+    ("NSIS 安装包", "自解压/安装包", (b"Nullsoft.NSIS", b"NullsoftInst")),
+    ("Inno Setup 安装包", "自解压/安装包", (b"Inno Setup",)),
+    ("PyInstaller 打包", "自解压/安装包", (b"MEI\x0c\x0b\x0a\x0b\x0e", b"pyi-windows-manifest-filename")),
+    ("AutoIt 脚本", "自解压/安装包", (b"AU3!EA06", b"AutoIt")),
+]
+
+
+def _detect_packers(
+    data: bytes,
+    sections: list[dict] | None = None,
+    *,
+    include_section_rules: bool = True,
+) -> list[dict]:
+    """按节名和文件内特征字符串识别常见壳/自解压包装；返回 [{name, kind, evidence, offset}]。"""
+    hits: list[dict] = []
+    seen: set[str] = set()
+
+    def add(name: str, kind: str, evidence: str, offset: int) -> None:
+        if name in seen:
+            return
+        seen.add(name)
+        hits.append({"name": name, "kind": kind, "evidence": evidence, "offset": int(offset)})
+
+    if include_section_rules and sections:
+        for sec in sections:
+            sname = str(sec.get("name") or "").strip().lower()
+            if not sname:
+                continue
+            for key, display, kind in _SECTION_PACKER_RULES:
+                if key in sname:
+                    off = int(sec.get("header_offset") or 0)
+                    add(display, kind, f"节名 {sec.get('name')} 像 {display} 特征", off)
+    for name, kind, sigs in _SIGNATURE_PACKER_RULES:
+        if name in seen:
+            continue
+        for sig in sigs:
+            pos = data.find(sig)
+            if pos >= 0:
+                printable = sig.decode("latin-1", errors="replace")
+                add(name, kind, f"文件里出现特征字符串 {printable!r}", pos)
+                break
+    hits.sort(key=lambda item: item["offset"])
+    return hits
+
+
+# ---------- PE 解析 ----------
+
+_PE_MACHINE_NAMES: dict[int, str] = {
+    0x14C: "x86",
+    0x8664: "x64",
+    0xAA64: "ARM64",
+    0x01C0: "ARM",
+    0x01C4: "ARMv7",
+    0x0200: "IA64",
+    0x0166: "MIPS",
+    0x01F0: "PowerPC",
+    0x5032: "RISC-V 32",
+    0x5064: "RISC-V 64",
+}
+
+_PE_SUBSYSTEMS: dict[int, str] = {
+    1: "原生（驱动/系统，Native）",
+    2: "图形界面（GUI）",
+    3: "控制台（Console）",
+    5: "OS/2 控制台",
+    7: "POSIX",
+    9: "Windows CE",
+    10: "EFI 应用",
+    11: "EFI 启动服务",
+    12: "EFI 运行时驱动",
+    13: "EFI ROM",
+    14: "Xbox",
+    16: "Windows 启动应用",
+}
+
+
+def parse_pe(data: bytes, filename: str = "") -> dict:
+    """解析 Windows PE32/PE32+：文件头、节表、导入/导出表、壳特征（纯函数，不执行代码）。"""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise UnderstandError("不是有效的 Windows PE 文件：文件太短或缺少 MZ 标识")
+    e_lfanew = _bin_u32(data, 0x3C)
+    if e_lfanew is None or e_lfanew < 0 or e_lfanew + 24 > len(data):
+        raise UnderstandError("Windows PE 文件头被截断：DOS 头指向的 PE 头超出文件范围")
+    if data[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        raise UnderstandError("不是有效的 Windows PE 文件：在 DOS 头指向的位置没有 PE 标识")
+
+    machine_raw = _bin_u16(data, e_lfanew + 4)
+    num_sections = _bin_u16(data, e_lfanew + 6)
+    timestamp = _bin_u32(data, e_lfanew + 8)
+    size_opt = _bin_u16(data, e_lfanew + 20)
+    characteristics = _bin_u16(data, e_lfanew + 22)
+    if None in (machine_raw, num_sections, timestamp, size_opt, characteristics):
+        raise UnderstandError("Windows PE 文件头（COFF 头）被截断，读不到完整信息")
+
+    opt_off = e_lfanew + 24
+    if size_opt < 2 or opt_off + 2 > len(data):
+        raise UnderstandError("Windows PE 可选头被截断或为空")
+    opt_end = min(len(data), opt_off + size_opt)
+    opt_magic = _bin_u16(data, opt_off)
+    if opt_magic == 0x10B:
+        bits, pe_kind = 32, "PE32"
+    elif opt_magic == 0x20B:
+        bits, pe_kind = 64, "PE32+"
+    else:
+        raise UnderstandError(f"Windows PE 可选头标识不对（0x{(opt_magic or 0):04X}），不是 PE32/PE32+")
+
+    min_opt = 112 if bits == 64 else 96
+    if opt_end - opt_off < min_opt:
+        raise UnderstandError("Windows PE 可选头被截断，读不到数据目录")
+    entry_rva = _bin_u32(data, opt_off + 16) or 0
+    subsystem_off = opt_off + 68
+    subsystem_raw = _bin_u16(data, subsystem_off)
+    if subsystem_raw is None:
+        raise UnderstandError("Windows PE 可选头被截断，读不到子系统字段")
+    num_rva_off = opt_off + (108 if bits == 64 else 92)
+    num_rva = _bin_u32(data, num_rva_off)
+    if num_rva is None:
+        raise UnderstandError("Windows PE 可选头被截断，读不到数据目录数量")
+    dd_off = opt_off + (112 if bits == 64 else 96)
+    dirs: list[tuple[int, int]] = []
+    for idx in range(min(num_rva, 16)):
+        off = dd_off + idx * 8
+        if off + 8 > opt_end:
+            break
+        dirs.append((_bin_u32(data, off) or 0, _bin_u32(data, off + 4) or 0))
+
+    def dir_at(idx: int) -> tuple[int, int]:
+        return dirs[idx] if idx < len(dirs) else (0, 0)
+
+    export_dir = dir_at(0)
+    import_dir = dir_at(1)
+    security_dir = dir_at(4)
+    clr_dir = dir_at(14)
+
+    # 节表
+    sec_table_off = opt_off + size_opt
+    sections: list[dict] = []
+    if num_sections:
+        if sec_table_off + num_sections * 40 > len(data):
+            raise UnderstandError("Windows PE 节表被截断：节表超出文件范围")
+        for i in range(num_sections):
+            off = sec_table_off + i * 40
+            if off + 40 > len(data):
+                raise UnderstandError("Windows PE 节表被截断")
+            raw_name = data[off:off + 8]
+            name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            sections.append(
+                {
+                    "name": name,
+                    "virtual_size": _bin_u32(data, off + 8) or 0,
+                    "virtual_address": _bin_u32(data, off + 12) or 0,
+                    "raw_size": _bin_u32(data, off + 16) or 0,
+                    "raw_pointer": _bin_u32(data, off + 20) or 0,
+                    "characteristics": _bin_u32(data, off + 36) or 0,
+                    "header_offset": off,
+                }
+            )
+
+    size_headers = _bin_u32(data, opt_off + 60) or 0
+
+    def rva_to_offset(rva: int | None) -> int | None:
+        if rva is None or rva < 0:
+            return None
+        if rva < size_headers and rva < len(data):
+            return rva
+        for sec in sections:
+            va = sec["virtual_address"]
+            span = max(sec["virtual_size"], sec["raw_size"])
+            if va <= rva < va + span:
+                delta = rva - va
+                if delta >= sec["raw_size"]:
+                    return None
+                off = sec["raw_pointer"] + delta
+                return off if 0 <= off < len(data) else None
+        return None
+
+    parse_notes: list[str] = []
+    libraries: list[str] = []
+    library_entries: list[dict] = []
+    imports: list[dict] = []
+    exports: list[dict] = []
+    export_dll = ""
+    import_table_offset = None
+
+    # 导入表
+    imp_rva, imp_size = import_dir
+    if imp_rva and imp_size:
+        start = rva_to_offset(imp_rva)
+        if start is None:
+            parse_notes.append("导入表 RVA 指向的位置不在文件内，可能被加壳、截断或文件头被改过")
+        else:
+            import_table_offset = start
+            pos = start
+            desc_count = 0
+            while desc_count < 4096 and pos + 20 <= len(data):
+                oft = _bin_u32(data, pos) or 0
+                ts = _bin_u32(data, pos + 4) or 0
+                fwd = _bin_u32(data, pos + 8) or 0
+                name_rva = _bin_u32(data, pos + 12) or 0
+                ft = _bin_u32(data, pos + 16) or 0
+                if not any((oft, ts, fwd, name_rva, ft)):
+                    break
+                dll_off = rva_to_offset(name_rva)
+                dll = _bin_cstr(data, dll_off, 256) if dll_off is not None else ""
+                if dll and dll.lower() not in [lib.lower() for lib in libraries]:
+                    libraries.append(dll)
+                    library_entries.append(
+                        {"name": dll, "offset": int(dll_off if dll_off is not None else pos)}
+                    )
+                thunk_rva = oft or ft
+                thunk_off = rva_to_offset(thunk_rva)
+                if thunk_off is not None:
+                    entry_size = 8 if bits == 64 else 4
+                    ordinal_flag = (1 << 63) if bits == 64 else (1 << 31)
+                    j = 0
+                    while j < 4096 and len(imports) < _NATIVE_MAX_IMPORT_SCAN:
+                        entry_off = thunk_off + j * entry_size
+                        val = _bin_u64(data, entry_off) if bits == 64 else _bin_u32(data, entry_off)
+                        if val is None or val == 0:
+                            break
+                        if val & ordinal_flag:
+                            ordinal = val & 0xFFFF
+                            imports.append(
+                                {
+                                    "library": dll,
+                                    "name": f"#{ordinal}",
+                                    "ordinal": ordinal,
+                                    "offset": entry_off,
+                                    "table_offset": entry_off,
+                                    "name_offset": None,
+                                }
+                            )
+                        else:
+                            nm_off = rva_to_offset(val)
+                            # IMAGE_IMPORT_BY_NAME 前面有 2 字节 Hint，函数名从 +2 开始
+                            nm = (
+                                _bin_cstr(data, nm_off + 2, 512)
+                                if nm_off is not None
+                                else ""
+                            )
+                            if nm:
+                                imports.append(
+                                    {
+                                        "library": dll,
+                                        "name": nm,
+                                        "ordinal": None,
+                                        "offset": entry_off,
+                                        "table_offset": entry_off,
+                                        "name_offset": nm_off,
+                                    }
+                                )
+                        j += 1
+                pos += 20
+                desc_count += 1
+            if desc_count == 0:
+                parse_notes.append("导入表目录非空，但没有读到有效的导入描述符")
+            elif not libraries:
+                parse_notes.append("找到了导入描述符，但没读到依赖库名（可能被加壳或截断）")
+
+    # 导出表
+    exp_rva, exp_size = export_dir
+    if exp_rva and exp_size:
+        exp_off = rva_to_offset(exp_rva)
+        if exp_off is None or exp_off + 40 > len(data):
+            parse_notes.append("导出表 RVA 指向的位置不在文件内，读不到导出函数")
+        else:
+            name_rva = _bin_u32(data, exp_off + 12) or 0
+            base = _bin_u32(data, exp_off + 16) or 0
+            num_funcs = _bin_u32(data, exp_off + 20) or 0
+            num_names = _bin_u32(data, exp_off + 24) or 0
+            addr_funcs = _bin_u32(data, exp_off + 28) or 0
+            addr_names = _bin_u32(data, exp_off + 32) or 0
+            addr_ords = _bin_u32(data, exp_off + 36) or 0
+            export_dll = _bin_cstr(data, rva_to_offset(name_rva), 256)
+            names_off = rva_to_offset(addr_names)
+            ords_off = rva_to_offset(addr_ords)
+            funcs_off = rva_to_offset(addr_funcs)
+            if names_off is not None:
+                for i in range(min(num_names, 5000)):
+                    nrva_ptr = names_off + i * 4
+                    nrva = _bin_u32(data, nrva_ptr)
+                    if nrva is None:
+                        break
+                    nm_off = rva_to_offset(nrva)
+                    nm = _bin_cstr(data, nm_off, 512)
+                    if not nm:
+                        continue
+                    idx = _bin_u16(data, ords_off + i * 2) if ords_off is not None else None
+                    frva = None
+                    if funcs_off is not None and idx is not None:
+                        frva = _bin_u32(data, funcs_off + idx * 4)
+                    exports.append(
+                        {
+                            "name": nm,
+                            "library": export_dll,
+                            "offset": int(nm_off if nm_off is not None else nrva_ptr),
+                            "rva": frva,
+                            "ordinal": (base + idx) if idx is not None else None,
+                        }
+                    )
+            elif num_funcs:
+                parse_notes.append(f"导出表声明了 {num_funcs} 个函数，但函数名表不在文件内")
+
+    ts_val = int(timestamp or 0)
+    if ts_val:
+        try:
+            dt = datetime.datetime.fromtimestamp(ts_val, datetime.timezone.utc)
+            compile_time = dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        except (OverflowError, OSError, ValueError):
+            compile_time = f"无法换算成日期（原始值 {ts_val}）"
+    else:
+        compile_time = "未填写（0）"
+
+    is_dotnet = bool(clr_dir[1] > 0)
+    signed = bool(security_dir[1] > 0)
+    machine = _PE_MACHINE_NAMES.get(int(machine_raw or 0), f"未知机器 0x{int(machine_raw or 0):04X}")
+    subsystem_label = _PE_SUBSYSTEMS.get(int(subsystem_raw or 0), f"未知子系统（{subsystem_raw}）")
+    packers = _detect_packers(data, sections, include_section_rules=True)
+    is_upx = any(p["name"] == "UPX" for p in packers) or b"UPX!" in data
+
+    return {
+        "format": "pe",
+        "kind": pe_kind,
+        "bits": bits,
+        "magic_raw": int(opt_magic or 0),
+        "machine": machine,
+        "machine_raw": int(machine_raw or 0),
+        "pe_header_offset": int(e_lfanew),
+        "timestamp": ts_val,
+        "timestamp_offset": int(e_lfanew + 8),
+        "compile_time": compile_time,
+        "subsystem": subsystem_label,
+        "subsystem_raw": int(subsystem_raw or 0),
+        "subsystem_offset": int(subsystem_off),
+        "entry_rva": int(entry_rva),
+        "is_dll": bool(int(characteristics or 0) & 0x2000),
+        "characteristics": int(characteristics or 0),
+        "is_dotnet": is_dotnet,
+        "clr_dir": {"rva": clr_dir[0], "size": clr_dir[1], "offset": int(dd_off + 14 * 8)},
+        "signed": signed,
+        "security_dir": {
+            "rva_or_offset": security_dir[0],
+            "size": security_dir[1],
+            "offset": int(dd_off + 4 * 8),
+        },
+        "sections": sections,
+        "section_table_offset": int(sec_table_off),
+        "libraries": libraries,
+        "library_entries": library_entries,
+        "imports": imports,
+        "import_table_offset": import_table_offset,
+        "exports": exports,
+        "export_dll": export_dll,
+        "packers": packers,
+        "is_upx": bool(is_upx),
+        "parse_notes": parse_notes,
+        "data_dirs": dirs,
+    }
+
+
+# ---------- ELF 解析 ----------
+
+_ELF_MACHINES: dict[int, str] = {
+    0: "未知",
+    2: "SPARC",
+    3: "x86",
+    8: "MIPS",
+    20: "PowerPC",
+    21: "PowerPC64",
+    22: "S390",
+    40: "ARM",
+    42: "SuperH",
+    50: "IA-64",
+    62: "x86-64",
+    183: "ARM64",
+    243: "RISC-V",
+    258: "LoongArch",
+}
+
+
+def _elf_parse_symbols(
+    data: bytes,
+    sections: list[dict],
+    sec: dict,
+    endian: str,
+    bits: int,
+) -> list[dict]:
+    """解析 ELF 的一个符号表节（.dynsym / .symtab），返回 [{name, offset, index, shndx, info, type, bind}]。"""
+    link = int(sec.get("link") or 0)
+    strtab = sections[link] if 0 <= link < len(sections) else None
+    if strtab is None or strtab.get("type") != 3:
+        strtab = next((s for s in sections if s.get("type") == 3), None)
+    if strtab is None:
+        return []
+    entsize = int(sec.get("entsize") or 0) or (24 if bits == 64 else 16)
+    if entsize < (24 if bits == 64 else 16):
+        return []
+    offset = int(sec.get("offset") or 0)
+    size = int(sec.get("size") or 0)
+    if offset < 0 or offset >= len(data):
+        return []
+    size = min(size, len(data) - offset)
+    count = min(size // entsize, 200000)
+    str_off = int(strtab.get("offset") or 0)
+    str_size = int(strtab.get("size") or 0)
+    out: list[dict] = []
+    for i in range(count):
+        off = offset + i * entsize
+        if off + entsize > len(data):
+            break
+        st_name = _bin_u32(data, off, endian) or 0
+        if st_name == 0 or st_name >= str_size:
+            continue
+        name = _bin_cstr(data, str_off + st_name, 512)
+        if not name:
+            continue
+        if bits == 64:
+            st_info = data[off + 4]
+            st_shndx = _bin_u16(data, off + 6, endian) or 0
+        else:
+            st_info = data[off + 12]
+            st_shndx = _bin_u16(data, off + 14, endian) or 0
+        out.append(
+            {
+                "name": name,
+                "offset": off,
+                "index": i,
+                "shndx": st_shndx,
+                "info": st_info,
+                "bind": st_info >> 4,
+                "type": st_info & 0x0F,
+            }
+        )
+        if len(out) >= _NATIVE_MAX_IMPORT_SCAN:
+            break
+    return out
+
+
+def parse_elf(data: bytes, filename: str = "") -> dict:
+    """解析 ELF32/ELF64 文件头、节表、.dynamic 依赖库和 .dynsym/.symtab 符号。"""
+    if len(data) < 16 or data[:4] != b"\x7fELF":
+        raise UnderstandError("不是有效的 ELF 文件：缺少 \\x7fELF 文件头")
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class not in (1, 2):
+        raise UnderstandError("ELF 文件头里的位数标识无效（EI_CLASS 只能是 1=32 位或 2=64 位）")
+    if ei_data not in (1, 2):
+        raise UnderstandError("ELF 文件头里的字节序标识无效（EI_DATA 只能是 1=小端或 2=大端）")
+    bits = 64 if ei_class == 2 else 32
+    endian = "little" if ei_data == 1 else "big"
+    header_size = 64 if bits == 64 else 52
+    if len(data) < header_size:
+        raise UnderstandError(
+            f"ELF 文件头被截断：只有 {len(data)} 字节，{bits} 位 ELF 头需要 {header_size} 字节"
+        )
+    e_type = _bin_u16(data, 16, endian)
+    e_machine = _bin_u16(data, 18, endian)
+    e_version = _bin_u32(data, 20, endian)
+    if None in (e_type, e_machine, e_version):
+        raise UnderstandError("ELF 文件头被截断，读不到类型或机器字段")
+    if bits == 64:
+        entry = _bin_u64(data, 24, endian) or 0
+        phoff = _bin_u64(data, 32, endian) or 0
+        shoff = _bin_u64(data, 40, endian) or 0
+        phentsize = _bin_u16(data, 54, endian) or 0
+        phnum = _bin_u16(data, 56, endian) or 0
+        shentsize = _bin_u16(data, 58, endian) or 0
+        shnum = _bin_u16(data, 60, endian) or 0
+        shstrndx = _bin_u16(data, 62, endian) or 0
+    else:
+        entry = _bin_u32(data, 24, endian) or 0
+        phoff = _bin_u32(data, 28, endian) or 0
+        shoff = _bin_u32(data, 32, endian) or 0
+        phentsize = _bin_u16(data, 42, endian) or 0
+        phnum = _bin_u16(data, 44, endian) or 0
+        shentsize = _bin_u16(data, 46, endian) or 0
+        shnum = _bin_u16(data, 48, endian) or 0
+        shstrndx = _bin_u16(data, 50, endian) or 0
+
+    parse_notes: list[str] = []
+    has_interp = False
+    has_dynamic_phdr = False
+    expected_ph = 56 if bits == 64 else 32
+    if phoff and phnum:
+        if phentsize < expected_ph or phoff + phnum * phentsize > len(data):
+            parse_notes.append("ELF 程序头表不完整或超出文件范围，可能被截断")
+        else:
+            for i in range(min(phnum, 2048)):
+                off = phoff + i * phentsize
+                p_type = _bin_u32(data, off, endian)
+                if p_type == 3:
+                    has_interp = True
+                elif p_type == 2:
+                    has_dynamic_phdr = True
+
+    if e_type == 1:
+        type_short = "可重定位"
+        type_label = "可重定位目标文件（.o）"
+        is_pie = False
+    elif e_type == 2:
+        type_short = "可执行"
+        type_label = "可执行文件（ET_EXEC）"
+        is_pie = False
+    elif e_type == 3:
+        if has_interp:
+            type_short = "PIE"
+            type_label = "PIE 可执行文件（ET_DYN，带程序解释器）"
+            is_pie = True
+        else:
+            type_short = "动态库"
+            type_label = "动态库（ET_DYN）"
+            is_pie = False
+    elif e_type == 4:
+        type_short = "core"
+        type_label = "core 核心转储（ET_CORE）"
+        is_pie = False
+    else:
+        type_short = f"未知（{e_type}）"
+        type_label = f"未知类型（e_type={e_type}）"
+        is_pie = False
+
+    # 节表
+    sections: list[dict] = []
+    if shoff and shnum:
+        expected_sh = 64 if bits == 64 else 40
+        ent = shentsize if shentsize >= expected_sh else expected_sh
+        if shoff + shnum * ent > len(data):
+            raise UnderstandError("ELF 节表被截断：节表超出文件范围")
+        for i in range(min(shnum, 65535)):
+            off = shoff + i * ent
+            name_off = _bin_u32(data, off, endian) or 0
+            sh_type = _bin_u32(data, off + 4, endian) or 0
+            if bits == 64:
+                sh_flags = _bin_u64(data, off + 8, endian) or 0
+                sh_addr = _bin_u64(data, off + 16, endian) or 0
+                sh_offset = _bin_u64(data, off + 24, endian) or 0
+                sh_size = _bin_u64(data, off + 32, endian) or 0
+                sh_link = _bin_u32(data, off + 40, endian) or 0
+                sh_info = _bin_u32(data, off + 44, endian) or 0
+                sh_entsize = _bin_u64(data, off + 56, endian) or 0
+            else:
+                sh_flags = _bin_u32(data, off + 8, endian) or 0
+                sh_addr = _bin_u32(data, off + 12, endian) or 0
+                sh_offset = _bin_u32(data, off + 16, endian) or 0
+                sh_size = _bin_u32(data, off + 20, endian) or 0
+                sh_link = _bin_u32(data, off + 24, endian) or 0
+                sh_info = _bin_u32(data, off + 28, endian) or 0
+                sh_entsize = _bin_u32(data, off + 36, endian) or 0
+            sections.append(
+                {
+                    "name": "",
+                    "name_offset": name_off,
+                    "type": sh_type,
+                    "flags": sh_flags,
+                    "addr": sh_addr,
+                    "offset": sh_offset,
+                    "size": sh_size,
+                    "link": sh_link,
+                    "info": sh_info,
+                    "entsize": sh_entsize,
+                    "header_offset": off,
+                }
+            )
+        if 0 <= shstrndx < len(sections) and sections[shstrndx]["type"] == 3:
+            shstr = sections[shstrndx]
+            shstr_off = int(shstr["offset"])
+            shstr_size = int(shstr["size"])
+            for sec in sections:
+                noff = int(sec["name_offset"])
+                if 0 <= noff < shstr_size:
+                    sec["name"] = _bin_cstr(data, shstr_off + noff, 128)
+    else:
+        parse_notes.append("ELF 没有节表（e_shoff 或 e_shnum 为 0），读不到节名、依赖库和符号表")
+
+    sh_type_symtab = 2
+    sh_type_dynsym = 11
+    sh_type_dynamic = 6
+    symtab_sec = next((s for s in sections if s["type"] == sh_type_symtab), None)
+    dynsym_sec = next((s for s in sections if s["type"] == sh_type_dynsym), None)
+    has_symtab = symtab_sec is not None
+    stripped = not has_symtab
+
+    libraries: list[str] = []
+    library_entries: list[dict] = []
+    soname = ""
+    rpath = ""
+    dynamic_sec = next((s for s in sections if s["type"] == sh_type_dynamic), None)
+    if dynamic_sec is not None:
+        link = int(dynamic_sec.get("link") or 0)
+        dynstr = sections[link] if 0 <= link < len(sections) and sections[link]["type"] == 3 else None
+        if dynstr is None:
+            dynstr = next((s for s in sections if s["type"] == 3), None)
+        dyn_off = int(dynamic_sec.get("offset") or 0)
+        dyn_size = int(dynamic_sec.get("size") or 0)
+        if dyn_off + dyn_size > len(data):
+            parse_notes.append("ELF 动态段超出文件范围，依赖库可能读不全")
+        entsize = int(dynamic_sec.get("entsize") or 0) or (16 if bits == 64 else 8)
+        count = min(dyn_size // entsize if entsize else 0, 8192)
+        for i in range(count):
+            off = dyn_off + i * entsize
+            if bits == 64:
+                tag = _bin_u64(data, off, endian)
+                val = _bin_u64(data, off + 8, endian)
+            else:
+                tag = _bin_u32(data, off, endian)
+                val = _bin_u32(data, off + 4, endian)
+            if tag is None or val is None or tag == 0:
+                break
+            if tag not in (1, 14, 15, 29):
+                continue
+            if dynstr is None:
+                continue
+            soff = int(dynstr.get("offset") or 0) + int(val)
+            text = _bin_cstr(data, soff, 512)
+            if tag == 1 and text:
+                if text.lower() not in [lib.lower() for lib in libraries]:
+                    libraries.append(text)
+                    library_entries.append({"name": text, "offset": soff})
+            elif tag == 14 and text:
+                soname = text
+            elif tag in (15, 29) and text and not rpath:
+                rpath = text
+    elif has_dynamic_phdr:
+        parse_notes.append("ELF 有 PT_DYNAMIC 但没找到节表里的 .dynamic 段，没读到依赖库列表")
+    elif sections:
+        parse_notes.append("没有 .dynamic 动态段（可能是静态链接），读不到依赖库列表")
+
+    imports: list[dict] = []
+    exports: list[dict] = []
+    dynsym_entries: list[dict] = []
+    symtab_entries: list[dict] = []
+    if dynsym_sec is not None:
+        dynsym_entries = _elf_parse_symbols(data, sections, dynsym_sec, endian, bits)
+        for ent in dynsym_entries:
+            if ent["shndx"] == 0:
+                imports.append(
+                    {
+                        "library": "",
+                        "name": ent["name"],
+                        "ordinal": None,
+                        "offset": ent["offset"],
+                        "table_offset": ent["offset"],
+                        "name_offset": None,
+                        "index": ent["index"],
+                    }
+                )
+            elif ent["bind"] in (1, 2) and ent["type"] in (0, 1, 2):
+                exports.append(
+                    {
+                        "name": ent["name"],
+                        "library": soname,
+                        "offset": ent["offset"],
+                        "index": ent["index"],
+                    }
+                )
+    else:
+        parse_notes.append("没有 .dynsym 动态符号表（可能静态链接、被裁剪或加壳），动态导入函数读不到")
+    if symtab_sec is not None:
+        symtab_entries = _elf_parse_symbols(data, sections, symtab_sec, endian, bits)
+        # 只有没有 .dynsym 时，才用 .symtab 里的未定义符号兜底当导入
+        if not dynsym_entries:
+            for ent in symtab_entries:
+                if ent["shndx"] == 0:
+                    imports.append(
+                        {
+                            "library": "",
+                            "name": ent["name"],
+                            "ordinal": None,
+                            "offset": ent["offset"],
+                            "table_offset": ent["offset"],
+                            "name_offset": None,
+                            "index": ent["index"],
+                        }
+                    )
+                elif ent["bind"] in (1, 2) and ent["type"] == 2:
+                    exports.append(
+                        {
+                            "name": ent["name"],
+                            "library": soname,
+                            "offset": ent["offset"],
+                            "index": ent["index"],
+                        }
+                    )
+
+    machine = _ELF_MACHINES.get(int(e_machine or 0), f"未知机器 {e_machine}")
+    packers = _detect_packers(data, None, include_section_rules=False)
+    is_upx = any(p["name"] == "UPX" for p in packers) or b"UPX!" in data
+
+    return {
+        "format": "elf",
+        "bits": bits,
+        "endian": endian,
+        "machine": machine,
+        "machine_raw": int(e_machine or 0),
+        "type": type_short,
+        "type_label": type_label,
+        "type_raw": int(e_type or 0),
+        "is_pie": is_pie,
+        "entry": int(entry or 0),
+        "has_interp": has_interp,
+        "stripped": stripped,
+        "has_symtab": has_symtab,
+        "symtab_section_offset": int(symtab_sec["header_offset"]) if symtab_sec else None,
+        "dynsym_section_offset": int(dynsym_sec["header_offset"]) if dynsym_sec else None,
+        "shoff": int(shoff or 0),
+        "shnum": int(shnum or 0),
+        "sections": sections,
+        "libraries": libraries,
+        "library_entries": library_entries,
+        "soname": soname,
+        "rpath": rpath,
+        "imports": imports,
+        "exports": exports,
+        "symbol_count": len(dynsym_entries) + len(symtab_entries),
+        "packers": packers,
+        "is_upx": bool(is_upx),
+        "parse_notes": parse_notes,
+    }
+
+
+# ---------- Mach-O 解析 ----------
+
+_MACHO_CPU_NAMES: dict[int, str] = {
+    7: "x86",
+    0x01000007: "x86_64",
+    12: "ARM",
+    0x0100000C: "ARM64",
+    18: "PowerPC",
+    0x01000012: "PowerPC64",
+    0x0200000C: "ARM64_32",
+}
+
+_MACHO_FILETYPES: dict[int, str] = {
+    1: "目标文件（.o）",
+    2: "可执行文件",
+    3: "固定 VM 库",
+    4: "core 转储",
+    5: "预加载可执行文件",
+    6: "动态库（dylib）",
+    7: "动态链接器",
+    8: "bundle / 插件",
+    9: "dylib stub",
+    10: "调试符号文件（dSYM）",
+    11: "内核扩展（kext）",
+}
+
+
+def _parse_macho_slice(data: bytes, base: int, size: int) -> dict:
+    """解析单个 Mach-O 切片（thin 文件 base=0；fat 文件 base 为切片起点）。"""
+    if base < 0 or base + 28 > len(data):
+        raise UnderstandError("Mach-O 文件头被截断，读不到完整的 mach_header")
+    magic = data[base:base + 4]
+    if magic not in _MACHO_MAGICS:
+        raise UnderstandError("不是有效的 Mach-O 文件：文件头魔数不匹配")
+    bits, endian = _MACHO_MAGICS[magic]
+    header_size = 32 if bits == 64 else 28
+    if base + header_size > len(data):
+        raise UnderstandError(f"Mach-O 文件头被截断：{bits} 位 Mach-O 头需要 {header_size} 字节")
+    cputype = _bin_u32(data, base + 4, endian)
+    cpusub = _bin_u32(data, base + 8, endian)
+    filetype = _bin_u32(data, base + 12, endian)
+    ncmds = _bin_u32(data, base + 16, endian)
+    sizeofcmds = _bin_u32(data, base + 20, endian)
+    flags = _bin_u32(data, base + 24, endian)
+    if None in (cputype, cpusub, filetype, ncmds, sizeofcmds, flags):
+        raise UnderstandError("Mach-O 文件头被截断")
+
+    slice_end = len(data)
+    if size and base + size <= len(data):
+        slice_end = base + size
+    pos = base + header_size
+    end = min(slice_end, pos + int(sizeofcmds or 0))
+    parse_notes: list[str] = []
+    libraries: list[str] = []
+    library_entries: list[dict] = []
+    imports: list[dict] = []
+    exports: list[dict] = []
+    has_symtab = False
+    has_chained_fixups = False
+    has_dyld_info = False
+    symoff = nsyms = stroff = strsize = None
+    install_name = ""
+
+    for _ in range(min(int(ncmds or 0), 4096)):
+        if pos + 8 > end:
+            break
+        cmd = _bin_u32(data, pos, endian)
+        cmdsize = _bin_u32(data, pos + 4, endian)
+        if cmd is None or cmdsize is None or cmdsize < 8 or pos + cmdsize > end:
+            parse_notes.append("Mach-O 加载命令表不完整，后面的命令没有解析")
+            break
+        if cmd in (0xC, 0x80000018, 0x8000001F, 0x20, 0x80000023, 0xD):
+            name_off = _bin_u32(data, pos + 8, endian) or 0
+            if 0 < name_off < cmdsize:
+                dylib_name = _bin_cstr(data, pos + name_off, min(512, cmdsize - name_off))
+                if dylib_name and cmd == 0xD:
+                    install_name = dylib_name
+                elif dylib_name and dylib_name.lower() not in [lib.lower() for lib in libraries]:
+                    libraries.append(dylib_name)
+                    library_entries.append({"name": dylib_name, "offset": pos + name_off})
+        elif cmd == 0x2:
+            symoff = _bin_u32(data, pos + 8, endian)
+            nsyms = _bin_u32(data, pos + 12, endian)
+            stroff = _bin_u32(data, pos + 16, endian)
+            strsize = _bin_u32(data, pos + 20, endian)
+            has_symtab = True
+        elif cmd == 0x80000034:
+            has_chained_fixups = True
+        elif cmd in (0x22, 0x80000022):
+            has_dyld_info = True
+        pos += cmdsize
+
+    if has_symtab and nsyms and symoff is not None and stroff is not None:
+        sym_abs = base + symoff
+        str_abs = base + stroff
+        strsize_val = int(strsize or 0)
+        ent_size = 16 if bits == 64 else 12
+        if sym_abs < 0 or str_abs < 0 or str_abs + strsize_val > slice_end or sym_abs >= slice_end:
+            parse_notes.append("Mach-O 符号表或字符串表超出文件范围，导入函数可能读不全")
+        else:
+            count = min(int(nsyms), 200000)
+            for i in range(count):
+                off = sym_abs + i * ent_size
+                if off + ent_size > slice_end:
+                    break
+                strx = _bin_u32(data, off, endian) or 0
+                if strx == 0 or strx >= strsize_val:
+                    continue
+                n_type = data[off + 4]
+                name = _bin_cstr(data, str_abs + strx, 512)
+                if not name:
+                    continue
+                is_ext = bool(n_type & 0x01)
+                kind = n_type & 0x0E
+                if kind == 0 and is_ext:
+                    imports.append(
+                        {
+                            "library": "",
+                            "name": name,
+                            "ordinal": None,
+                            "offset": off,
+                            "table_offset": off,
+                            "name_offset": str_abs + strx,
+                            "index": i,
+                        }
+                    )
+                elif kind == 0x0E and is_ext:
+                    exports.append(
+                        {
+                            "name": name,
+                            "library": install_name,
+                            "offset": off,
+                            "index": i,
+                        }
+                    )
+                if len(imports) >= _NATIVE_MAX_IMPORT_SCAN:
+                    break
+    if not has_symtab or not nsyms:
+        parse_notes.append("没有 LC_SYMTAB 符号表或符号数为 0（可能已 strip），读不到导入函数列表")
+    if not imports and has_chained_fixups:
+        parse_notes.append("Mach-O 使用 LC_DYLD_CHAINED_FIXUPS 新式绑定结构，本次没有解析，导入函数列表可能不完整")
+    if not imports and has_dyld_info and has_symtab:
+        parse_notes.append("Mach-O 的动态符号位于 LC_DYLD_INFO 压缩结构里，本次没有解析，导入函数列表可能不完整")
+    if pos < end and int(sizeofcmds or 0) > 0 and not parse_notes:
+        parse_notes.append("Mach-O 加载命令表没有按声明大小读完，可能被截断")
+
+    cpu_label = _MACHO_CPU_NAMES.get(int(cputype or 0), f"未知 CPU 0x{int(cputype or 0):08X}")
+    filetype_label = _MACHO_FILETYPES.get(int(filetype or 0), f"未知类型（{filetype}）")
+    stripped = not has_symtab or not nsyms
+    packers = _detect_packers(data, None, include_section_rules=False)
+    is_upx = any(p["name"] == "UPX" for p in packers) or b"UPX!" in data
+
+    return {
+        "format": "macho",
+        "bits": bits,
+        "endian": endian,
+        "cpu": cpu_label,
+        "cpu_raw": int(cputype or 0),
+        "cpusub_raw": int(cpusub or 0),
+        "filetype": filetype_label,
+        "filetype_raw": int(filetype or 0),
+        "flags": int(flags or 0),
+        "slice_offset": int(base),
+        "slice_size": int(size or (slice_end - base)),
+        "header_offset": int(base),
+        "stripped": stripped,
+        "has_symtab": has_symtab,
+        "symtab_offset": int(base + symoff) if has_symtab and symoff is not None else None,
+        "libraries": libraries,
+        "library_entries": library_entries,
+        "install_name": install_name,
+        "imports": imports,
+        "exports": exports,
+        "packers": packers,
+        "is_upx": bool(is_upx),
+        "parse_notes": parse_notes,
+        "is_fat": False,
+        "slices": [],
+    }
+
+
+def parse_macho(data: bytes, filename: str = "") -> dict:
+    """解析 Mach-O（thin 或 CAFEBABE 通用/fat 二进制）的文件头、依赖库和符号表。"""
+    if len(data) < 4:
+        raise UnderstandError("Mach-O 文件太短，读不到文件头魔数")
+    magic = data[:4]
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        endian = "big" if magic == b"\xca\xfe\xba\xbe" else "little"
+        nfat = _bin_u32(data, 4, endian)
+        if nfat is None or nfat <= 0 or nfat > 64:
+            raise UnderstandError(
+                "文件头是 CAFEBABE，但架构数量不合理；可能是 Java class 文件或已损坏的 Mach-O 通用二进制"
+            )
+        if 8 + nfat * 20 > len(data):
+            raise UnderstandError("Mach-O 通用二进制的架构表被截断")
+        slice_results: list[tuple[int, int, dict]] = []
+        for i in range(nfat):
+            off = 8 + i * 20
+            slice_off = _bin_u32(data, off + 8, endian)
+            slice_size = _bin_u32(data, off + 12, endian)
+            if slice_off is None or slice_size is None:
+                raise UnderstandError("Mach-O 通用二进制架构表被截断")
+            if slice_off + slice_size > len(data) or slice_size < 28:
+                raise UnderstandError("Mach-O 通用二进制的架构表损坏或切片超出文件范围")
+            if data[slice_off:slice_off + 4] not in _MACHO_MAGICS:
+                raise UnderstandError("Mach-O 通用二进制里的切片不是有效的 Mach-O")
+            parsed = _parse_macho_slice(data, slice_off, slice_size)
+            slice_results.append((slice_off, slice_size, parsed))
+
+        primary = dict(slice_results[0][2])
+        all_libs: list[str] = []
+        all_lib_entries: list[dict] = []
+        all_imports: list[dict] = []
+        all_exports: list[dict] = []
+        all_notes: list[str] = []
+        seen_imports: set[tuple[str, int]] = set()
+        seen_exports: set[str] = set()
+        slices: list[dict] = []
+        for slice_off, slice_size, item in slice_results:
+            slices.append(
+                {
+                    "cpu": item["cpu"],
+                    "bits": item["bits"],
+                    "filetype": item["filetype"],
+                    "offset": slice_off,
+                    "size": slice_size,
+                }
+            )
+            for lib in item["libraries"]:
+                if lib.lower() not in [x.lower() for x in all_libs]:
+                    all_libs.append(lib)
+            for ent in item["library_entries"]:
+                if not any(x["name"].lower() == ent["name"].lower() and x["offset"] == ent["offset"] for x in all_lib_entries):
+                    all_lib_entries.append(ent)
+            for imp in item["imports"]:
+                key = (str(imp.get("name") or "").lower(), int(imp.get("offset") or 0))
+                if key not in seen_imports:
+                    seen_imports.add(key)
+                    all_imports.append(imp)
+            for exp in item["exports"]:
+                name = str(exp.get("name") or "").lower()
+                if name not in seen_exports:
+                    seen_exports.add(name)
+                    all_exports.append(exp)
+            for note in item["parse_notes"]:
+                if note not in all_notes:
+                    all_notes.append(note)
+        primary["libraries"] = all_libs
+        primary["library_entries"] = all_lib_entries
+        primary["imports"] = all_imports
+        primary["exports"] = all_exports
+        primary["parse_notes"] = all_notes
+        primary["is_fat"] = True
+        primary["slices"] = slices
+        primary["stripped"] = all(bool(item["stripped"]) for _o, _s, item in slice_results)
+        return primary
+    return _parse_macho_slice(data, 0, len(data))
+
+
+# ---------- 敏感 API 分类 ----------
+
+_NATIVE_EXACT_RULES: dict[str, set[str]] = {
+    "进程/命令执行": {
+        "createprocessa", "createprocessw", "createprocessinternalw", "winexec",
+        "shellexecutea", "shellexecutew", "shellexecuteexa", "shellexecuteexw",
+        "system", "popen", "_popen", "execl", "execle", "execlp", "execv", "execve",
+        "execvp", "execvpe", "posix_spawn", "posix_spawnp",
+        "createprocessasuser", "createprocessasuserw", "createprocesswithtokenw",
+    },
+    "写/删文件": {
+        "writefile", "writefileex", "deletefilea", "deletefilew", "deletefile",
+        "movefilea", "movefilew", "movefileexa", "movefileexw",
+        "copyfilea", "copyfilew", "copyfileexa", "copyfileexw",
+        "removedirectorya", "removedirectoryw", "createdirectorya", "createdirectoryw",
+        "createdirectoryexa", "createdirectoryexw", "setfileattributesa", "setfileattributesw",
+        "replacefilea", "replacefilew", "truncate", "ftruncate", "unlink", "unlinkat",
+        "remove", "rename", "renameat", "creat", "fopen", "fopen64", "fwrite",
+        "write", "pwrite", "pwrite64", "chmod", "fchmod", "symlink", "link", "mkdir", "rmdir",
+    },
+    "注册表": set(),
+    "网络": {
+        "wsastartup", "socket", "connect", "send", "recv", "sendto", "recvfrom",
+        "bind", "listen", "accept", "shutdown", "getsockname", "getpeername",
+        "inet_addr", "inet_pton", "inet_ntop", "getaddrinfo", "freeaddrinfo",
+        "gethostbyname", "gethostbyaddr", "gethostname",
+        "curl_easy_init", "curl_easy_setopt", "curl_easy_perform", "curl_easy_cleanup",
+        "curl_global_init", "curl_slist_append", "ssl_new", "ssl_connect", "ssl_read", "ssl_write",
+    },
+    "键盘钩子/截图": {
+        "setwindowshookex", "setwindowshookexa", "setwindowshookexw",
+        "unhookwindowshookex", "callnexthookex", "getasynckeystate",
+        "getkeystate", "getkeyboardstate", "keybd_event", "sendinput",
+        "bitblt", "stretchblt", "printwindow", "getdc", "getwindowdc",
+        "createcompatiblebitmap", "createcompatiblebitmap", "getrawinputdata",
+    },
+    "服务/驱动": {
+        "openscmanager", "openscmanagera", "openscmanagerw",
+        "createservice", "createservicea", "createservicew", "createserviceexa", "createserviceexw",
+        "openservice", "openservicea", "openservicew",
+        "startservice", "startservicea", "startservicew",
+        "controlservice", "controlserviceex", "deleteservice",
+        "changeserviceconfig", "changeserviceconfiga", "changeserviceconfigw",
+        "changeserviceconfigex", "queryserviceconfig", "queryservicestatus",
+        "setservicestatus", "registerservicectrlex", "registerservicectrlexa",
+        "registerservicectrlexw", "deviceiocontrol", "ntloaddriver", "zwloaddriver",
+        "loaddriver", "unloaddriver",
+    },
+    "提权/令牌": {
+        "adjusttokenprivileges", "lookupprivilegevaluea", "lookupprivilegevaluew",
+        "lookupaccountnamea", "lookupaccountnamew", "openprocesstoken", "openthreadtoken",
+        "impersonateloggedonuser", "duplicatetoken", "duplicatetokenex",
+        "createtoken", "settokeninformation", "gettokeninformation", "checktokenmembership",
+        "setuid", "setgid", "seteuid", "setegid", "setresuid", "setresgid",
+        "setreuid", "setregid", "setgroups", "capset", "createprocesswithtokenw",
+    },
+    "加解密": {
+        "crypt", "crypt_r", "md5", "md5init", "md5update", "md5final",
+        "sha1", "sha1init", "sha1update", "sha1final",
+        "sha256", "sha256init", "sha256update", "sha256final",
+        "hmac", "hmacinit", "aes_encrypt", "aes_decrypt",
+        "aes_set_encrypt_key", "aes_set_decrypt_key",
+        "rsa_public_encrypt", "rsa_private_decrypt", "rand_bytes",
+    },
+    "反调试": {
+        "isdebuggerpresent", "checkremotedebuggerpresent",
+        "ntqueryinformationprocess", "zwqueryinformationprocess",
+        "outputdebugstring", "outputdebugstringa", "outputdebugstringw",
+        "debugactiveprocess", "debugactiveprocessstop", "debugbreak", "debugbreakprocess",
+        "ptrace", "sysctl", "task_info", "vm_read", "vm_read_overwrite",
+    },
+    "动态加载/内存注入": {
+        "loadlibrary", "loadlibrarya", "loadlibraryw", "loadlibraryexa", "loadlibraryexw",
+        "getprocaddress", "freelibrary", "virtualalloc", "virtualallocex",
+        "virtualprotect", "virtualprotectex", "virtualfree",
+        "writeprocessmemory", "readprocessmemory", "createremotethread",
+        "createremotethreadex", "openprocess", "ntcreatethreadex", "queueuserapc",
+        "setthreadcontext", "suspendthread", "resumethread",
+        "dlopen", "dlsym", "dlclose", "mmap", "mmap64", "mprotect", "munmap",
+        "memfd_create", "process_vm_writev", "process_vm_readv", "shm_open",
+    },
+}
+
+_NATIVE_PREFIX_RULES: dict[str, tuple[str, ...]] = {
+    "注册表": (
+        "regopenkey", "regsetvalue", "regcreatekey", "regdeletekey", "regdeletevalue",
+        "regqueryvalue", "regenum", "reggetvalue", "regsavekey", "regrestorekey",
+        "regloadkey", "regunloadkey", "regflushkey", "regconnectregistry", "regdisableseeth",
+    ),
+    "网络": (
+        "winhttp", "wininet", "urldownloadto", "internetopen", "internetconnect",
+        "internetsetoption", "httpopenrequest", "httpsendrequest", "internetreadfile",
+        "internetopenurl", "internetquerydataavailable", "wsa", "httpapi",
+    ),
+    "加解密": (
+        "crypt", "bcrypt", "ncrypt", "evp_", "aes_", "rsa_", "sha256", "sha1", "md5",
+        "gcry_", "openssl_",
+    ),
+    "反调试": ("ntqueryinformation", "zwqueryinformation"),
+    "进程/命令执行": ("createprocess", "shellexecute"),
+}
+
+
+def _normalize_native_api(name: str) -> str:
+    raw = str(name or "").strip()
+    if not raw or raw.startswith("#"):
+        return ""
+    raw = raw.split("@", 1)[0]
+    raw = re.sub(r"@\d+$", "", raw)
+    return raw.lstrip("_").lower()
+
+
+def classify_native_api(name: str) -> list[str]:
+    """把一个导入/导出函数名归入敏感动作类别；不认识返回空列表。"""
+    key = _normalize_native_api(name)
+    if not key:
+        return []
+    cats: list[str] = []
+    for category, names in _NATIVE_EXACT_RULES.items():
+        if key in names:
+            cats.append(category)
+    for category, prefixes in _NATIVE_PREFIX_RULES.items():
+        if category in cats:
+            continue
+        if any(key.startswith(prefix) for prefix in prefixes):
+            cats.append(category)
+    # 保持类别顺序稳定：按规则表顺序
+    order = (
+        "进程/命令执行", "写/删文件", "注册表", "网络", "键盘钩子/截图",
+        "服务/驱动", "提权/令牌", "加解密", "反调试", "动态加载/内存注入",
+    )
+    cats.sort(key=lambda c: order.index(c) if c in order else 99)
+    return cats
+
+
+def find_native_sensitive_actions(candidates: list[dict]) -> list[dict]:
+    """从导入/导出表条目里找出敏感 API，返回 [{category, api, library, offset, ...}]。"""
+    findings: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in candidates or []:
+        name = str(item.get("name") or "")
+        if not name or name.startswith("#"):
+            continue
+        cats = classify_native_api(name)
+        if not cats:
+            continue
+        library = str(item.get("library") or "")
+        norm = _normalize_native_api(name)
+        for category in cats:
+            key = (category, norm, library.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(
+                {
+                    "category": category,
+                    "api": name,
+                    "library": library,
+                    "offset": int(item.get("offset") or 0),
+                    "table_offset": item.get("table_offset", item.get("offset")),
+                    "name_offset": item.get("name_offset"),
+                }
+            )
+    return findings
+
+
+# ---------- 字符串扫描（ASCII + UTF-16LE） ----------
+
+_NATIVE_STRING_RE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}|[\x20-\x7e]{4,}")
+_NATIVE_URL_RE = re.compile(r"https?://[^\s'\"<>\\\)\]\},;]+", re.I)
+_NATIVE_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_NATIVE_WINPATH_RE = re.compile(r"[A-Za-z]:\\[A-Za-z0-9_.$~()\-\\ ]+")
+_NATIVE_REGISTRY_RE = re.compile(
+    r"(?:HKEY_(?:LOCAL_MACHINE|CURRENT_USER|CLASSES_ROOT|USERS|CURRENT_CONFIG)|"
+    r"HKLM|HKCU|HKCR|HKU|HKCC)\\[A-Za-z0-9_.\\-]+",
+    re.I,
+)
+_NATIVE_ARG_LONG_RE = re.compile(r"--?[A-Za-z][A-Za-z0-9_-]*")
+_NATIVE_ARG_SLASH_RE = re.compile(r"/[A-Za-z][A-Za-z0-9_-]*")
+
+_COMMON_UNIX_DIRS = {
+    "/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/tmp", "/dev", "/proc",
+    "/sys", "/var", "/opt", "/home", "/root", "/app", "/system", "/library",
+    "/users", "/private", "/applications",
+}
+
+
+def _new_string_bucket() -> dict:
+    return {"items": [], "seen": set(), "total": 0}
+
+
+def scan_binary_strings(data: bytes, filename: str = "") -> dict:
+    """扫 ASCII / UTF-16LE 字符串里的网址、IP、邮箱、Windows 路径、命令行参数、注册表路径。
+
+    每类按值去重并保留首次出现偏移；items 只保留前 50 条，total 记录去重后的总数。
+    """
+    buckets: dict[str, dict] = {
+        "urls": _new_string_bucket(),
+        "ips": _new_string_bucket(),
+        "emails": _new_string_bucket(),
+        "win_paths": _new_string_bucket(),
+        "args": _new_string_bucket(),
+        "registry": _new_string_bucket(),
+    }
+
+    def add(category: str, value: str, offset: int, encoding: str, raw_text: str) -> None:
+        bucket = buckets[category]
+        if value in bucket["seen"]:
+            return
+        bucket["seen"].add(value)
+        bucket["total"] += 1
+        if len(bucket["items"]) >= _NATIVE_STR_LIMIT:
+            return
+        snippet = _bin_snippet(raw_text)
+        bucket["items"].append(
+            {
+                "value": value,
+                "offset": int(offset),
+                "encoding": encoding,
+                "snippet": snippet,
+                "source": _native_source(filename, offset, snippet, encoding),
+            }
+        )
+
+    for match in _NATIVE_STRING_RE.finditer(data):
+        raw = match.group(0)
+        if b"\x00" in raw:
+            encoding = "UTF-16LE"
+            try:
+                text = raw.decode("utf-16le", errors="replace")
+            except Exception:
+                continue
+        else:
+            encoding = "ASCII"
+            text = raw.decode("ascii", errors="replace")
+        offset = int(match.start())
+        scan_text = text[:_NATIVE_STRING_SCAN_MAX_LEN]
+        raw_preview = text[:200]
+
+        url_spans: list[tuple[int, int]] = []
+        for um in _NATIVE_URL_RE.finditer(scan_text):
+            url = um.group(0).rstrip(".,;:)]}'\"")
+            url_spans.append((um.start(), um.end()))
+            if not url or _is_noise_url(url):
+                continue
+            add("urls", url, offset, encoding, raw_preview)
+
+        for im in _APK_IPV4_RE.finditer(scan_text):
+            if any(start <= im.start() < end for start, end in url_spans):
+                continue
+            ip = im.group(1)
+            if ip in ("0.0.0.0", "255.255.255.255") or not _valid_ipv4(ip):
+                continue
+            add("ips", ip, offset, encoding, raw_preview)
+
+        for em in _NATIVE_EMAIL_RE.finditer(scan_text):
+            email = em.group(0).strip(".")
+            if not email:
+                continue
+            add("emails", email, offset, encoding, raw_preview)
+
+        for pm in _NATIVE_WINPATH_RE.finditer(scan_text):
+            path = pm.group(0).rstrip(" \\")
+            if len(path) < 4:
+                continue
+            add("win_paths", path, offset, encoding, raw_preview)
+
+        for rm in _NATIVE_REGISTRY_RE.finditer(scan_text):
+            reg = rm.group(0).rstrip("\\")
+            if len(reg) < 5:
+                continue
+            add("registry", reg, offset, encoding, raw_preview)
+
+        for tok in re.split(r"[\s\"'=,;]+", scan_text):
+            tok = tok.strip()
+            if not tok or len(tok) < 2 or len(tok) > 64:
+                continue
+            if not (
+                _NATIVE_ARG_LONG_RE.fullmatch(tok)
+                or _NATIVE_ARG_SLASH_RE.fullmatch(tok)
+            ):
+                continue
+            if tok.startswith("/") and tok.lower() in _COMMON_UNIX_DIRS:
+                continue
+            add("args", tok, offset, encoding, raw_preview)
+
+    out: dict[str, Any] = {}
+    for key, bucket in buckets.items():
+        items = bucket["items"]
+        total = bucket["total"]
+        out[key] = {
+            "items": items,
+            "total": total,
+            "truncated": total > len(items),
+            "limit": _NATIVE_STR_LIMIT,
+        }
+    return out
+
+
+# ---------- 原生二进制报告生成 ----------
+
+
+def _sniff_native_format(path: Path) -> tuple[str, bytes]:
+    """只读文件头判断原生格式，返回 (格式, 前若干字节)。"""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+            if len(head) >= 2 and head[:2] == b"MZ":
+                if len(head) >= 0x40:
+                    e_lfanew = _bin_u32(head, 0x3C)
+                    if e_lfanew is not None and e_lfanew >= 0:
+                        if e_lfanew + 4 <= len(head):
+                            sig = head[e_lfanew:e_lfanew + 4]
+                        else:
+                            fh.seek(e_lfanew)
+                            sig = fh.read(4)
+                        if sig == b"PE\x00\x00":
+                            if e_lfanew + 4 > len(head):
+                                fh.seek(0)
+                                head = fh.read(4096)
+                            return "pe", head
+                return "", head
+    except OSError as exc:
+        raise UnderstandError(f"文件读不了：{path.name}（{_truncate(exc, 80)}）") from exc
+    fmt = detect_binary_format(head)
+    return fmt, head
+
+
+def _maybe_analyze_native(target_text: str) -> dict | None:
+    """target 是本地文件且文件头魔数属于 PE / ELF / Mach-O（或损坏的原生候选文件）时走原生体检。"""
+    if re.match(r"^https?://", target_text, re.I):
+        return None
+    path_text = target_text
+    if re.match(r"^file://", target_text, re.I):
+        parsed = urllib.parse.urlparse(target_text)
+        decoded = urllib.parse.unquote(parsed.path)
+        if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
+            path_text = f"//{parsed.netloc}{decoded}"
+        else:
+            path_text = decoded
+        if re.match(r"^/[A-Za-z]:", path_text):
+            path_text = path_text[1:]
+    path = Path(path_text).expanduser()
+    try:
+        if not path.exists() or not path.is_file():
+            return None
+    except OSError:
+        return None
+    fmt, head = _sniff_native_format(path)
+    if fmt:
+        return _analyze_native(target_text, path)
+    ext = path.suffix.lower()
+    if ext in _UNSUPPORTED_BIN_EXTS:
+        return None  # 交给 _load_target 给中文“不支持格式”提示
+    if head[:2] == b"MZ":
+        raise UnderstandError("这个文件有 Windows MZ 文件头，但 PE 头不完整或已损坏，无法做静态体检")
+    if ext in _NATIVE_CANDIDATE_EXTS:
+        raise UnderstandError(
+            "无法识别这个文件的格式：文件头不是有效的 Windows PE、ELF 或 Mach-O，可能已损坏或被截断"
+        )
+    return None
+
+
+def _analyze_native(target_text: str, path: Path) -> dict:
+    filename = path.name
+    try:
+        file_size = path.stat().st_size
+    except OSError as exc:
+        raise UnderstandError(f"文件信息读不了：{_truncate(exc, 100)}") from exc
+    notes: list[str] = []
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(_NATIVE_MAX_BYTES + 1)
+    except OSError as exc:
+        raise UnderstandError(f"文件读不了：{filename}（{_truncate(exc, 80)}）") from exc
+    truncated = len(raw) > _NATIVE_MAX_BYTES
+    if truncated:
+        raw = raw[:_NATIVE_MAX_BYTES]
+        notes.append(
+            f"文件超过 {_NATIVE_MAX_BYTES // (1024 * 1024)}MB，只体检了前 "
+            f"{_NATIVE_MAX_BYTES // (1024 * 1024)}MB"
+        )
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        sha16 = digest.hexdigest()[:16]
+    except OSError:
+        sha16 = hashlib.sha256(raw).hexdigest()[:16]
+
+    fmt = detect_binary_format(raw)
+    if fmt == "pe":
+        info = parse_pe(raw, filename)
+    elif fmt == "elf":
+        info = parse_elf(raw, filename)
+    elif fmt == "macho":
+        info = parse_macho(raw, filename)
+    else:
+        if raw[:2] == b"MZ":
+            raise UnderstandError("这个文件有 Windows MZ 文件头，但 PE 头不完整或已损坏，无法做静态体检")
+        raise UnderstandError("无法识别这个文件的格式：文件头不是有效的 Windows PE、ELF 或 Mach-O，可能已损坏或被截断")
+
+    items: list[dict] = []
+    seen_keys: set[tuple] = set()
+
+    def add_item(kind: str, title: str, detail: str,
+                 source: dict | None = None, chain: list[str] | None = None) -> None:
+        key = (
+            kind,
+            title,
+            (source or {}).get("file"),
+            (source or {}).get("offset"),
+            (source or {}).get("line"),
+        )
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "title": title,
+            "detail": detail,
+            "source": source,
+        }
+        if chain:
+            entry["chain"] = chain
+        items.append(entry)
+
+    if fmt == "pe":
+        format_title = "Windows 程序"
+        framework = f"Windows PE（{info['kind']}，{info['machine']}）"
+        title = f"Windows 程序：{filename}"
+    elif fmt == "elf":
+        format_title = "ELF 程序"
+        framework = f"ELF（{info['bits']} 位，{info['machine']}）"
+        title = f"ELF 程序：{filename}"
+    else:
+        format_title = "Mach-O 程序"
+        framework = f"Mach-O（{info['bits']} 位，{info['cpu']}）"
+        title = f"macOS 程序（Mach-O）：{filename}"
+
+    head_hex = _bin_hex(raw, 0, 16)
+    add_item(
+        "evidence",
+        f"文件：{filename}",
+        f"【证据】分析的是 {format_title} 文件 {filename}，大小 {_format_bytes(file_size)}，"
+        f"SHA-256 前 16 位 {sha16}。只读文件头、导入表/符号表和字符串做静态体检；"
+        "不反编译、不运行、不联网。",
+        _native_source(filename, 0, f"文件头前 {min(16, len(raw))} 字节：{head_hex}"),
+    )
+
+    # ---------- 格式专属概览 ----------
+    if fmt == "pe":
+        add_item(
+            "evidence",
+            f"文件类型：{info['kind']}（{info['machine']}）",
+            f"【证据】PE 头位于第 {info['pe_header_offset']} 字节（偏移 0x{info['pe_header_offset']:X}），"
+            f"可选头 Magic=0x{info['magic_raw']:04X} 说明是 {info['kind']}，"
+            f"Machine=0x{info['machine_raw']:04X}（{info['machine']}），"
+            f"文件属性{'是 DLL' if info['is_dll'] else '是 EXE/普通映像'}。",
+            _native_source(
+                filename,
+                info["pe_header_offset"],
+                f"PE 头：{_bin_hex(raw, info['pe_header_offset'], 24)}",
+            ),
+        )
+        add_item(
+            "evidence",
+            f"编译时间：{info['compile_time']}",
+            f"【证据】PE 文件头的 TimeDateStamp=0x{info['timestamp']:08X}（{info['timestamp']}），"
+            f"位于第 {info['timestamp_offset']} 字节（偏移 0x{info['timestamp_offset']:X}）。"
+            + ("时间戳字段为 0，可能被清掉或由加壳工具改写。" if info["timestamp"] == 0 else ""),
+            _native_source(
+                filename,
+                info["timestamp_offset"],
+                f"TimeDateStamp=0x{info['timestamp']:08X}（{info['timestamp']}）",
+            ),
+        )
+        add_item(
+            "evidence",
+            f"子系统：{info['subsystem']}",
+            f"【证据】PE 可选头第 {info['subsystem_offset']} 字节处的 Subsystem=0x{info['subsystem_raw']:04X}"
+            f"（{info['subsystem']}）。",
+            _native_source(
+                filename,
+                info["subsystem_offset"],
+                f"Subsystem=0x{info['subsystem_raw']:04X}（{info['subsystem_raw']}）",
+            ),
+        )
+        clr = info["clr_dir"]
+        add_item(
+            "evidence",
+            f".NET 程序：{'是' if info['is_dotnet'] else '否'}",
+            f"【证据】数据目录第 14 项（COM/CLR 描述符）"
+            + (
+                f"非空（RVA 0x{clr['rva']:X}，大小 {clr['size']} 字节），说明这是 .NET 程序，运行在 CLR 上。"
+                if info["is_dotnet"]
+                else "为空（大小 0），没有发现 .NET 元数据目录，按原生 PE 程序判断。"
+            ),
+            _native_source(
+                filename,
+                clr["offset"],
+                f"DataDirectory[14] CLR：RVA=0x{clr['rva']:X}，Size={clr['size']}",
+            ),
+        )
+        sec_dir = info["security_dir"]
+        add_item(
+            "evidence",
+            f"数字签名：{'有签名（未验真伪）' if info['signed'] else '未发现数字签名'}",
+            f"【证据】数据目录第 4 项（安全/证书目录）"
+            + (
+                f"非空（文件偏移 0x{sec_dir['rva_or_offset']:X}，大小 {sec_dir['size']} 字节），"
+                "说明文件带数字签名数据；这里只确认存在签名，没有验证真伪。"
+                if info["signed"]
+                else "为空（大小 0），没有发现数字签名数据。"
+            ),
+            _native_source(
+                filename,
+                sec_dir["offset"],
+                f"DataDirectory[4] Security：Offset=0x{sec_dir['rva_or_offset']:X}，Size={sec_dir['size']}",
+            ),
+        )
+        sec_names = [str(s.get("name") or "?") for s in info["sections"]]
+        add_item(
+            "evidence",
+            f"节区：{len(info['sections'])} 个",
+            f"【证据】PE 节表里有 {len(info['sections'])} 个节："
+            + ("、".join(sec_names[:20]) + (" 等" if len(sec_names) > 20 else "") if sec_names else "（没有节）")
+            + "。",
+            _native_source(
+                filename,
+                info["section_table_offset"],
+                f"节表（每个 40 字节）：{_bin_hex(raw, info['section_table_offset'], 40)}",
+            ),
+        )
+    elif fmt == "elf":
+        endian_label = "小端" if info["endian"] == "little" else "大端"
+        add_item(
+            "evidence",
+            f"位数与字节序：ELF{info['bits']}（{endian_label}）",
+            f"【证据】ELF 文件头第 4 字节 EI_CLASS={1 if info['bits'] == 32 else 2}（{info['bits']} 位），"
+            f"第 5 字节 EI_DATA={1 if info['endian'] == 'little' else 2}（{endian_label}），"
+            f"所以是 ELF{info['bits']} {endian_label}格式。",
+            _native_source(
+                filename,
+                4,
+                f"e_ident 前 8 字节：{_bin_hex(raw, 0, 8)}（EI_CLASS={raw[4]}，EI_DATA={raw[5]}）",
+            ),
+        )
+        add_item(
+            "evidence",
+            f"机器类型：{info['machine']}（e_machine={info['machine_raw']}）",
+            f"【证据】ELF 文件头第 18 字节处的 e_machine={info['machine_raw']}"
+            f"（0x{info['machine_raw']:04X}），对应 {info['machine']} 架构。",
+            _native_source(
+                filename,
+                18,
+                f"e_machine={info['machine_raw']}（0x{info['machine_raw']:04X}，{info['machine']}）",
+            ),
+        )
+        add_item(
+            "evidence",
+            f"文件类型：{info['type_label']}",
+            f"【证据】ELF 文件头第 16 字节处的 e_type={info['type_raw']}"
+            f"（{info['type_label']}）；入口地址 0x{info['entry']:X}。"
+            + ("这是带程序解释器的 PIE 可执行文件。" if info["is_pie"] else ""),
+            _native_source(
+                filename,
+                16,
+                f"e_type={info['type_raw']}（{info['type_label']}）",
+            ),
+        )
+        sym_src = (
+            _native_source(
+                filename,
+                info["symtab_section_offset"],
+                f".symtab 节表项：{_bin_hex(raw, info['symtab_section_offset'], 24)}",
+            )
+            if info.get("symtab_section_offset") is not None
+            else None
+        )
+        add_item(
+            "evidence",
+            f"是否已 strip：{'已 strip' if info['stripped'] else '未 strip'}",
+            "【证据】"
+            + (
+                "节表里没有 SHT_SYMTAB（.symtab）符号表，说明符号被 strip 掉了，只剩动态符号（如果有）。"
+                if info["stripped"]
+                else f"节表里有 SHT_SYMTAB（.symtab）符号表（偏移 0x{info.get('symtab_section_offset', 0):X}），没有 strip。"
+            )
+            + (
+                f" 动态符号表 .dynsym 在节表偏移 0x{info['dynsym_section_offset']:X}。"
+                if info.get("dynsym_section_offset") is not None
+                else " 没有找到 .dynsym 动态符号表。"
+            ),
+            sym_src,
+        )
+    else:
+        endian_label = "小端" if info["endian"] == "little" else "大端"
+        add_item(
+            "evidence",
+            f"位数与字节序：{info['bits']} 位（{endian_label}）",
+            f"【证据】Mach-O 文件头第 0 字节魔数是 {_bin_hex(raw, info['header_offset'], 4)}，"
+            f"对应 {info['bits']} 位 {endian_label} Mach-O。",
+            _native_source(
+                filename,
+                info["header_offset"],
+                f"mach_header magic：{_bin_hex(raw, info['header_offset'], 4)}",
+            ),
+        )
+        add_item(
+            "evidence",
+            f"CPU 类型：{info['cpu']}（cputype=0x{info['cpu_raw']:08X}）",
+            f"【证据】Mach-O 文件头第 {info['header_offset'] + 4} 字节处 cputype=0x{info['cpu_raw']:08X}，"
+            f"对应 {info['cpu']}；cpusubtype=0x{info['cpusub_raw']:08X}。",
+            _native_source(
+                filename,
+                info["header_offset"] + 4,
+                f"cputype=0x{info['cpu_raw']:08X}，cpusubtype=0x{info['cpusub_raw']:08X}",
+            ),
+        )
+        add_item(
+            "evidence",
+            f"文件类型：{info['filetype']}",
+            f"【证据】Mach-O 文件头第 {info['header_offset'] + 12} 字节处 filetype={info['filetype_raw']}"
+            f"（{info['filetype']}）。",
+            _native_source(
+                filename,
+                info["header_offset"] + 12,
+                f"filetype={info['filetype_raw']}（{info['filetype']}）",
+            ),
+        )
+        if info.get("is_fat") and info.get("slices"):
+            slices = info["slices"]
+            slice_desc = "；".join(
+                f"{s.get('cpu')} {s.get('bits')} 位（{s.get('filetype')}，偏移 0x{int(s.get('offset') or 0):X}，"
+                f"大小 {_format_bytes(int(s.get('size') or 0))}）"
+                for s in slices
+            )
+            add_item(
+                "evidence",
+                f"通用二进制（fat）：{len(slices)} 个架构",
+                f"【证据】文件头是 CAFEBABE 通用二进制，包含 {len(slices)} 个 Mach-O 切片：{slice_desc}。",
+                _native_source(
+                    filename,
+                    0,
+                    f"fat_header：{_bin_hex(raw, 0, 8)}（nfat_arch={len(slices)}）",
+                ),
+            )
+        add_item(
+            "evidence",
+            f"是否已 strip：{'已 strip' if info['stripped'] else '未 strip'}",
+            "【证据】"
+            + (
+                "没有可用的 LC_SYMTAB 符号表（或符号数为 0），说明符号被 strip 掉了，导入函数可能读不全。"
+                if info["stripped"]
+                else "有 LC_SYMTAB 符号表，没有 strip，可以读导入/导出符号。"
+            ),
+            None,
+        )
+
+    # ---------- 壳 / UPX ----------
+    packers = info.get("packers") or []
+    if packers:
+        pack_desc = "、".join(
+            f"{p['name']}（{p['kind']}，第 {p['offset']} 字节，{p['evidence']}）" for p in packers[:10]
+        )
+        first = packers[0]
+        add_item(
+            "evidence",
+            f"壳 / 自解压特征：命中 {len(packers)} 个",
+            f"【证据】{pack_desc}。这些是靠节名和特征字符串判断的，不能百分百确定具体壳版本。",
+            _native_source(filename, first["offset"], first["evidence"]),
+        )
+    else:
+        add_item(
+            "evidence",
+            "壳 / 自解压特征：未发现常见壳特征",
+            "【证据】检查了节名和 UPX/ASPack/Themida/VMProtect/NSIS/7-Zip SFX 等常见特征字符串，没有命中；"
+            "但这不能排除自定义壳。",
+            None,
+        )
+    add_item(
+        "evidence",
+        f"UPX 压缩：{'是' if info.get('is_upx') else '否'}",
+        "【证据】"
+        + (
+            "文件里有 UPX 特征（UPX! 或 UPX 节名），可能被 UPX 压缩/加壳。"
+            if info.get("is_upx")
+            else "没有发现 UPX! 字符串或 UPX 节名，不像被 UPX 压缩过。"
+        ),
+        None,
+    )
+
+    # ---------- 依赖库 / 导入导出 ----------
+    libraries = list(info.get("libraries") or [])
+    library_entries = list(info.get("library_entries") or [])
+    imports = list(info.get("imports") or [])
+    exports = list(info.get("exports") or [])
+
+    lib_offset_map: dict[str, int] = {}
+    for ent in library_entries:
+        lib_offset_map.setdefault(str(ent.get("name") or "").lower(), int(ent.get("offset") or 0))
+    if libraries:
+        lib_list = "、".join(libraries[:30]) + (" 等" if len(libraries) > 30 else "")
+        first_lib_off = lib_offset_map.get(libraries[0].lower(), 0)
+        add_item(
+            "evidence",
+            f"依赖库：{len(libraries)} 个",
+            f"【证据】从导入表/动态段/加载命令里读到 {len(libraries)} 个依赖库：{lib_list}。",
+            _native_source(filename, first_lib_off, f"第一项依赖库字符串：{libraries[0]}"),
+        )
+        for lib in libraries[:_NATIVE_LIST_LIMIT]:
+            off = lib_offset_map.get(lib.lower(), 0)
+            add_item(
+                "evidence",
+                f"依赖库：{lib}",
+                f"【证据】导入表/动态段/加载命令里记录了依赖库 {lib}，位于第 {off} 字节（偏移 0x{off:X}）。",
+                _native_source(filename, off, f"依赖库名：{lib}"),
+            )
+        if len(libraries) > _NATIVE_LIST_LIMIT:
+            add_item(
+                "evidence",
+                f"依赖库太多：只列前 {_NATIVE_LIST_LIMIT} 条，共 {len(libraries)} 条",
+                f"依赖库共 {len(libraries)} 个，报告只逐条列出了前 {_NATIVE_LIST_LIMIT} 个。",
+                None,
+            )
+    else:
+        add_item(
+            "evidence",
+            "依赖库：0 个（没读到）",
+            "【证据】没有从导入表/动态段/加载命令里读到依赖库名；可能被加壳、静态链接、裁剪过，或格式本身没有这个表。",
+            None,
+        )
+
+    lib_counts: dict[str, int] = {}
+    for imp in imports:
+        key = str(imp.get("library") or "（未标明库）")
+        lib_counts[key] = lib_counts.get(key, 0) + 1
+    if imports:
+        breakdown = "、".join(f"{k} {v} 个" for k, v in list(lib_counts.items())[:12])
+        add_item(
+            "evidence",
+            f"导入函数：共 {len(imports)} 个（来自 {len(lib_counts)} 个库/符号表）",
+            f"【证据】导入表/符号表里共读到 {len(imports)} 个函数/符号：{breakdown}"
+            + (" 等" if len(lib_counts) > 12 else "")
+            + "。下面的条目会逐项列出前 "
+            + str(min(len(imports), _NATIVE_LIST_LIMIT))
+            + " 个，敏感 API 另外单列。",
+            _native_source(
+                filename,
+                int(imports[0].get("offset") or 0),
+                f"导入表项：{imports[0].get('library') or ''}!{imports[0].get('name') or ''}",
+            ),
+        )
+        for imp in imports[:_NATIVE_LIST_LIMIT]:
+            lib_name = str(imp.get("library") or "")
+            func_name = str(imp.get("name") or "")
+            off = int(imp.get("offset") or 0)
+            label = f"{lib_name}!{func_name}" if lib_name else func_name
+            add_item(
+                "evidence",
+                f"导入函数：{label}",
+                f"【证据】导入表/符号表第 {off} 字节（偏移 0x{off:X}）记录了 {label}。",
+                _native_source(filename, off, f"导入表项：{label}"),
+            )
+        if len(imports) > _NATIVE_LIST_LIMIT:
+            add_item(
+                "evidence",
+                f"导入函数太多：只列前 {_NATIVE_LIST_LIMIT} 条，共 {len(imports)} 个",
+                f"导入函数共 {len(imports)} 个，报告逐条列出了前 {_NATIVE_LIST_LIMIT} 个；其余只做了统计和敏感 API 匹配。",
+                None,
+            )
+    else:
+        add_item(
+            "evidence",
+            "导入函数：0 个（没读到）",
+            "【证据】没有从导入表/符号表里读到导入函数名，可能文件已加壳、静态链接、被裁剪，或使用了延迟/动态解析。",
+            None,
+        )
+
+    if exports:
+        exp_names = "、".join(str(e.get("name") or "") for e in exports[:20])
+        first_exp = exports[0]
+        add_item(
+            "evidence",
+            f"导出函数：{len(exports)} 个",
+            f"【证据】导出表/符号表里有 {len(exports)} 个导出符号，例如：{exp_names}"
+            + (" 等" if len(exports) > 20 else "")
+            + "。",
+            _native_source(
+                filename,
+                int(first_exp.get("offset") or 0),
+                f"导出表项：{first_exp.get('name') or ''}",
+            ),
+        )
+        if len(exports) > _NATIVE_LIST_LIMIT:
+            add_item(
+                "evidence",
+                f"导出函数太多：只列摘要，共 {len(exports)} 个",
+                f"导出符号共 {len(exports)} 个，报告只在上方列了前 20 个名字。",
+                None,
+            )
+    else:
+        add_item(
+            "evidence",
+            "导出函数：0 个（没读到）",
+            "【证据】没有读到导出函数；普通 exe 一般没有导出表，动态库或静态符号被裁剪时也可能没有。",
+            None,
+        )
+
+    # ---------- 敏感动作 ----------
+    candidates: list[dict] = []
+    for imp in imports:
+        candidates.append(imp)
+    for exp in exports:
+        exp_item = dict(exp)
+        if "library" not in exp_item or not exp_item.get("library"):
+            exp_item["library"] = "导出表"
+        candidates.append(exp_item)
+    findings = find_native_sensitive_actions(candidates)
+    sensitive_by_cat: dict[str, list[dict]] = {}
+    for finding in findings:
+        sensitive_by_cat.setdefault(finding["category"], []).append(finding)
+    sensitive_categories = [
+        cat for cat in (
+            "进程/命令执行", "写/删文件", "注册表", "网络", "键盘钩子/截图",
+            "服务/驱动", "提权/令牌", "加解密", "反调试", "动态加载/内存注入",
+        )
+        if sensitive_by_cat.get(cat)
+    ]
+    if findings:
+        breakdown = "、".join(
+            f"{cat} {len(sensitive_by_cat.get(cat) or [])} 个"
+            for cat in sensitive_categories
+        )
+        add_item(
+            "evidence",
+            f"敏感动作：{len(sensitive_categories)} 类，共 {len(findings)} 个 API",
+            f"【证据】在导入表/导出符号里按内置名单匹配到 {len(sensitive_categories)} 类敏感动作：{breakdown}。"
+            "下面按类别列出具体 API 和它在文件里的偏移；导入只说明程序用到了这类能力，不代表一定调用。",
+            _native_source(
+                filename,
+                int(findings[0]["offset"]),
+                f"敏感 API 表项：{findings[0]['api']}（{findings[0]['category']}）",
+            ),
+        )
+        for cat in sensitive_categories:
+            entries = sensitive_by_cat.get(cat) or []
+            api_names = "、".join(str(e["api"]) for e in entries[:12])
+            add_item(
+                "evidence",
+                f"敏感动作类别：{cat}（{len(entries)} 个 API）",
+                f"【证据】{cat} 这一类命中了 {len(entries)} 个 API：{api_names}"
+                + (" 等" if len(entries) > 12 else "")
+                + "。",
+                _native_source(
+                    filename,
+                    int(entries[0]["offset"]),
+                    f"{cat}：{entries[0]['api']}",
+                ),
+            )
+            for finding in entries[:_NATIVE_SENSITIVE_PER_CATEGORY]:
+                api = str(finding["api"])
+                lib_name = str(finding.get("library") or "")
+                off = int(finding.get("offset") or 0)
+                label = f"{lib_name}!{api}" if lib_name else api
+                add_item(
+                    "evidence",
+                    f"{cat}：{api}",
+                    f"【证据】导入/导出表项 {label} 位于第 {off} 字节（偏移 0x{off:X}），"
+                    f"归类为「{cat}」。这只能说明程序链接/导出了这个 API，不能说明一定执行。",
+                    _native_source(filename, off, f"表项：{label}（第 {off} 字节）"),
+                )
+            if len(entries) > _NATIVE_SENSITIVE_PER_CATEGORY:
+                add_item(
+                    "evidence",
+                    f"{cat}太多：只列前 {_NATIVE_SENSITIVE_PER_CATEGORY} 条，共 {len(entries)} 条",
+                    f"这一类共 {len(entries)} 个 API，报告只逐条列出了前 {_NATIVE_SENSITIVE_PER_CATEGORY} 个。",
+                    None,
+                )
+    else:
+        add_item(
+            "unknown",
+            "敏感动作：没在导入表/符号表里认出常见敏感 API",
+            "【未知】按内置常见敏感 API 名单没有匹配到；可能是程序确实没用到，也可能是加壳、静态链接或运行时通过 "
+            "GetProcAddress/dlopen 动态解析把 API 名字藏起来了。",
+            None,
+        )
+
+    # ---------- 字符串 ----------
+    string_hits = scan_binary_strings(raw, filename)
+    bucket_labels = (
+        ("urls", "网址"),
+        ("ips", "IP 地址"),
+        ("emails", "邮箱"),
+        ("win_paths", "Windows 路径"),
+        ("args", "命令行参数"),
+        ("registry", "注册表路径"),
+    )
+    counts = {key: string_hits[key]["total"] for key, _label in bucket_labels}
+    add_item(
+        "evidence",
+        (
+            f"字符串扫描：网址 {counts['urls']}、IP {counts['ips']}、邮箱 {counts['emails']}、"
+            f"路径 {counts['win_paths']}、命令行参数 {counts['args']}、注册表路径 {counts['registry']}"
+        ),
+        "【证据】扫描文件里的 ASCII 和 UTF-16LE 可打印字符串，按值去重（同一值只留第一次出现的偏移），"
+        f"每类最多列出前 {_NATIVE_STR_LIMIT} 条；这里只代表文件里有这些文字，不代表程序一定访问它们。",
+        None,
+    )
+    for key, label in bucket_labels:
+        bucket = string_hits[key]
+        for item in bucket["items"]:
+            off = int(item["offset"])
+            enc = item.get("encoding") or "ASCII"
+            value = str(item["value"])
+            add_item(
+                "evidence",
+                f"{label}：{value}",
+                f"【证据】在第 {off} 字节（偏移 0x{off:X}）从 {enc} 字符串里扫到{label} {value}（已按值去重）。",
+                item.get("source")
+                or _native_source(filename, off, value, enc),
+            )
+        if bucket["truncated"]:
+            add_item(
+                "evidence",
+                f"{label}太多：只列前 {bucket['limit']} 条，共 {bucket['total']} 条",
+                f"这一类去重后共 {bucket['total']} 条，报告只列了前 {bucket['limit']} 条。",
+                None,
+            )
+    if not string_hits["urls"]["total"] and not string_hits["ips"]["total"]:
+        add_item(
+            "unknown",
+            "网址/IP：没扫到",
+            "【未知】在可读字符串里没有扫到 http(s) 网址或 IPv4 地址；地址可能是拼接、加密或运行时才生成的。",
+            None,
+        )
+
+    # ---------- 未知项 ----------
+    add_item(
+        "unknown",
+        "未知项：不反编译，看不到程序逻辑",
+        "【未知】本次只读文件头、导入表/符号表和字符串，不反编译、不运行程序，"
+        "所以看不到函数内部逻辑、条件判断、数据流向和实际行为；"
+        "导入的敏感 API 只说明程序用到了这类能力，不能说明它一定执行或一定恶意。",
+        None,
+    )
+    if packers:
+        pack_desc = "、".join(
+            f"{p['name']}（{p['kind']}，第 {p['offset']} 字节）" for p in packers[:10]
+        )
+        add_item(
+            "unknown",
+            "未知项：检测到壳/自解压特征，逻辑更难看清",
+            f"【未知】命中 {pack_desc}。有壳或自解压封装时，真实代码可能被压缩/加密，"
+            "导入表和字符串都可能不全或不可信，程序逻辑更难看清；需要先脱壳再分析。",
+            None,
+        )
+    else:
+        add_item(
+            "unknown",
+            "未知项：加壳/自解压情况无法完全排除",
+            "【未知】没有命中 UPX、ASPack、Themida、VMProtect、NSIS/7-Zip SFX 等常见特征，"
+            "但自定义壳或新壳可能识别不出来；有壳时程序逻辑更难看清。",
+            None,
+        )
+    if fmt == "pe":
+        if info["signed"]:
+            sig_detail = (
+                "【未知】安全目录非空只能说明文件带签名数据；没有验证签名是否有效、"
+                "证书是否可信、文件是否被篡改（签名真伪未验），不能当作安全证明。"
+            )
+        else:
+            sig_detail = (
+                "【未知】没有发现数字签名数据，未验证发布者身份；"
+                "未签名不代表一定有害，有签名也不代表一定安全（本次未验签名真伪）。"
+            )
+        add_item("unknown", "未知项：数字签名真伪未验证", sig_detail, None)
+        add_item(
+            "unknown",
+            "未知项：PE 里没解析的内容",
+            "【未知】本次没有解析 PE 资源、应用清单（manifest）、TLS 回调、延迟导入（delay-load）"
+            "和 .NET 元数据/IL 代码；如果是 .NET 程序，也看不到具体的 C#/VB 逻辑。",
+            None,
+        )
+    elif fmt == "elf":
+        add_item(
+            "unknown",
+            "未知项：ELF 代码签名与发布者未验证",
+            "【未知】ELF 文件没有 Windows 式安全目录签名；本次没有检查代码签名或发布者来源，"
+            "也没有验签名真伪。",
+            None,
+        )
+        add_item(
+            "unknown",
+            "未知项：ELF 里没解析的内容",
+            "【未知】只解析了 .dynsym/.dynstr/.dynamic/.symtab 等可见结构，"
+            "没有解析重定位表（.rela.plt）、符号版本、构造函数/析构函数和 Go 等语言自带符号；"
+            "静态链接或裁剪过的程序导入表可能为空。",
+            None,
+        )
+    else:
+        add_item(
+            "unknown",
+            "未知项：Mach-O 代码签名未验证",
+            "【未知】本次没有解析或验证 Mach-O 的代码签名（LC_CODE_SIGNATURE）和公证信息，"
+            "不能判断签名真伪或是否来自可信开发者。",
+            None,
+        )
+        add_item(
+            "unknown",
+            "未知项：Mach-O 里没解析的内容",
+            "【未知】只解析了 Mach-O 头、LC_LOAD_DYLIB 和 LC_SYMTAB 符号表；"
+            "没有解析 Objective-C/Swift 元数据、LC_DYLD_CHAINED_FIXUPS 等新式绑定信息和代码签名。",
+            None,
+        )
+    parse_notes = list(info.get("parse_notes") or [])
+    if parse_notes:
+        add_item(
+            "unknown",
+            f"未知项：解析过程中有 {len(parse_notes)} 个限制",
+            "【未知】" + "；".join(parse_notes[:10]) + ("。" if len(parse_notes) <= 10 else " 等。"),
+            None,
+        )
+    add_item(
+        "unknown",
+        "未知项：敏感动作与字符串的局限",
+        "【未知】敏感动作只按内置常见 API 名单匹配导入表/符号表，可能漏掉不常见或动态解析"
+        "（GetProcAddress/dlopen）后才调用的 API；字符串是直接从文件字节里扫出来的，"
+        "可能来自第三方库、资源或压缩数据，存在误报，而且看不到程序运行时实际做了什么。",
+        None,
+    )
+    if not imports:
+        add_item(
+            "unknown",
+            "未知项：没读到导入函数",
+            "【未知】没有从导入表/符号表读到函数名，可能文件已加壳、静态链接、被裁剪，"
+            "或这个结构本身没有导出；因此无法判断它用了哪些系统 API。",
+            None,
+        )
+    if truncated:
+        add_item(
+            "unknown",
+            "文件超过分析上限，只扫了前面部分",
+            f"文件超过 {_NATIVE_MAX_BYTES // (1024 * 1024)}MB，后面的内容没有扫描，可能漏掉字符串或表项。",
+            None,
+        )
+
+    # ---------- 汇总 ----------
+    stats = {"evidence": 0, "inferred": 0, "unknown": 0}
+    for item in items:
+        kind = item.get("kind")
+        if kind in stats:
+            stats[kind] += 1
+
+    num_imports = len(imports)
+    num_libs = len(libraries)
+    num_urls = string_hits["urls"]["total"]
+    num_ips = string_hits["ips"]["total"]
+    num_sensitive = len(findings)
+    num_sensitive_cats = len(sensitive_categories)
+    if fmt == "pe":
+        first_sentence = (
+            f"这是 Windows 可执行文件（{info['kind']}，{info['machine']}），文件：{filename}，"
+            f"编译时间 {info['compile_time']}，子系统 {info['subsystem']}，"
+            f"{'是 .NET 程序' if info['is_dotnet'] else '不是 .NET 程序'}，"
+            f"{'有数字签名（未验真伪）' if info['signed'] else '未发现数字签名'}；"
+            f"共导入 {num_libs} 个库、{num_imports} 个函数，扫到 {num_urls} 个网址"
+            f"（另有 {num_ips} 个 IP），识别出 {num_sensitive_cats} 类敏感动作。"
+        )
+    elif fmt == "elf":
+        first_sentence = (
+            f"这是 {('ELF64' if info['bits'] == 64 else 'ELF32')} {info['type_label']}"
+            f"（{info['machine']}），文件：{filename}，{'已 strip' if info['stripped'] else '未 strip'}；"
+            f"共读到 {num_libs} 个依赖库、{num_imports} 个导入符号，扫到 {num_urls} 个网址"
+            f"（另有 {num_ips} 个 IP），识别出 {num_sensitive_cats} 类敏感动作。"
+        )
+    else:
+        fat_desc = (
+            f"，通用二进制含 {len(info.get('slices') or [])} 个架构"
+            if info.get("is_fat")
+            else ""
+        )
+        first_sentence = (
+            f"这是 Mach-O {info['filetype']}（{info['bits']} 位，{info['cpu']}），"
+            f"文件：{filename}{fat_desc}，{'已 strip' if info['stripped'] else '未 strip'}；"
+            f"共读到 {num_libs} 个依赖库、{num_imports} 个导入符号，扫到 {num_urls} 个网址"
+            f"（另有 {num_ips} 个 IP），识别出 {num_sensitive_cats} 类敏感动作。"
+        )
+    summary = (
+        first_sentence
+        + f"未知项 {stats['unknown']} 条。只读文件头、导入表/符号表和字符串做静态体检，"
+        "不反编译、不运行、不联网。"
+    )
+    if notes:
+        summary += " " + "；".join(notes) + "。"
+
+    network_list: list[dict] = []
+    for key, kind in (("urls", "url"), ("ips", "ip")):
+        for item in string_hits[key]["items"]:
+            network_list.append(
+                {
+                    "url": item["value"],
+                    "kind": kind,
+                    "file": filename,
+                    "offset": item["offset"],
+                    "encoding": item.get("encoding", ""),
+                }
+            )
+    local_paths: list[dict] = []
+    for item in string_hits["win_paths"]["items"]:
+        local_paths.append(
+            {
+                "op": "字符串命中",
+                "path": item["value"],
+                "file": filename,
+                "offset": item["offset"],
+                "line": "",
+            }
+        )
+    sensitive_out = [
+        {
+            "category": f["category"],
+            "api": f["api"],
+            "library": f.get("library") or "",
+            "offset": f["offset"],
+        }
+        for f in findings
+    ]
+
+    report: dict[str, Any] = {
+        "ok": True,
+        "id": "un_" + secrets.token_hex(6),
+        "title": title,
+        "target": target_text,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "target_kind": fmt,
+        "framework": framework,
+        "summary": summary,
+        "stats": stats,
+        "items": items,
+        "pages": [],
+        "ipc_channels": [],
+        "local_paths": local_paths,
+        "network_urls": network_list,
+        "dependencies": libraries,
+        "preloads": [],
+        "chains": [],
+        "files_scanned": 1,
+        "limits": {
+            "max_bytes": _NATIVE_MAX_BYTES,
+            "max_strings_per_category": _NATIVE_STR_LIMIT,
+            "max_imports_listed": _NATIVE_LIST_LIMIT,
+        },
+        "notes": notes,
+        "read_only": True,
+        "imports": [
+            {
+                "library": imp.get("library") or "",
+                "name": imp.get("name") or "",
+                "offset": int(imp.get("offset") or 0),
+            }
+            for imp in imports
+        ],
+        "exports": [
+            {
+                "name": exp.get("name") or "",
+                "library": exp.get("library") or "",
+                "offset": int(exp.get("offset") or 0),
+            }
+            for exp in exports[:500]
+        ],
+        "sensitive_actions": sensitive_out,
+        "emails": [item["value"] for item in string_hits["emails"]["items"]],
+        "command_args": [item["value"] for item in string_hits["args"]["items"]],
+        "registry_paths": [item["value"] for item in string_hits["registry"]["items"]],
+        "binary_info": {
+            "format": fmt,
+            "bits": info.get("bits"),
+            "sha256_prefix": sha16,
+            "size": file_size,
+            "kind": info.get("kind") or info.get("cpu") or "",
+            "machine": info.get("machine") or info.get("cpu") or "",
+            "is_dotnet": info.get("is_dotnet"),
+            "signed": info.get("signed"),
+            "is_upx": info.get("is_upx"),
+            "packers": packers,
+        },
+    }
+    save_report(report)
+    return report
+
+
+# ---------------------------------------------------------------------------
 # 主分析流程
 # ---------------------------------------------------------------------------
 
@@ -2939,6 +5247,9 @@ def analyze(target: str) -> dict:
     apk_path = _resolve_apk_target(target_text)
     if apk_path is not None:
         return _analyze_apk(target_text, apk_path)
+    native_report = _maybe_analyze_native(target_text)
+    if native_report is not None:
+        return native_report
     files, loaded_kind, notes = _load_target(target_text)
     js_files = _js_files(files)
     html_files = [f for f in files if f.kind == "html"]

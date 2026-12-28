@@ -1030,12 +1030,12 @@
       </div>
     </section>
 
-    <!-- T23/T24a「看懂它」：丢进 Electron 应用目录、网页目录、APK 文件或网址，纯静态分析出带出处的中文报告 -->
+    <!-- T23/T24a/T24b「看懂它」：丢进 Electron 应用目录、网页目录、网址、APK 或原生可执行文件，纯静态分析出带出处的中文报告 -->
     <section class="panel understand-panel" id="panel-understand" aria-label="看懂它">
       <div class="lane-head">
         <div class="lane-id">
           <div class="lane-title">看懂它</div>
-          <div class="lane-sub">丢进 Electron 应用目录、网页目录、APK 文件或网址，纯静态分析出带出处的中文报告</div>
+          <div class="lane-sub">支持 Electron 目录、网页目录、网址、APK，以及 exe / dll / ELF / Mach-O 静态体检（不反编译）；纯静态输出带出处的中文报告</div>
         </div>
         <div class="lane-side">
           <button type="button" class="task-btn" id="understandBackBtn">返回工作台</button>
@@ -1049,8 +1049,8 @@
             <span class="understand-readonly-chip">只读</span>
           </div>
           <label class="understand-field">
-            <span>本地文件夹 / 文件（支持 .apk）/ 网址</span>
-            <input id="understandTarget" type="text" placeholder="例如：/path/to/electron-app、/path/to/应用.apk 或 https://example.com" autocomplete="off" aria-label="分析目标">
+            <span>本地文件夹 / 文件（支持 APK、exe、dll、ELF、Mach-O）/ 网址</span>
+            <input id="understandTarget" type="text" placeholder="例如：/path/to/electron-app、/path/to/应用.apk、/path/to/demo.exe 或 https://example.com" autocomplete="off" aria-label="分析目标">
           </label>
           <div class="understand-auth-row">
             <label class="understand-auth-check">
