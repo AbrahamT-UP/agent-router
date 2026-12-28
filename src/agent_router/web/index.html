@@ -1552,6 +1552,19 @@
     </div>
   </div>
 </div>
+<!-- T44：删除任务记录确认弹窗（复用现有 modal-backdrop / danger-modal 组件样式） -->
+<div class="modal-backdrop" id="taskDeleteConfirmModal" hidden>
+  <div class="raw-modal danger-modal" role="dialog" aria-modal="true" aria-labelledby="taskDeleteConfirmTitle">
+    <div class="raw-head">
+      <span class="task-section-title" id="taskDeleteConfirmTitle">删除任务记录</span>
+    </div>
+    <p class="danger-desc" id="taskDeleteConfirmHint">删除这条任务记录？只删工作台的记录，不动工作区里的文件</p>
+    <div class="danger-actions">
+      <button type="button" class="task-btn danger" id="taskDeleteConfirmOkBtn">确认删除</button>
+      <button type="button" class="task-btn" id="taskDeleteConfirmCancelBtn">取消</button>
+    </div>
+  </div>
+</div>
 <div class="modal-backdrop" id="rawModal" hidden>
   <div class="raw-modal" role="dialog" aria-modal="true" aria-labelledby="rawTitle">
     <div class="raw-head">

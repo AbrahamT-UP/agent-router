@@ -132,6 +132,9 @@
   var stepList = document.getElementById("stepList");
   var taskOverviewList = document.getElementById("taskOverviewList");
   var taskOverviewCount = document.getElementById("taskOverviewCount");
+  var taskDeleteConfirmModal = document.getElementById("taskDeleteConfirmModal");
+  var taskDeleteConfirmOkBtn = document.getElementById("taskDeleteConfirmOkBtn");
+  var taskDeleteConfirmCancelBtn = document.getElementById("taskDeleteConfirmCancelBtn");
   var reviewBox = document.getElementById("reviewBox");
   var sendNotesBtn = document.getElementById("sendNotesBtn");
   var showDraftBtn = document.getElementById("showDraftBtn");
@@ -541,6 +544,13 @@
     steps: [],
     expandedSteps: {},
     overviewTasks: [],
+    // T44：任务总览里就地展开的任务 id 集合、详情缓存与标注编辑状态
+    expandedTaskIds: {},
+    taskDetailCache: {},
+    taskDetailLoading: {},
+    taskDetailError: {},
+    noteEditing: null,
+    pendingDeleteTaskId: null,
     taskPinnedId: null,
     lastOverviewAt: 0,
     review: null,
@@ -4494,7 +4504,407 @@
     rawText.textContent = "";
   }
 
+  // T44：任务总览就地展开 / 标注 / 删除
+  var TASK_NOTE_MAX_LEN = 40;
+
+  function findOverviewTask(tid) {
+    var tasks = state.overviewTasks || [];
+    for (var i = 0; i < tasks.length; i += 1) {
+      if (tasks[i] && tasks[i].id === tid) {
+        return tasks[i];
+      }
+    }
+    return null;
+  }
+
+  function taskDeleteBlocked(status) {
+    return status === "queued" || status === "running" || status === "waiting_confirm";
+  }
+
+  function truncateTaskNote(value) {
+    var text = String(value == null ? "" : value);
+    if (text.length <= TASK_NOTE_MAX_LEN) {
+      return { value: text, truncated: false };
+    }
+    return { value: text.slice(0, TASK_NOTE_MAX_LEN), truncated: true };
+  }
+
+  function loadTaskDetail(tid, force) {
+    if (!tid) {
+      return;
+    }
+    if (state.taskDetailLoading[tid]) {
+      return;
+    }
+    if (!force && state.taskDetailCache[tid]) {
+      return;
+    }
+    if (force) {
+      delete state.taskDetailCache[tid];
+    }
+    state.taskDetailLoading[tid] = true;
+    api("/api/tasks/" + encodeURIComponent(tid)).then(function (data) {
+      state.taskDetailLoading[tid] = false;
+      if (!data || !data.task || !data.task.id) {
+        state.taskDetailError[tid] = "任务不存在";
+      } else {
+        state.taskDetailCache[tid] = data;
+        delete state.taskDetailError[tid];
+      }
+      if (state.expandedTaskIds[tid]) {
+        renderTaskOverview();
+      }
+    }, function (err) {
+      state.taskDetailLoading[tid] = false;
+      state.taskDetailError[tid] = err && err.message ? err.message : "网络错误";
+      if (state.expandedTaskIds[tid]) {
+        renderTaskOverview();
+      }
+    });
+  }
+
+  function syncExpandedTaskDetails() {
+    var byId = {};
+    (state.overviewTasks || []).forEach(function (task) {
+      if (task && task.id) {
+        byId[task.id] = task;
+      }
+    });
+    Object.keys(state.expandedTaskIds || {}).forEach(function (tid) {
+      var overview = byId[tid];
+      if (!overview) {
+        // 任务已经不在总览里了，清掉展开状态和缓存
+        delete state.expandedTaskIds[tid];
+        delete state.taskDetailCache[tid];
+        delete state.taskDetailError[tid];
+        return;
+      }
+      var cached = state.taskDetailCache[tid];
+      if (!cached || !cached.task) {
+        return;
+      }
+      if (overview.status && cached.task.status !== overview.status) {
+        // 状态变了（比如跑完 / 失败）——重拉一次拿到最终回答
+        delete state.taskDetailCache[tid];
+        delete state.taskDetailError[tid];
+      } else if (typeof overview.note === "string") {
+        cached.task.note = overview.note;
+      }
+    });
+    Object.keys(state.expandedTaskIds || {}).forEach(function (tid) {
+      if (!state.taskDetailCache[tid] && !state.taskDetailLoading[tid] && !state.taskDetailError[tid]) {
+        loadTaskDetail(tid);
+      }
+    });
+  }
+
+  function toggleOverviewTask(tid) {
+    if (!tid) {
+      return;
+    }
+    if (state.expandedTaskIds[tid]) {
+      delete state.expandedTaskIds[tid];
+      renderTaskOverview();
+      return;
+    }
+    state.expandedTaskIds[tid] = true;
+    delete state.taskDetailError[tid];
+    renderTaskOverview();
+    if (!state.taskDetailCache[tid]) {
+      loadTaskDetail(tid);
+    }
+  }
+
+  function detailKV(label, value) {
+    var item = makeEl("div", "task-overview-detail-kv");
+    item.appendChild(makeEl("span", "task-overview-detail-k", label));
+    item.appendChild(makeEl("span", "task-overview-detail-v", value));
+    return item;
+  }
+
+  function renderTaskOverviewDetail(task) {
+    var detail = makeEl("div", "task-overview-detail");
+    var cached = state.taskDetailCache[task.id];
+    if (!cached || !cached.task) {
+      if (state.taskDetailError[task.id]) {
+        detail.appendChild(makeEl(
+          "div",
+          "task-overview-detail-error",
+          "加载任务详情失败：" + state.taskDetailError[task.id]
+        ));
+      } else {
+        detail.appendChild(makeEl("div", "task-overview-detail-loading", "正在加载任务详情…"));
+      }
+      return detail;
+    }
+    var t = cached.task;
+    var status = t.status || "";
+    var grid = makeEl("div", "task-overview-detail-grid");
+    grid.appendChild(detailKV("状态", t.status_label || taskStatusText(status)));
+    grid.appendChild(detailKV("开始时间", formatFullTime(t.started_at || t.created_at) || "—"));
+    grid.appendChild(detailKV("用时", formatElapsed(taskElapsedFor(t))));
+    var tokenTotal = typeof t.tokens_total === "number"
+      ? t.tokens_total
+      : ((t.tokens_in || 0) + (t.tokens_out || 0));
+    grid.appendChild(detailKV("Token", String(tokenTotal)));
+    var agentName = t.cli || (t.meta && t.meta.agent_name) || t.agent_id || "—";
+    grid.appendChild(detailKV("智能体", agentName));
+    grid.appendChild(detailKV("会话名", t.session_title || t.session_name || "无会话"));
+    grid.appendChild(detailKV("工作区目录", t.workdir || t.base_dir || "—"));
+    detail.appendChild(grid);
+
+    detail.appendChild(makeEl("div", "task-overview-detail-label", "任务内容"));
+    detail.appendChild(makeEl(
+      "div",
+      "task-overview-detail-text",
+      String(t.prompt || "").trim() || "（无内容）"
+    ));
+
+    detail.appendChild(makeEl("div", "task-overview-detail-label", "结果"));
+    var answer = String(t.final_answer || "").trim();
+    var resultText = "";
+    var isError = false;
+    var reason = String(t.error || "").trim();
+    if (answer) {
+      resultText = answer;
+    } else if (status === "failed" || status === "timeout" || status === "cancelled" || status === "interrupted") {
+      isError = true;
+      var lines = [];
+      if (status === "failed") {
+        lines.push("原因：" + (reason || "任务失败"));
+        lines.push("下一步：可以点「重试」重新执行，或检查工作区后重新发送。");
+      } else if (status === "timeout") {
+        lines.push("原因：" + (reason || "任务超时"));
+        lines.push("下一步：可以点「重试」，或把任务拆小一点再试。");
+      } else if (status === "cancelled") {
+        lines.push("原因：" + (reason || "任务已停止"));
+        lines.push("下一步：需要的话点「重试」重新执行。");
+      } else {
+        lines.push("原因：" + (reason || "任务已中断"));
+        lines.push("下一步：可以点「重试」重新执行。");
+      }
+      resultText = lines.join("\n");
+    } else if (status === "queued" || status === "running" || status === "needs_input" || status === "waiting_confirm") {
+      resultText = "任务还没结束，完成后这里会显示结果。";
+    } else {
+      resultText = "任务已完成，但没有返回文字结果。";
+    }
+    var resultBox = makeEl(
+      "div",
+      "task-overview-detail-text" + (isError ? " is-error" : ""),
+      resultText
+    );
+    detail.appendChild(resultBox);
+    return detail;
+  }
+
+  function renderTaskNoteForm(task) {
+    var form = makeEl("div", "task-overview-note-form");
+    var input = makeEl("input", "task-overview-note-input");
+    input.type = "text";
+    input.value = state.noteEditing && state.noteEditing.tid === task.id
+      ? String(state.noteEditing.value == null ? "" : state.noteEditing.value)
+      : "";
+    input.placeholder = "写个标注（最多 40 字），留空保存可清空";
+    input.setAttribute("aria-label", "任务标注");
+    form.appendChild(input);
+    var saveBtn = makeEl("button", "task-overview-btn", "保存");
+    saveBtn.type = "button";
+    saveBtn.dataset.action = "note-save";
+    form.appendChild(saveBtn);
+    var cancelBtn = makeEl("button", "task-overview-btn", "取消");
+    cancelBtn.type = "button";
+    cancelBtn.dataset.action = "note-cancel";
+    form.appendChild(cancelBtn);
+    return form;
+  }
+
+  function focusNoteInput(tid, selStart, selEnd) {
+    var items = taskOverviewList.querySelectorAll(".task-overview-item");
+    for (var i = 0; i < items.length; i += 1) {
+      if (items[i].dataset.id !== tid) {
+        continue;
+      }
+      var input = items[i].querySelector(".task-overview-note-input");
+      if (!input) {
+        return;
+      }
+      input.focus();
+      if (typeof selStart === "number") {
+        try {
+          input.setSelectionRange(selStart, typeof selEnd === "number" ? selEnd : selStart);
+        } catch (e) {
+          /* 某些输入类型不支持 setSelectionRange，忽略 */
+        }
+      }
+      return;
+    }
+  }
+
+  function startNoteEdit(tid) {
+    var task = findOverviewTask(tid);
+    if (!task) {
+      return;
+    }
+    if (state.noteEditing && state.noteEditing.tid === tid) {
+      state.noteEditing = null;
+      renderTaskOverview();
+      return;
+    }
+    state.noteEditing = {
+      tid: tid,
+      value: task.note ? String(task.note) : ""
+    };
+    renderTaskOverview();
+    focusNoteInput(tid, state.noteEditing.value.length, state.noteEditing.value.length);
+  }
+
+  function cancelNoteEdit() {
+    state.noteEditing = null;
+    renderTaskOverview();
+  }
+
+  function saveTaskNote(tid) {
+    if (!tid) {
+      return;
+    }
+    var value = "";
+    if (state.noteEditing && state.noteEditing.tid === tid) {
+      value = String(state.noteEditing.value == null ? "" : state.noteEditing.value);
+    } else {
+      var current = findOverviewTask(tid);
+      value = current && current.note ? String(current.note) : "";
+    }
+    var cut = truncateTaskNote(value.trim());
+    var note = cut.value.trim();
+    apiJson("/api/tasks/" + encodeURIComponent(tid) + "/note", "POST", { note: note })
+      .then(function (data) {
+        var saved = data && typeof data.note === "string" ? data.note : note;
+        var task = findOverviewTask(tid);
+        if (task) {
+          task.note = saved;
+        }
+        var cached = state.taskDetailCache[tid];
+        if (cached && cached.task) {
+          cached.task.note = saved;
+        }
+        if (state.task && state.task.id === tid) {
+          state.task.note = saved;
+        }
+        state.noteEditing = null;
+        renderTaskOverview();
+        if (cut.truncated) {
+          toast(saved ? "标注已保存（超过 40 字已截断）" : "标注已清空");
+        } else {
+          toast(saved ? "标注已保存" : "标注已清空");
+        }
+      }, function (err) {
+        toast("保存标注失败：" + (err && err.message ? err.message : "网络错误"));
+      });
+  }
+
+  function openTaskDeleteConfirm(tid) {
+    var task = findOverviewTask(tid);
+    if (!task) {
+      return;
+    }
+    if (taskDeleteBlocked(task.status)) {
+      toast("任务还在跑，先停掉再删");
+      return;
+    }
+    state.pendingDeleteTaskId = tid;
+    if (taskDeleteConfirmOkBtn) {
+      taskDeleteConfirmOkBtn.disabled = false;
+    }
+    if (taskDeleteConfirmCancelBtn) {
+      taskDeleteConfirmCancelBtn.disabled = false;
+    }
+    if (taskDeleteConfirmModal) {
+      taskDeleteConfirmModal.hidden = false;
+    }
+  }
+
+  function hideTaskDeleteConfirm() {
+    if (taskDeleteConfirmModal) {
+      taskDeleteConfirmModal.hidden = true;
+    }
+    state.pendingDeleteTaskId = null;
+  }
+
+  function removeTaskFromOverviewLocal(tid) {
+    state.overviewTasks = (state.overviewTasks || []).filter(function (task) {
+      return task && task.id !== tid;
+    });
+    delete state.expandedTaskIds[tid];
+    delete state.taskDetailCache[tid];
+    delete state.taskDetailLoading[tid];
+    delete state.taskDetailError[tid];
+    if (state.noteEditing && state.noteEditing.tid === tid) {
+      state.noteEditing = null;
+    }
+    // 下方「当前任务」正显示这条任务的话一起清空
+    if (state.task && state.task.id === tid) {
+      state.task = null;
+      state.steps = [];
+      state.expandedSteps = {};
+      renderTask();
+    }
+    if (state.taskPinnedId === tid) {
+      state.taskPinnedId = null;
+    }
+    if (state.reviewTaskId === tid) {
+      state.review = null;
+      state.reviewTaskId = null;
+      renderReview();
+    }
+    if (state.groupWork && state.groupWork[tid]) {
+      delete state.groupWork[tid];
+    }
+    renderTaskOverview();
+  }
+
+  function confirmTaskDelete() {
+    var tid = state.pendingDeleteTaskId;
+    if (!tid) {
+      return;
+    }
+    if (taskDeleteConfirmOkBtn) {
+      taskDeleteConfirmOkBtn.disabled = true;
+    }
+    if (taskDeleteConfirmCancelBtn) {
+      taskDeleteConfirmCancelBtn.disabled = true;
+    }
+    // 只删数据库里的任务记录，不动工作区目录和用户文件
+    api("/api/tasks/" + encodeURIComponent(tid), { method: "DELETE" }).then(function () {
+      hideTaskDeleteConfirm();
+      removeTaskFromOverviewLocal(tid);
+      toast("已删除任务记录（工作区文件未动）");
+    }, function (err) {
+      hideTaskDeleteConfirm();
+      toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+      loadTaskOverview();
+    });
+  }
+
   function renderTaskOverview() {
+    // 轮询重绘前记住正在编辑的标注输入框和光标位置，重绘后恢复焦点
+    var activeNoteTid = "";
+    var selStart = null;
+    var selEnd = null;
+    if (
+      document.activeElement &&
+      document.activeElement.classList &&
+      document.activeElement.classList.contains("task-overview-note-input")
+    ) {
+      var focusedItem = document.activeElement.closest(".task-overview-item");
+      if (focusedItem) {
+        activeNoteTid = focusedItem.dataset.id || "";
+        if (typeof document.activeElement.selectionStart === "number") {
+          selStart = document.activeElement.selectionStart;
+          selEnd = document.activeElement.selectionEnd;
+        }
+      }
+    }
     taskOverviewList.textContent = "";
     var tasks = state.overviewTasks || [];
     taskOverviewCount.textContent = String(tasks.length);
@@ -4505,12 +4915,18 @@
     tasks.forEach(function (task) {
       var li = makeEl("li", "task-overview-item");
       li.dataset.id = task.id;
+      var expanded = !!state.expandedTaskIds[task.id];
+      if (expanded) {
+        li.classList.add("is-expanded");
+      }
       if (state.task && state.task.id === task.id) {
         li.classList.add("is-selected");
       }
       var main = makeEl("button", "task-overview-main");
       main.type = "button";
-      main.dataset.action = "open";
+      main.dataset.action = "toggle";
+      main.setAttribute("aria-expanded", expanded ? "true" : "false");
+      main.title = expanded ? "点击折叠任务详情" : "点击展开任务详情";
 
       var line = makeEl("div", "task-overview-line");
       var dot = makeEl("span", "task-dot " + taskDotClass(task.status));
@@ -4538,9 +4954,44 @@
       main.appendChild(meta);
       li.appendChild(main);
 
+      if (task.note) {
+        li.appendChild(makeEl("div", "task-overview-note", "标注：" + task.note));
+      }
       if (task.conflict_text) {
         li.appendChild(makeEl("div", "task-conflict", task.conflict_text));
       }
+
+      // 卡片按钮：标注 / 改标注、删除
+      var active = taskDeleteBlocked(task.status);
+      var actions = makeEl("div", "task-overview-actions");
+      var noteBtn = makeEl("button", "task-overview-btn", task.note ? "改标注" : "标注");
+      noteBtn.type = "button";
+      noteBtn.dataset.action = "note";
+      noteBtn.title = task.note ? "修改或清空这条任务的标注" : "给这条任务加标注";
+      actions.appendChild(noteBtn);
+
+      var deleteBtn = makeEl("button", "task-overview-btn task-overview-delete-btn", "删除");
+      deleteBtn.type = "button";
+      deleteBtn.dataset.action = "delete";
+      if (active) {
+        deleteBtn.disabled = true;
+        deleteBtn.title = "任务还在跑，先停掉再删";
+      } else {
+        deleteBtn.title = "删除这条任务记录（只删工作台的记录，不动工作区里的文件）";
+      }
+      actions.appendChild(deleteBtn);
+      if (active) {
+        actions.appendChild(makeEl("span", "task-overview-delete-hint", "任务还在跑，先停掉再删"));
+      }
+      li.appendChild(actions);
+
+      if (state.noteEditing && state.noteEditing.tid === task.id) {
+        li.appendChild(renderTaskNoteForm(task));
+      }
+      if (expanded) {
+        li.appendChild(renderTaskOverviewDetail(task));
+      }
+
       if (task.status === "queued") {
         li.classList.add("has-cancel");
         var cancelBtn = makeEl("button", "task-cancel-btn", "取消");
@@ -4551,6 +5002,9 @@
       }
       taskOverviewList.appendChild(li);
     });
+    if (activeNoteTid) {
+      focusNoteInput(activeNoteTid, selStart, selEnd);
+    }
   }
 
   function renderAll() {
@@ -4769,6 +5223,7 @@
     return api("/api/tasks").then(function (data) {
       overviewBusy = false;
       state.overviewTasks = Array.isArray(data.tasks) ? data.tasks : [];
+      syncExpandedTaskDetails();
       renderTaskOverview();
       checkDangerFromOverview();
     }, function () {
@@ -9444,6 +9899,10 @@
       closeShortcutsModal();
       return true;
     }
+    if (taskDeleteConfirmModal && !taskDeleteConfirmModal.hidden) {
+      hideTaskDeleteConfirm();
+      return true;
+    }
     if (dangerConfirmModal && !dangerConfirmModal.hidden) {
       dangerAction(false);
       return true;
@@ -13081,21 +13540,98 @@
   taskOverviewList.addEventListener("click", function (event) {
     var actionEl = event.target.closest("[data-action]");
     var itemEl = event.target.closest(".task-overview-item");
-    if (!actionEl || !itemEl) {
+    if (!itemEl) {
       return;
     }
     var tid = itemEl.dataset.id;
     if (!tid) {
       return;
     }
-    if (actionEl.dataset.action === "cancel") {
-      cancelQueuedTask(tid);
+    if (actionEl) {
+      var action = actionEl.dataset.action;
+      if (action === "cancel") {
+        cancelQueuedTask(tid);
+        return;
+      }
+      if (action === "toggle") {
+        // T44：点卡片正文 = 就地展开 / 折叠，不再替换下方当前任务面板
+        toggleOverviewTask(tid);
+        return;
+      }
+      if (action === "note") {
+        startNoteEdit(tid);
+        return;
+      }
+      if (action === "note-save") {
+        saveTaskNote(tid);
+        return;
+      }
+      if (action === "note-cancel") {
+        cancelNoteEdit();
+        return;
+      }
+      if (action === "delete") {
+        openTaskDeleteConfirm(tid);
+        return;
+      }
       return;
     }
-    if (actionEl.dataset.action === "open") {
-      openOverviewTask(tid);
+    // 点卡片正文区域也展开 / 折叠（输入框、详情区不触发）
+    if (event.target.closest(".task-overview-main")) {
+      toggleOverviewTask(tid);
     }
   });
+
+  taskOverviewList.addEventListener("input", function (event) {
+    var input = event.target.closest(".task-overview-note-input");
+    if (!input) {
+      return;
+    }
+    var itemEl = input.closest(".task-overview-item");
+    var tid = itemEl ? itemEl.dataset.id : "";
+    if (!tid) {
+      return;
+    }
+    var cut = truncateTaskNote(input.value);
+    if (cut.truncated) {
+      input.value = cut.value;
+      try {
+        input.setSelectionRange(cut.value.length, cut.value.length);
+      } catch (e) {
+        /* 忽略不支持设置光标的输入框 */
+      }
+      toast("标注最多 " + TASK_NOTE_MAX_LEN + " 个字，已截断");
+    }
+    if (state.noteEditing && state.noteEditing.tid === tid) {
+      state.noteEditing.value = input.value;
+    }
+  });
+
+  taskOverviewList.addEventListener("keydown", function (event) {
+    var input = event.target.closest(".task-overview-note-input");
+    if (!input) {
+      return;
+    }
+    var itemEl = input.closest(".task-overview-item");
+    var tid = itemEl ? itemEl.dataset.id : "";
+    if (!tid) {
+      return;
+    }
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      saveTaskNote(tid);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      cancelNoteEdit();
+    }
+  });
+
+  if (taskDeleteConfirmOkBtn) {
+    taskDeleteConfirmOkBtn.addEventListener("click", confirmTaskDelete);
+  }
+  if (taskDeleteConfirmCancelBtn) {
+    taskDeleteConfirmCancelBtn.addEventListener("click", hideTaskDeleteConfirm);
+  }
 
   stepList.addEventListener("click", function (event) {
     var head = event.target.closest(".step-head");

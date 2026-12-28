@@ -397,6 +397,13 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE sessions ADD COLUMN members TEXT NOT NULL DEFAULT '[]';
         """,
     ),
+    (
+        14,
+        """
+        -- T44 任务标注：任务总览里给每条任务写的简短备注（空字符串表示没标注）
+        ALTER TABLE tasks ADD COLUMN note TEXT NOT NULL DEFAULT '';
+        """,
+    ),
 ]
 
 # T15：压缩原文限制
@@ -705,7 +712,7 @@ def update_task(conn: sqlite3.Connection, task_id: str, **fields) -> None:
         "tokens_in", "tokens_out", "cached_tokens", "cost_usd", "num_turns",
         "assistant_message_id", "base_dir", "changed_files",
         "kind", "parent_id", "diff_json",
-        "remote_host_id", "remote_dir", "agent_id",
+        "remote_host_id", "remote_dir", "agent_id", "note",
     }
     bad = set(fields) - allowed
     if bad:
@@ -760,7 +767,33 @@ def _parse_task_row(row) -> dict:
         d["remote_dir"] = ""
     if d.get("agent_id") is None:
         d["agent_id"] = ""
+    if d.get("note") is None:
+        d["note"] = ""
     return d
+
+
+def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
+    """删除任务记录，并把步骤、事件、批注等附属记录一起清掉。
+
+    注意：只删数据库里的记录，不删工作区目录和用户文件（T44）。
+    """
+    with conn:
+        row = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            return False
+        # step_io 外键会跟着 steps 级联删，但这里显式清理，避免旧库没开外键时留孤儿行
+        conn.execute(
+            "DELETE FROM step_io WHERE step_id IN (SELECT id FROM steps WHERE task_id=?)",
+            (task_id,),
+        )
+        conn.execute("DELETE FROM steps WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM task_events WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM review_notes WHERE task_id=?", (task_id,))
+        # compress_items / notification_sent 的 task_id 没有外键约束，也要一起清理
+        conn.execute("DELETE FROM compress_items WHERE task_id=?", (task_id,))
+        conn.execute("DELETE FROM notification_sent WHERE task_id=?", (task_id,))
+        cur = conn.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        return cur.rowcount > 0
 
 
 def get_task(conn: sqlite3.Connection, task_id: str) -> dict | None:

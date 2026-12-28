@@ -22,6 +22,8 @@ T7 任务执行接口：
   GET    /api/sessions/<id>/tasks            会话的任务列表
   POST   /api/tasks/<id>/stop                停止任务（排队的撤出队列，跑着的整组终止）
   POST   /api/tasks/<id>/retry               用同一任务文本重试（新任务 id）
+  POST   /api/tasks/<id>/note                保存 / 清空任务标注（体 {"note": "..."}，最长 40 字）
+  DELETE /api/tasks/<id>                     删除任务记录（连同步骤/事件；只删记录不动工作区文件）
 
 T9 协调者接口：
   POST   /api/coordinator/run                一句话拆任务并派活（体 {"text","dir"}）
@@ -177,6 +179,8 @@ HEALTH_PATH = "/api/health"
 
 # 普通 JSON 请求体上限 1MB；附件接口按 base64 膨胀单独放宽
 MAX_JSON_BODY = 1 * 1024 * 1024
+# T44：任务标注最多 40 个字，超出的由服务端截断
+TASK_NOTE_MAX_LEN = 40
 # 单个附件原始字节上限：20MB
 ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 # T19b 语音转写：音频上限 10MB；JSON base64 会膨胀约 4/3，额外留 128KB 给文件名等字段
@@ -197,7 +201,7 @@ _SESSION_STATS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/stats
 _ATTACHMENTS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/attachments$")
 _SESSION_TASKS_PATH_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{1,64})/tasks$")
 _TASK_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})$")
-_TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retry|confirm|reject|approve|cancel)$")
+_TASK_ACTION_PATH_RE = re.compile(r"^/api/tasks/([A-Za-z0-9_-]{1,64})/(stop|retry|confirm|reject|approve|cancel|note)$")
 _HOOK_PATH_RE = re.compile(r"^/api/hooks/([A-Za-z0-9_-]{1,64})$")
 _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
 _CONVERT_JOB_PATH_RE = re.compile(r"^/api/convert/jobs/([A-Za-z0-9_-]{1,64})$")
@@ -352,6 +356,8 @@ def task_public(task: dict, session_title: str | None = None) -> dict:
     d["mode_label"] = executor.MODE_LABELS.get(mode, mode)
     d["short_id"] = short_task_id(d.get("id") or "")
     d["changed_files"] = _changed_list(d)
+    # T44：任务标注始终返回字符串（老库/老数据默认为空）
+    d["note"] = str(d.get("note") or "")
 
     tokens_in = int(d.get("tokens_in") or 0)
     tokens_out = int(d.get("tokens_out") or 0)
@@ -1467,8 +1473,16 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 self._confirm_task(tid)
             elif action in ("reject", "cancel"):
                 self._reject_task(tid)
+            elif action == "note":
+                self._note_task(tid)
             else:
                 self._retry_task(tid)
+            return
+
+        # T44：删除任务记录（只删数据库记录，不动工作区目录和用户文件）
+        m = _TASK_PATH_RE.match(path)
+        if m and method == "DELETE":
+            self._delete_task(m.group(1))
             return
 
         m = _SESSION_PATH_RE.match(path)
@@ -2152,6 +2166,56 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if not updated:
             updated = task
         self._send_json({"ok": True, "task": task_public(updated)})
+
+    def _note_task(self, tid: str) -> None:
+        """T44：保存或清空任务标注（空字符串即清空）。"""
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        raw_note = data.get("note", "")
+        if raw_note is None:
+            raw_note = ""
+        if not isinstance(raw_note, str):
+            self._api_error(400, "标注必须是字符串")
+            return
+        note = raw_note.strip()
+        if len(note) > TASK_NOTE_MAX_LEN:
+            note = note[:TASK_NOTE_MAX_LEN]
+        conn = self._connect()
+        try:
+            if not db.get_task(conn, tid):
+                self._api_error(404, "任务不存在")
+                return
+            db.update_task(conn, tid, note=note)
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "note": note})
+
+    def _delete_task(self, tid: str) -> None:
+        """T44：删除任务记录。
+
+        只删数据库里的任务记录及其步骤/事件等附属行，绝不删除工作区目录或用户文件。
+        """
+        conn = self._connect()
+        try:
+            task = db.get_task(conn, tid)
+            if not task:
+                self._api_error(404, "任务不存在")
+                return
+            active = task.get("status") in ("queued", "running", "waiting_confirm")
+            if not active and (
+                executor.get_handle(tid) is not None or tid in executor.queued_task_ids()
+            ):
+                active = True
+            if active:
+                self._api_error(409, "任务还在跑，先停掉再删")
+                return
+            if not db.delete_task(conn, tid):
+                self._api_error(404, "任务不存在")
+                return
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "id": tid})
 
     def _confirm_task(self, tid: str) -> None:
         """确认执行停在「等待确认」的高危任务。"""
