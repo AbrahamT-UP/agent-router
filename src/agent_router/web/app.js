@@ -468,6 +468,9 @@
   // T41 亮色 / 暗色主题切换
   var THEME_STORAGE_KEY = "ar-theme";
   var themeToggleBtn = document.getElementById("themeToggleBtn");
+  // 设置页里的同一个开关（窄屏时顶栏按钮会被隐藏）
+  var themeSettingsBtn = document.getElementById("themeSettingsBtn");
+  var themeState = document.getElementById("themeState");
   var shortcutsModal = document.getElementById("shortcutsModal");
   var shortcutsCloseBtn = document.getElementById("shortcutsCloseBtn");
   var shortcutList = document.getElementById("shortcutList");
@@ -10364,6 +10367,9 @@
     if (themeToggleBtn) {
       themeToggleBtn.addEventListener("click", toggleTheme);
     }
+    if (themeSettingsBtn) {
+      themeSettingsBtn.addEventListener("click", toggleTheme);
+    }
     if (shortcutsBtn) {
       shortcutsBtn.addEventListener("click", openShortcutsModal);
     }
@@ -13273,11 +13279,16 @@
   }
 
   function syncThemeButton(theme) {
-    if (!themeToggleBtn) {
-      return;
+    if (themeToggleBtn) {
+      themeToggleBtn.textContent = theme === "light" ? "🌙 暗色" : "☀ 亮色";
+      themeToggleBtn.title = "切换亮色 / 暗色界面";
     }
-    themeToggleBtn.textContent = theme === "light" ? "🌙 暗色" : "☀ 亮色";
-    themeToggleBtn.title = "切换亮色 / 暗色界面";
+    if (themeSettingsBtn) {
+      themeSettingsBtn.textContent = theme === "light" ? "切换为暗色" : "切换为亮色";
+    }
+    if (themeState) {
+      themeState.textContent = theme === "light" ? "亮色" : "暗色";
+    }
   }
 
   function applyTheme(theme, persist) {

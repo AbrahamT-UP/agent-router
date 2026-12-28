@@ -395,6 +395,18 @@
       </div>
       <div class="settings-scroll">
         <div class="settings-layout">
+          <!-- T41 亮色 / 暗色主题：顶栏按钮在窄屏被收进底部页签，这里也让窄屏能切 -->
+          <div class="settings-card" id="themePanel">
+            <div class="settings-head">
+              <span class="task-section-title">界面主题</span>
+              <span class="settings-state" id="themeState">暗色</span>
+            </div>
+            <p class="settings-hint">默认暗色，可切亮色；切换后会记住，下次打开还是这套。</p>
+            <div class="settings-actions">
+              <button type="button" class="task-btn" id="themeSettingsBtn">切换为亮色</button>
+            </div>
+          </div>
+
           <!-- T29 智能体与模型：命令行 AI 检测/切换默认 + 模型供应商 Key 管理 -->
           <div class="settings-card" id="agentPanel">
             <div class="settings-head">

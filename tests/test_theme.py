@@ -55,6 +55,13 @@ class ThemeUITest(unittest.TestCase):
         self.assertIn('dataset.theme = "light"', self.html)
         self.assertIn('name="color-scheme" content="dark light"', self.html)
 
+    def test_settings_page_also_has_theme_toggle(self):
+        # 窄屏顶栏按钮会藏起来，设置页里要有同一个开关
+        self.assertIn('id="themeSettingsBtn"', self.html)
+        self.assertIn('id="themeState"', self.html)
+        self.assertIn('themeSettingsBtn.addEventListener("click", toggleTheme)', self.js)
+        self.assertIn("切换为亮色", self.js)
+
     # ---- style.css 双主题变量 ----
 
     def test_style_css_has_dark_and_light_variable_blocks_with_matching_names(self):
