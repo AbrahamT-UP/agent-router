@@ -1,8 +1,10 @@
-"""T23「看懂它」：纯静态分析 Electron 应用目录 / 网页目录 / 单个 js、html 或网址。
+"""T23/T24a「看懂它」：纯静态分析 Electron 应用目录 / 网页目录 / 单个 js、html / 网址 / APK。
 
 设计要点：
 - 只用 Python 标准库，纯静态：不调用 LLM、不执行目标代码、不导入目标模块；
   只有用户填了 http(s) 网址时才去抓取该页 HTML 和同域脚本（限制大小）。
+- APK 文件调用本机外部工具 jadx 反编译导出到私有临时目录，再解析导出结果；
+  除调用 jadx 外只用标准库，不运行 APK 本身。
 - 每条结论统一结构：{"kind", "title", "detail", "source", "chain"}，
   kind 为 evidence（直接读到的代码证据）/ inferred（按证据推断，写明依据）/
   unknown（没找到出处，不瞎编）。
@@ -17,15 +19,21 @@ import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from . import config as cfgmod
+from . import engines as engmod
 
 MAX_SCAN_FILES = 400
 MAX_FILE_BYTES = 512 * 1024
@@ -48,9 +56,27 @@ _SKIP_DIRS = {
     ".idea",
     ".vscode",
 }
-_UNSUPPORTED_BIN_EXTS = {".exe", ".apk", ".msi", ".dmg", ".ipa", ".appimage"}
+_UNSUPPORTED_BIN_EXTS = {".exe", ".msi", ".dmg", ".ipa", ".appimage"}
 
 _HANDLEABLE_EXTS = _JS_EXTS | _HTML_EXTS | {".json"}
+
+# APK：jadx 导出后需要读取的文本文件类型
+_MAX_APK_FILES = 12000
+_JADX_TIMEOUT = 300
+_MAX_APK_URLS = 500
+_MAX_APK_URL_ITEMS = 120
+_MAX_APK_SENSITIVE_PER_CATEGORY = 40
+_MAX_APK_COMPONENTS_PER_TYPE = 80
+_MAX_APK_PERMISSION_ITEMS = 200
+_MAX_CHAIN_DEPTH = 3
+_MAX_APK_CHAINS = 12
+_APK_TEXT_EXTS = {
+    ".java", ".kt", ".kts", ".xml", ".json", ".properties", ".js",
+    ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html", ".htm", ".txt",
+    ".cfg", ".ini", ".yml", ".yaml",
+}
+_APK_CODE_EXTS = {".java", ".kt", ".kts", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html", ".htm"}
+_APK_JAVA_EXTS = {".java", ".kt", ".kts"}
 
 _STORE_LOCK = threading.Lock()
 _REPORT_CACHE: dict[str, dict] = {}
@@ -453,12 +479,22 @@ def _kind_for_name(name: str) -> str:
         return "html"
     if ext == ".json":
         return "json"
+    if ext == ".java":
+        return "java"
+    if ext in (".kt", ".kts"):
+        return "kotlin"
+    if ext == ".xml":
+        return "xml"
+    if ext in (".properties", ".txt", ".cfg", ".ini", ".yml", ".yaml"):
+        return "text"
     return "other"
 
 
 def _make_source_file(rel: str, text: str, *, path: Path | None = None,
-                      url: str | None = None) -> SourceFile:
-    return SourceFile(rel, text, path=path, url=url, kind=_kind_for_name(rel))
+                      url: str | None = None, truncated: bool = False) -> SourceFile:
+    return SourceFile(
+        rel, text, path=path, url=url, kind=_kind_for_name(rel), truncated=truncated
+    )
 
 
 def _scan_local_dir(root: Path) -> tuple[list[SourceFile], list[str]]:
@@ -588,7 +624,9 @@ def _load_target(target: str) -> tuple[list[SourceFile], str, list[str]]:
     lower = target.lower()
     for ext in _UNSUPPORTED_BIN_EXTS:
         if lower.endswith(ext):
-            raise UnderstandError("这一版先支持 Electron 目录和网页，exe/apk 下一轮")
+            raise UnderstandError(
+                "这一版支持 Electron 目录、网页目录、单个 js/html 文件和 APK；exe 和原生二进制暂不支持"
+            )
     path = Path(target).expanduser()
     try:
         exists = path.exists()
@@ -599,9 +637,13 @@ def _load_target(target: str) -> tuple[list[SourceFile], str, list[str]]:
     if path.is_file():
         ext = path.suffix.lower()
         if ext in _UNSUPPORTED_BIN_EXTS:
-            raise UnderstandError("这一版先支持 Electron 目录和网页，exe/apk 下一轮")
+            raise UnderstandError(
+                "这一版支持 Electron 目录、网页目录、单个 js/html 文件和 APK；exe 和原生二进制暂不支持"
+            )
         if ext not in (_JS_EXTS | _HTML_EXTS):
-            raise UnderstandError("这一版只能分析 Electron 目录、网页目录，或单个 js/html 文件")
+            raise UnderstandError(
+                "这一版只能分析 Electron 目录、网页目录、单个 js/html 文件或 APK 文件"
+            )
         try:
             with path.open("rb") as fh:
                 raw = fh.read(MAX_FILE_BYTES + 1)
@@ -1380,6 +1422,1513 @@ def _js_files(files: list[SourceFile]) -> list[SourceFile]:
 
 
 # ---------------------------------------------------------------------------
+# T24a APK 分析：解析 jadx 导出目录的纯函数（不依赖 jadx，方便单测）
+# ---------------------------------------------------------------------------
+
+
+_ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
+
+# 常见权限的白话解释：键用权限名最后一段（大写下划线）
+_PERMISSION_EXPLANATIONS = {
+    "CAMERA": "相机（可以拍照、录像）",
+    "RECORD_AUDIO": "麦克风（可以录音）",
+    "ACCESS_FINE_LOCATION": "精确定位",
+    "ACCESS_COARSE_LOCATION": "大致定位",
+    "ACCESS_BACKGROUND_LOCATION": "后台定位",
+    "ACCESS_MEDIA_LOCATION": "读取照片里的位置信息",
+    "READ_CONTACTS": "读取通讯录",
+    "WRITE_CONTACTS": "修改通讯录",
+    "GET_ACCOUNTS": "读取设备上的账号列表",
+    "READ_SMS": "读取短信",
+    "SEND_SMS": "发送短信",
+    "RECEIVE_SMS": "接收短信",
+    "RECEIVE_MMS": "接收彩信",
+    "READ_MMS": "读取彩信",
+    "READ_EXTERNAL_STORAGE": "读取存储（照片、文件等）",
+    "WRITE_EXTERNAL_STORAGE": "写入存储（保存文件）",
+    "MANAGE_EXTERNAL_STORAGE": "管理全部文件",
+    "READ_MEDIA_IMAGES": "读取图片",
+    "READ_MEDIA_VIDEO": "读取视频",
+    "READ_MEDIA_AUDIO": "读取音频",
+    "READ_PHONE_STATE": "读取电话状态（设备号、通话状态等）",
+    "READ_PHONE_NUMBERS": "读取本机电话号码",
+    "CALL_PHONE": "直接拨打电话",
+    "READ_CALL_LOG": "读取通话记录",
+    "WRITE_CALL_LOG": "修改通话记录",
+    "READ_CALENDAR": "读取日历",
+    "WRITE_CALENDAR": "修改日历",
+    "SYSTEM_ALERT_WINDOW": "悬浮窗（显示在其他应用上面）",
+    "REQUEST_INSTALL_PACKAGES": "安装应用",
+    "INSTALL_SHORTCUT": "创建桌面快捷方式",
+    "ACCESS_NETWORK_STATE": "读取网络状态",
+    "CHANGE_NETWORK_STATE": "切换网络状态",
+    "ACCESS_WIFI_STATE": "读取 Wi-Fi 状态",
+    "CHANGE_WIFI_STATE": "开关或修改 Wi-Fi",
+    "INTERNET": "访问网络",
+    "BLUETOOTH": "使用蓝牙",
+    "BLUETOOTH_ADMIN": "管理蓝牙",
+    "BLUETOOTH_CONNECT": "连接蓝牙设备",
+    "BLUETOOTH_SCAN": "扫描蓝牙设备",
+    "VIBRATE": "振动",
+    "WAKE_LOCK": "保持屏幕或 CPU 唤醒",
+    "FOREGROUND_SERVICE": "运行前台服务",
+    "POST_NOTIFICATIONS": "发送通知",
+    "QUERY_ALL_PACKAGES": "读取设备上已安装的应用列表",
+    "RECEIVE_BOOT_COMPLETED": "开机时自动启动",
+    "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS": "忽略电池优化",
+    "USE_BIOMETRIC": "指纹/生物识别",
+    "USE_FINGERPRINT": "指纹识别",
+    "BODY_SENSORS": "身体传感器",
+    "ACTIVITY_RECOGNITION": "识别运动状态",
+    "NFC": "NFC 近场通信",
+    "EXPAND_STATUS_BAR": "展开状态栏",
+    "ACCESS_WIFI_MULTICAST_STATE": "使用 Wi-Fi 组播",
+    "REORDER_TASKS": "调整任务顺序",
+    "KILL_BACKGROUND_PROCESSES": "结束后台进程",
+    "WRITE_SETTINGS": "修改系统设置",
+    "READ_LOGS": "读取系统日志",
+    "DUMP": "读取系统调试信息",
+}
+
+
+def explain_permission(permission: str) -> str:
+    """常见权限给中文白话解释；不认识的返回空字符串（调用方原样展示权限名）。"""
+    raw = str(permission or "").strip()
+    if not raw:
+        return ""
+    short = raw.rsplit(".", 1)[-1].upper()
+    return _PERMISSION_EXPLANATIONS.get(short, "")
+
+
+def _local_tag(tag: Any) -> str:
+    return str(tag or "").rsplit("}", 1)[-1]
+
+
+def _android_attr(el: Any, name: str) -> str:
+    """取 android:xxx 属性，兼容带命名空间和测试里不带前缀的写法。"""
+    attrib = getattr(el, "attrib", {}) or {}
+    for key in (_ANDROID_NS + name, "android:" + name, name):
+        if key in attrib:
+            return str(attrib.get(key) or "")
+    return ""
+
+
+def _android_attr_raw(el: Any, name: str) -> str | None:
+    attrib = getattr(el, "attrib", {}) or {}
+    for key in (_ANDROID_NS + name, "android:" + name, name):
+        if key in attrib:
+            return str(attrib.get(key) or "")
+    return None
+
+
+def _letter_tag_line(lines: list[str], needle: str, default: int = 1) -> int:
+    if not needle:
+        return default
+    for idx, line in enumerate(lines, 1):
+        if needle in line:
+            return idx
+    return default
+
+
+def _full_component_name(package: str, raw_name: str) -> str:
+    raw = str(raw_name or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("."):
+        return (package + raw) if package else raw
+    if "." in raw:
+        return raw
+    return f"{package}.{raw}" if package else raw
+
+
+def is_component_exported(
+    comp_type: str,
+    exported_attr: str | None,
+    has_intent_filter: bool,
+    target_sdk: Any = None,
+) -> bool:
+    """按 Android 规则判断组件是否导出（exported=true 时别的 App 可以唤起它）。"""
+    raw = str(exported_attr).strip().lower() if exported_attr is not None else ""
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    ctype = str(comp_type or "").strip().lower()
+    if ctype == "provider":
+        # Provider 在旧版本（targetSdk <= 16）默认导出，之后默认不导出
+        try:
+            return int(str(target_sdk).strip()) <= 16 if target_sdk not in (None, "") else False
+        except (TypeError, ValueError):
+            return False
+    # Activity / Service / Receiver：有 intent-filter 默认导出，没有则默认不导出
+    return bool(has_intent_filter)
+
+
+def _parse_attrs_regex(attr_text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    pat = re.compile(r"""([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+    for m in pat.finditer(attr_text or ""):
+        key = m.group(1)
+        val = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        out[key] = html.unescape(val)
+    return out
+
+
+def _attrs_get(attrs: dict[str, str], name: str) -> str:
+    for key in (_ANDROID_NS + name, "android:" + name, name):
+        if key in attrs:
+            return attrs.get(key, "")
+    return ""
+
+
+def _parse_manifest_regex(manifest_text: str) -> dict:
+    """XML 解析失败时的兜底：用正则粗略抽出清单信息。"""
+    lines = manifest_text.splitlines()
+    result: dict[str, Any] = {
+        "package": "",
+        "version_name": "",
+        "version_code": "",
+        "min_sdk": "",
+        "target_sdk": "",
+        "app_name_raw": "",
+        "permissions": [],
+        "permission_lines": {},
+        "components": [],
+        "launcher": "",
+        "lines": {},
+    }
+    m = re.search(r"<manifest\b([^>]*)>", manifest_text, re.S)
+    if m:
+        attrs = _parse_attrs_regex(m.group(1))
+        result["package"] = attrs.get("package", "")
+        result["version_name"] = _attrs_get(attrs, "versionName")
+        result["version_code"] = _attrs_get(attrs, "versionCode")
+        result["lines"]["package"] = _letter_tag_line(lines, 'package="')
+        result["lines"]["versionName"] = _letter_tag_line(lines, "versionName")
+        result["lines"]["versionCode"] = _letter_tag_line(lines, "versionCode")
+    m = re.search(r"<uses-sdk\b([^>]*)/?>", manifest_text, re.S)
+    if m:
+        attrs = _parse_attrs_regex(m.group(1))
+        result["min_sdk"] = _attrs_get(attrs, "minSdkVersion")
+        result["target_sdk"] = _attrs_get(attrs, "targetSdkVersion")
+        result["lines"]["uses-sdk"] = _letter_tag_line(lines, "<uses-sdk")
+    m = re.search(r"<application\b([^>]*)>", manifest_text, re.S)
+    if m:
+        attrs = _parse_attrs_regex(m.group(1))
+        result["app_name_raw"] = _attrs_get(attrs, "label")
+        result["lines"]["application"] = _letter_tag_line(lines, "<application")
+    for pm in re.finditer(r"<uses-permission(?:-sdk-\d+)?\b([^>]*)/?>", manifest_text, re.S):
+        attrs = _parse_attrs_regex(pm.group(1))
+        name = _attrs_get(attrs, "name")
+        if name and name not in result["permissions"]:
+            result["permissions"].append(name)
+            result["permission_lines"][name] = _letter_tag_line(lines, name)
+    target_sdk = result.get("target_sdk")
+    for cm in re.finditer(
+        r"<(activity-alias|activity|service|receiver|provider)\b([^>]*?)(/>|>(.*?)</\1\s*>)",
+        manifest_text,
+        re.S,
+    ):
+        ctype = cm.group(1).lower()
+        attrs = _parse_attrs_regex(cm.group(2))
+        inner = cm.group(4) or ""
+        raw_name = _attrs_get(attrs, "name")
+        target = _attrs_get(attrs, "targetActivity")
+        has_if = "<intent-filter" in inner
+        exported_raw = None
+        for key in (_ANDROID_NS + "exported", "android:exported", "exported"):
+            if key in attrs:
+                exported_raw = attrs.get(key)
+                break
+        exported = is_component_exported(ctype, exported_raw, has_if, target_sdk)
+        full_name = _full_component_name(result["package"], raw_name)
+        result["components"].append(
+            {
+                "type": ctype,
+                "name": full_name,
+                "raw_name": raw_name,
+                "exported": exported,
+                "exported_explicit": exported_raw is not None,
+                "permission": _attrs_get(attrs, "permission"),
+                "has_intent_filter": has_if,
+                "line": _letter_tag_line(lines, raw_name) if raw_name else _letter_tag_line(lines, f"<{ctype}"),
+            }
+        )
+        if ctype in ("activity", "activity-alias") and has_if:
+            if re.search(r'android:name\s*=\s*"android\.intent\.action\.MAIN"', inner) and re.search(
+                r'android:name\s*=\s*"android\.intent\.category\.LAUNCHER"', inner
+            ):
+                if not result["launcher"]:
+                    result["launcher"] = _full_component_name(result["package"], target) if target else full_name
+    return result
+
+
+def parse_apk_manifest(manifest_text: str) -> dict:
+    """解析 jadx 导出目录里的 AndroidManifest.xml（纯函数，不依赖 jadx）。
+
+    返回包名、版本、SDK、权限（去重）、组件（含 exported 判定）和启动页。
+    """
+    text = str(manifest_text or "")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return _parse_manifest_regex(text)
+
+    lines = text.splitlines()
+    out: dict[str, Any] = {
+        "package": "",
+        "version_name": "",
+        "version_code": "",
+        "min_sdk": "",
+        "target_sdk": "",
+        "app_name_raw": "",
+        "permissions": [],
+        "permission_lines": {},
+        "components": [],
+        "launcher": "",
+        "lines": {},
+    }
+    q_pkg = root.attrib.get("package", "")
+    out["package"] = q_pkg
+    out["version_name"] = _android_attr(root, "versionName")
+    out["version_code"] = _android_attr(root, "versionCode")
+    out["lines"]["package"] = _letter_tag_line(lines, 'package="')
+    out["lines"]["versionName"] = _letter_tag_line(lines, "versionName")
+    out["lines"]["versionCode"] = _letter_tag_line(lines, "versionCode")
+
+    application = None
+    for el in root.iter():
+        tag = _local_tag(el.tag)
+        if tag == "uses-sdk":
+            out["min_sdk"] = _android_attr(el, "minSdkVersion")
+            out["target_sdk"] = _android_attr(el, "targetSdkVersion")
+            out["lines"]["uses-sdk"] = _letter_tag_line(lines, "<uses-sdk")
+        elif tag in ("uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-24"):
+            name = _android_attr(el, "name")
+            if name and name not in out["permissions"]:
+                out["permissions"].append(name)
+                out["permission_lines"][name] = _letter_tag_line(lines, name)
+        elif tag == "application" and application is None:
+            application = el
+            out["app_name_raw"] = _android_attr(el, "label")
+            out["lines"]["application"] = _letter_tag_line(lines, "<application")
+
+    target_sdk = out.get("target_sdk")
+    if application is not None:
+        for child in list(application):
+            ctype = _local_tag(child.tag)
+            if ctype not in ("activity", "activity-alias", "service", "receiver", "provider"):
+                continue
+            raw_name = _android_attr(child, "name")
+            target = _android_attr(child, "targetActivity")
+            has_if = False
+            is_main_launcher = False
+            for sub in list(child):
+                if _local_tag(sub.tag) != "intent-filter":
+                    continue
+                has_if = True
+                actions = []
+                categories = []
+                for node in list(sub):
+                    ntag = _local_tag(node.tag)
+                    if ntag == "action":
+                        actions.append(_android_attr(node, "name"))
+                    elif ntag == "category":
+                        categories.append(_android_attr(node, "name"))
+                if (
+                    "android.intent.action.MAIN" in actions
+                    and "android.intent.category.LAUNCHER" in categories
+                ):
+                    is_main_launcher = True
+            exported_raw = _android_attr_raw(child, "exported")
+            exported = is_component_exported(ctype, exported_raw, has_if, target_sdk)
+            full_name = _full_component_name(out["package"], raw_name)
+            out["components"].append(
+                {
+                    "type": ctype,
+                    "name": full_name,
+                    "raw_name": raw_name,
+                    "exported": exported,
+                    "exported_explicit": exported_raw is not None,
+                    "permission": _android_attr(child, "permission"),
+                    "has_intent_filter": has_if,
+                    "line": _letter_tag_line(lines, raw_name) if raw_name else _letter_tag_line(lines, f"<{ctype}"),
+                }
+            )
+            if ctype in ("activity", "activity-alias") and is_main_launcher and not out["launcher"]:
+                out["launcher"] = (
+                    _full_component_name(out["package"], target) if target else full_name
+                )
+    return out
+
+
+def resolve_apk_app_name(raw_label: str, files: list[SourceFile]) -> str:
+    """解析 application 的 android:label，@string/xxx 去 values 里的 strings.xml 找。"""
+    raw = str(raw_label or "").strip()
+    if not raw:
+        return ""
+    if not raw.startswith("@"):
+        return raw
+    if not raw.startswith("@string/"):
+        return ""
+    key = raw[len("@string/"):].strip()
+    if not key:
+        return ""
+    ordered = sorted(
+        files,
+        key=lambda f: 0 if ("/values" in f.rel.replace("\\", "/") and f.rel.endswith(".xml")) else 1,
+    )
+    for file in ordered:
+        if not file.rel.lower().endswith(".xml"):
+            continue
+        try:
+            root = ET.fromstring(file.text)
+            for el in root.iter():
+                if _local_tag(el.tag) == "string" and str(el.attrib.get("name") or "") == key:
+                    value = "".join(el.itertext()).strip()
+                    if value:
+                        return html.unescape(value)
+        except ET.ParseError:
+            pat = re.compile(
+                r"<string\b[^>]*\bname\s*=\s*[\"']" + re.escape(key) + r"[\"'][^>]*>(.*?)</string\s*>",
+                re.S,
+            )
+            m = pat.search(file.text)
+            if m:
+                value = re.sub(r"<[^>]+>", "", html.unescape(m.group(1))).strip()
+                if value:
+                    return value
+    return ""
+
+
+def _native_libs_from_entries(entries: list[str]) -> list[str]:
+    """从 APK zip 的条目名里找 lib/*.so。"""
+    out: set[str] = set()
+    for name in entries or []:
+        norm = str(name or "").replace("\\", "/").lstrip("/")
+        low = norm.lower()
+        if low.startswith("lib/") and low.endswith(".so"):
+            out.add(norm)
+    return sorted(out)
+
+
+_HARDENING_LIB_KEYWORDS = (
+    "libjiagu",
+    "libsecshell",
+    "libsgmain",
+    "libsgsecuritybody",
+    "libshell",
+    "libdexhelper",
+    "libprotect",
+    "libtup",
+    "libnesec",
+    "libmobisec",
+    "libbaiduprotect",
+    "libddog",
+    "libappguard",
+    "libexecmain",
+    "libdpt",
+    "libmmm",
+)
+
+
+def detect_hardening_libs(lib_names: list[str]) -> list[str]:
+    """按文件名识别常见加固壳特征库。"""
+    hits: list[str] = []
+    for lib in lib_names or []:
+        base = Path(str(lib)).name.lower()
+        if any(key in base for key in _HARDENING_LIB_KEYWORDS):
+            hits.append(str(lib))
+    return sorted(set(hits))
+
+
+def _read_apk_zip_info(apk_path: Path) -> tuple[list[str], list[str]]:
+    try:
+        with zipfile.ZipFile(apk_path) as zf:
+            names = zf.namelist()
+    except Exception:
+        return [], []
+    native = _native_libs_from_entries(names)
+    return native, detect_hardening_libs(native)
+
+
+# 第三方库：按包名前缀识别（匹配路径里的 / 和代码里的 . 都先统一成点号）
+_THIRD_PARTY_LIBS: list[tuple[str, str, tuple[str, ...]]] = [
+    ("firebase", "Firebase（谷歌推送/统计）", ("com.google.firebase",)),
+    ("gms", "Google Play 服务", ("com.google.android.gms",)),
+    ("wechat", "微信 SDK", ("com.tencent.mm.opensdk", "com.tencent.mm.sdk", "com.tencent.mm")),
+    ("alipay", "支付宝 SDK", ("com.alipay",)),
+    ("umeng", "友盟统计", ("com.umeng",)),
+    ("bugly", "腾讯 Bugly（崩溃上报）", ("com.tencent.bugly",)),
+    ("okhttp", "OkHttp（网络库）", ("okhttp3", "com.squareup.okhttp")),
+    ("okio", "Okio（IO 库）", ("okio",)),
+    ("retrofit", "Retrofit（网络库）", ("retrofit2", "retrofit")),
+    ("glide", "Glide（图片加载）", ("com.bumptech.glide",)),
+    ("react_native", "React Native", ("com.facebook.react",)),
+    ("flutter", "Flutter", ("io.flutter",)),
+    ("uniapp", "uni-app（DCloud）", ("io.dcloud",)),
+    ("cordova", "Cordova", ("org.apache.cordova",)),
+    ("gson", "Gson（JSON 解析）", ("com.google.gson",)),
+    ("fastjson", "Fastjson（JSON 解析）", ("com.alibaba.fastjson",)),
+    ("eventbus", "EventBus（事件总线）", ("org.greenrobot.eventbus",)),
+    ("rxjava", "RxJava（异步库）", ("io.reactivex",)),
+    ("apache_http", "Apache HttpClient", ("org.apache.http",)),
+    ("x5", "腾讯 X5 浏览器内核", ("com.tencent.smtt",)),
+    ("tinker", "腾讯 Tinker（热更新）", ("com.tencent.tinker",)),
+    ("amap", "高德地图", ("com.amap.api",)),
+    ("baidu_map", "百度地图/定位", ("com.baidu.mapapi", "com.baidu.location")),
+    ("tencent_map", "腾讯地图", ("com.tencent.map",)),
+    ("jpush", "极光推送", ("cn.jpush", "cn.jiguang")),
+    ("getui", "个推推送", ("com.igexin",)),
+    ("hms", "华为 HMS", ("com.huawei.hms",)),
+    ("xiaomi_push", "小米推送", ("com.xiaomi.mipush",)),
+    ("weex", "Weex", ("com.taobao.weex",)),
+]
+
+_THIRD_PARTY_PREFIX_OWNER: dict[str, tuple[str, str]] = {}
+for _lib_id, _lib_name, _prefixes in _THIRD_PARTY_LIBS:
+    for _prefix in _prefixes:
+        _THIRD_PARTY_PREFIX_OWNER[_prefix.lower()] = (_lib_id, _lib_name)
+
+_THIRD_PARTY_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(
+        re.escape(p)
+        for p in sorted(_THIRD_PARTY_PREFIX_OWNER, key=len, reverse=True)
+    )
+    + r")(?![A-Za-z0-9_])",
+    re.I,
+)
+
+
+def detect_apk_third_party_libs(files: list[SourceFile]) -> list[dict]:
+    """按包名前缀识别第三方库，返回 [{id, name, prefix, file, line}]。"""
+    found: dict[str, dict] = {}
+    for file in files:
+        rel_dotted = "." + file.rel.replace("\\", "/").replace("/", ".") + "."
+        for matched_text, is_rel in ((rel_dotted, True), (file.text, False)):
+            pos = 0
+            while True:
+                m = _THIRD_PARTY_PATTERN.search(matched_text, pos)
+                if not m:
+                    break
+                prefix = m.group(0).lower()
+                owner = _THIRD_PARTY_PREFIX_OWNER.get(prefix)
+                if owner and owner[0] not in found:
+                    lib_id, lib_name = owner
+                    line = 1 if is_rel else _line_of(file.text, m.start())
+                    found[lib_id] = {
+                        "id": lib_id,
+                        "name": lib_name,
+                        "prefix": prefix,
+                        "file": file,
+                        "line": line,
+                    }
+                pos = m.end()
+        if len(found) == len(_THIRD_PARTY_LIBS):
+            break
+    return [found[lib_id] for lib_id, _name, _prefixes in _THIRD_PARTY_LIBS if lib_id in found]
+
+
+# 兼容更短的函数名，方便单测直接调用
+detect_third_party_libs = detect_apk_third_party_libs
+
+
+_APK_URL_RE = re.compile(r"https?://[^\s'\"`<>)\]},;\\]+", re.I)
+_APK_IPV4_RE = re.compile(r"(?<![\d.])((?:\d{1,3}\.){3}\d{1,3})(?![\d.])")
+
+
+def _is_noise_url(url: str) -> bool:
+    low = url.lower()
+    return (
+        "www.w3.org/" in low
+        or "schemas." in low
+        or "java.sun.com/" in low
+        or "xml.org/" in low
+        or "xmlpull.org/" in low
+    )
+
+
+def _valid_ipv4(text: str) -> bool:
+    parts = text.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not part.isdigit():
+            return False
+        if int(part) > 255:
+            return False
+    return True
+
+
+def extract_apk_urls(files: list[SourceFile]) -> list[dict]:
+    """从 jadx 导出的源码和资源里扫 http(s) 网址与 IPv4，去重后按首次出现顺序返回。"""
+    seen: set[str] = set()
+    out: list[dict] = []
+    for file in files:
+        url_spans: list[tuple[int, int]] = []
+        for m in _APK_URL_RE.finditer(file.text):
+            raw = m.group(0)
+            url = raw.rstrip(".,;:")
+            url_spans.append((m.start(), m.start() + len(raw)))
+            if not url or _is_noise_url(url) or url in seen:
+                continue
+            seen.add(url)
+            out.append(
+                {
+                    "url": url,
+                    "kind": "url",
+                    "file": file,
+                    "line": _line_of(file.text, m.start()),
+                    "source": _source_at(file, m.start()),
+                }
+            )
+            if len(out) >= _MAX_APK_URLS:
+                return out
+        for m in _APK_IPV4_RE.finditer(file.text):
+            ip = m.group(1)
+            if any(start <= m.start() < end for start, end in url_spans):
+                continue
+            if not _valid_ipv4(ip) or ip in seen:
+                continue
+            seen.add(ip)
+            out.append(
+                {
+                    "url": ip,
+                    "kind": "ip",
+                    "file": file,
+                    "line": _line_of(file.text, m.start()),
+                    "source": _source_at(file, m.start()),
+                }
+            )
+            if len(out) >= _MAX_APK_URLS:
+                return out
+    return out
+
+
+_SENSITIVE_ACTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "WebView 加载 / JS 桥",
+        re.compile(
+            r"\b(?:addJavascriptInterface|loadUrl|loadDataWithBaseURL|evaluateJavascript|postWebMessage)\s*\("
+        ),
+    ),
+    (
+        "读取设备标识",
+        re.compile(
+            r"\b(?:getDeviceId|getImei|getMeid|getSubscriberId|getSimSerialNumber|"
+            r"getMacAddress|getHardwareAddress|getSerial|ANDROID_ID|getAdvertisingIdInfo)\b"
+        ),
+    ),
+    (
+        "读写文件",
+        re.compile(
+            r"\b(?:FileInputStream|FileOutputStream|FileReader|FileWriter|RandomAccessFile|"
+            r"openFileOutput|openFileInput|createNewFile)\b|"
+            r"\bFiles\s*\.\s*(?:read|write|lines|newBufferedReader|newBufferedWriter)\b|"
+            r"\b(?:readBytes|writeBytes)\s*\("
+        ),
+    ),
+    (
+        "SharedPreferences",
+        re.compile(r"\b(?:getSharedPreferences|getPreferences|getDefaultSharedPreferences)\b"),
+    ),
+    (
+        "数据库",
+        re.compile(
+            r"\b(?:SQLiteOpenHelper|SQLiteDatabase|openOrCreateDatabase|execSQL|rawQuery|"
+            r"getWritableDatabase|getReadableDatabase)\b|"
+            r"\bRoom\s*\.\s*databaseBuilder\b"
+        ),
+    ),
+    (
+        "加解密",
+        re.compile(
+            r"\b(?:Cipher\s*\.\s*getInstance|MessageDigest\s*\.\s*getInstance|SecretKeySpec|"
+            r"KeyGenerator\s*\.\s*getInstance|Mac\s*\.\s*getInstance|"
+            r"KeyPairGenerator\s*\.\s*getInstance|IvParameterSpec|PBEKeySpec|"
+            r"X509EncodedKeySpec)\b"
+        ),
+    ),
+    (
+        "反射",
+        re.compile(
+            r"\b(?:Class\s*\.\s*forName|getDeclaredMethod|getMethod|getDeclaredField|"
+            r"getDeclaredConstructor|getConstructor)\b|\.invoke\s*\(|\.newInstance\s*\("
+        ),
+    ),
+]
+
+_APK_SENSITIVE_ANY = re.compile(
+    "|".join("(?:" + p.pattern + ")" for _c, p in _SENSITIVE_ACTION_PATTERNS)
+)
+
+
+def scan_apk_sensitive_actions(files: list[SourceFile]) -> list[dict]:
+    """扫描源码里的敏感动作，返回 [{category, file, line, code, source}]。"""
+    out: list[dict] = []
+    for file in files:
+        ext = Path(file.rel).suffix.lower()
+        if ext not in _APK_CODE_EXTS and file.kind not in ("java", "kotlin", "js", "html"):
+            continue
+        for idx, line in enumerate(file.lines, 1):
+            if not _APK_SENSITIVE_ANY.search(line):
+                continue
+            for category, pattern in _SENSITIVE_ACTION_PATTERNS:
+                if not pattern.search(line):
+                    continue
+                code = line.strip()
+                if len(code) > _SNIPPET_LIMIT:
+                    code = code[:_SNIPPET_LIMIT] + "…"
+                out.append(
+                    {
+                        "category": category,
+                        "file": file,
+                        "line": idx,
+                        "code": code,
+                        "source": _source_at_line(file, idx),
+                    }
+                )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# APK 调用链：从启动页 Activity#onCreate 沿项目内方法调用追到敏感/WebView 落点
+# ---------------------------------------------------------------------------
+
+
+_JAVA_METHOD_RE = re.compile(
+    r"(?m)^[ \t]*"
+    r"(?:@[\w.]+(?:\([^)]*\))?[ \t]+)*"
+    r"(?:(?:public|protected|private|static|final|synchronized|abstract|native|default|strictfp)[ \t]+)*"
+    r"(?:<[^>\n]+>[ \t]+)?"
+    r"([A-Za-z_$][\w$<>\[\],.? \t]*?)[ \t]+"
+    r"([A-Za-z_$][\w$]*)[ \t]*"
+    r"\([^;{}]*\)[ \t]*(?:throws[^{]+)?\{"
+)
+
+_JAVA_CALL_RE = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)[ \t]*\(")
+_JAVA_CONTROL_WORDS = {
+    "if", "for", "while", "switch", "catch", "return", "new", "else", "do",
+    "try", "throw", "case", "super", "this", "synchronized", "assert",
+    "instanceof", "class", "interface", "enum",
+}
+
+
+def _is_java_source(file: SourceFile) -> bool:
+    return Path(file.rel).suffix.lower() in _APK_JAVA_EXTS
+
+
+def _extract_java_methods(file: SourceFile) -> list[dict]:
+    text = file.text
+    methods: list[dict] = []
+    for m in _JAVA_METHOD_RE.finditer(text):
+        ret_type = m.group(1).strip()
+        name = m.group(2)
+        if name in _JAVA_CONTROL_WORDS or ret_type in _JAVA_CONTROL_WORDS:
+            continue
+        brace = m.end() - 1
+        if brace < 0 or brace >= len(text) or text[brace] != "{":
+            continue
+        end = _match_pair(text, brace)
+        if end < 0:
+            continue
+        methods.append(
+            {
+                "name": name,
+                "file": file,
+                "start": brace,
+                "end": end,
+                "line": _line_of(text, m.start()),
+            }
+        )
+    return methods
+
+
+def _find_java_class_file(files: list[SourceFile], full_name: str) -> SourceFile | None:
+    target = str(full_name or "").strip().replace(".", "/")
+    if not target:
+        return None
+    for file in files:
+        if not _is_java_source(file):
+            continue
+        rel = file.rel.replace("\\", "/")
+        for ext in (".java", ".kt"):
+            if rel.endswith("/" + target + ext) or rel == target + ext:
+                return file
+    return None
+
+
+def _sink_label_for_match(category: str, matched: str) -> str:
+    low = matched.lower()
+    if "loadurl" in low:
+        return "WebView.loadUrl"
+    if "addjavascriptinterface" in low:
+        return "WebView.addJavascriptInterface"
+    if "evaluatejavascript" in low:
+        return "WebView.evaluateJavascript"
+    if "loaddatawithbaseurl" in low:
+        return "WebView.loadDataWithBaseURL"
+    if "postwebmessage" in low:
+        return "WebView.postWebMessage"
+    if "getdeviceid" in low or "imei" in low or "android_id" in low:
+        return "读取设备标识（" + matched + "）"
+    if "getsharedpreferences" in low or "getpreferences" in low:
+        return "SharedPreferences（" + matched + "）"
+    if "cipher" in low or "messagedigest" in low or "secretkeyspec" in low:
+        return "加解密（" + matched + "）"
+    if "class.forname" in low or "invoke" in low or "getmethod" in low:
+        return "反射（" + matched + "）"
+    return f"{category}（{matched}）"
+
+
+def find_apk_call_chains(files: list[SourceFile], manifest_info: dict) -> list[dict]:
+    """从启动页 Activity#onCreate 出发追项目内方法调用，最多 3 层，只返回有源码证据的链。"""
+    launcher = str((manifest_info or {}).get("launcher") or "").strip()
+    if not launcher:
+        return []
+    launcher_file = _find_java_class_file(files, launcher)
+    if launcher_file is None:
+        return []
+    launcher_methods = _extract_java_methods(launcher_file)
+    initial = next((m for m in launcher_methods if m["name"] == "onCreate"), None)
+    if initial is None:
+        return []
+
+    # 全局方法索引：同名方法唯一时才跨类追踪，避免乱连
+    all_methods: dict[str, list[tuple[SourceFile, dict]]] = {}
+    for file in files:
+        if not _is_java_source(file):
+            continue
+        for method in _extract_java_methods(file):
+            all_methods.setdefault(method["name"], []).append((file, method))
+
+    chains: list[dict] = []
+    visited: set[tuple[str, int]] = set()
+
+    def find_sinks(file: SourceFile, method: dict) -> list[dict]:
+        body = file.text[method["start"]:method["end"] + 1]
+        found: list[dict] = []
+        seen_lines: set[tuple[str, int]] = set()
+        for category, pattern in _SENSITIVE_ACTION_PATTERNS:
+            for m in pattern.finditer(body):
+                abs_pos = method["start"] + m.start()
+                line = _line_of(file.text, abs_pos)
+                key = (category, line)
+                if key in seen_lines:
+                    continue
+                seen_lines.add(key)
+                found.append(
+                    {
+                        "category": category,
+                        "matched": m.group(0).strip().rstrip("("),
+                        "file": file,
+                        "line": line,
+                    }
+                )
+        found.sort(key=lambda x: x["line"])
+        return found
+
+    def walk(file: SourceFile, method: dict, steps: list[str], depth: int) -> None:
+        if len(chains) >= _MAX_APK_CHAINS:
+            return
+        for sink in find_sinks(file, method):
+            if len(chains) >= _MAX_APK_CHAINS:
+                return
+            label = _sink_label_for_match(sink["category"], sink["matched"])
+            chain_steps = list(steps) + [
+                f"调到了 {label}（{file.rel}:{sink['line']}）"
+            ]
+            title = (
+                f"调用链：{Path(launcher_file.rel).stem}#onCreate → {label}"
+                f"（{file.rel}:{sink['line']}）"
+            )
+            detail = (
+                "【证据】从启动页 "
+                + " → ".join(chain_steps)
+                + f"。这条链只追到第 {depth} 层以内的项目内直接调用；"
+                "混淆、反射或 native 代码里的后续调用静态分析追不到。"
+            )
+            chains.append(
+                {
+                    "title": title,
+                    "detail": detail,
+                    "source": _source_at_line(file, sink["line"]),
+                    "chain": chain_steps,
+                    "category": sink["category"],
+                }
+            )
+        if depth >= _MAX_CHAIN_DEPTH or len(chains) >= _MAX_APK_CHAINS:
+            return
+        body = file.text[method["start"]:method["end"] + 1]
+        same_file_methods: dict[str, dict] = {}
+        methods_here = launcher_methods if file is launcher_file else _extract_java_methods(file)
+        for m in methods_here:
+            same_file_methods.setdefault(m["name"], m)
+        calls_seen: set[tuple[str, int]] = set()
+        for m in _JAVA_CALL_RE.finditer(body):
+            name = m.group(1)
+            if name in _JAVA_CONTROL_WORDS:
+                continue
+            abs_pos = method["start"] + m.start()
+            prefix = file.text[max(0, abs_pos - 12):abs_pos]
+            if re.search(r"\bnew\s+$", prefix) or re.search(r"\bsuper\s*\.\s*$", prefix):
+                continue
+            line = _line_of(file.text, abs_pos)
+            if (name, line) in calls_seen:
+                continue
+            calls_seen.add((name, line))
+            target_file: SourceFile | None = None
+            target_method: dict | None = None
+            if name in same_file_methods:
+                target_file = file
+                target_method = same_file_methods[name]
+            else:
+                hits = all_methods.get(name) or []
+                if len(hits) == 1:
+                    target_file, target_method = hits[0]
+            if target_file is None or target_method is None:
+                continue
+            key = (target_file.rel, target_method["start"])
+            if key in visited:
+                continue
+            if len(chains) >= _MAX_APK_CHAINS:
+                return
+            visited.add(key)
+            call_step = f"调用了 {name}()（{file.rel}:{line}）"
+            walk(target_file, target_method, list(steps) + [call_step], depth + 1)
+            visited.discard(key)
+
+    visited.add((launcher_file.rel, initial["start"]))
+    start_step = (
+        f"启动页 {Path(launcher_file.rel).stem}#onCreate"
+        f"（{launcher_file.rel}:{initial['line']}）"
+    )
+    walk(launcher_file, initial, [start_step], 0)
+    return chains
+
+
+# ---------------------------------------------------------------------------
+# APK 目标识别、jadx 导出
+# ---------------------------------------------------------------------------
+
+
+def _resolve_apk_target(target: str) -> Path | None:
+    """target 以 .apk 结尾（支持 file:// 前缀）时返回本地路径，否则返回 None。"""
+    raw = str(target or "").strip()
+    if not raw:
+        return None
+    path_text = raw
+    if re.match(r"^file://", raw, re.I):
+        parsed = urllib.parse.urlparse(raw)
+        decoded = urllib.parse.unquote(parsed.path)
+        if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
+            path_text = f"//{parsed.netloc}{decoded}"
+        else:
+            path_text = decoded
+        if re.match(r"^/[A-Za-z]:", path_text):
+            path_text = path_text[1:]
+    if not path_text.lower().endswith(".apk"):
+        return None
+    return Path(path_text).expanduser()
+
+
+def _find_jadx() -> str:
+    info = engmod.engine_info("jadx")
+    if info.get("found") and info.get("path"):
+        return str(info["path"])
+    raise UnderstandError(engmod.missing_message("jadx"))
+
+
+def _run_jadx_export(apk_path: Path, jadx_exe: str, out_dir: Path) -> None:
+    """调用本机 jadx 把 APK 导出到 out_dir；失败给中文说明，不外抛英文报错。"""
+    cmd = [str(jadx_exe), "-d", str(out_dir), "--show-bad-code", str(apk_path)]
+    try:
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_JADX_TIMEOUT,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise UnderstandError(
+            f"用 jadx 导出 APK 超时（超过 {_JADX_TIMEOUT} 秒），文件可能太大或 jadx 卡住了。"
+        ) from exc
+    except FileNotFoundError as exc:
+        raise UnderstandError("找不到 jadx 程序，请先安装 jadx（APK 反编译工具）后再试。") from exc
+    except Exception as exc:
+        raise UnderstandError(
+            "调用 jadx 导出 APK 时出错，请确认 jadx 和 Java 运行环境已经正确安装。"
+        ) from exc
+    code = getattr(result, "returncode", 0)
+    if code not in (0, None):
+        # jadx 遇到个别坏类会返回非 0，但只要已经导出文件就继续做静态分析
+        try:
+            has_output = bool(any(out_dir.iterdir()))
+        except OSError:
+            has_output = False
+        if not has_output:
+            raise UnderstandError(
+                f"用 jadx 导出 APK 失败（退出码 {code}），可能是 APK 损坏、加密或不是合法 APK。"
+            )
+        return int(code)
+    return 0
+
+
+def _load_jadx_export(export_dir: Path) -> tuple[list[SourceFile], list[str]]:
+    files: list[SourceFile] = []
+    notes: list[str] = []
+    candidates: list[tuple[int, str, Path]] = []
+    count = 0
+    for current, dirs, names in os.walk(export_dir):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+        current_path = Path(current)
+        for name in sorted(names):
+            ext = Path(name).suffix.lower()
+            if ext not in _APK_TEXT_EXTS:
+                continue
+            full = current_path / name
+            try:
+                if not full.is_file():
+                    continue
+                rel = full.relative_to(export_dir).as_posix()
+            except (OSError, ValueError):
+                rel = name
+            # 优先读源码（java/kt），再读资源，避免文件太多时把源码截掉
+            priority = 0 if ext in _APK_JAVA_EXTS else (1 if ext in _APK_CODE_EXTS else 2)
+            candidates.append((priority, rel, full))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    for _priority, rel, full in candidates:
+        if count >= _MAX_APK_FILES:
+            notes.append(f"jadx 导出的文件太多，只分析了前 {_MAX_APK_FILES} 个")
+            break
+        try:
+            with full.open("rb") as fh:
+                raw = fh.read(MAX_FILE_BYTES + 1)
+        except OSError:
+            continue
+        truncated = len(raw) > MAX_FILE_BYTES
+        raw = raw[:MAX_FILE_BYTES]
+        text = raw.decode("utf-8", errors="replace")
+        files.append(_make_source_file(rel, text, path=full, truncated=truncated))
+        count += 1
+    return files, notes
+
+
+def _find_manifest_file(files: list[SourceFile]) -> SourceFile | None:
+    for file in files:
+        if file.rel.lower() == "resources/androidmanifest.xml":
+            return file
+    for file in files:
+        if file.rel.lower().endswith("androidmanifest.xml"):
+            return file
+    return None
+
+
+def _format_bytes(size: int) -> str:
+    try:
+        n = int(size)
+    except (TypeError, ValueError):
+        n = 0
+    if n < 1024:
+        return f"{n} 字节"
+    value = float(n)
+    for unit in ("KB", "MB", "GB"):
+        value /= 1024.0
+        if value < 1024.0 or unit == "GB":
+            return f"{value:.1f} {unit}（{n:,} 字节）"
+    return f"{n:,} 字节"
+
+
+def _analyze_apk(target_text: str, apk_path: Path) -> dict:
+    # 按要求先找 jadx，缺了直接给中文提示 + 安装命令
+    jadx_exe = _find_jadx()
+
+    try:
+        exists = apk_path.exists()
+    except OSError as exc:
+        raise UnderstandError(f"路径读不了：{_truncate(exc, 120)}") from exc
+    if not exists:
+        raise UnderstandError(f"找不到这个路径：{target_text}")
+    if not apk_path.is_file():
+        raise UnderstandError("这个路径不是 APK 文件")
+
+    try:
+        file_size = apk_path.stat().st_size
+    except OSError:
+        file_size = 0
+    native_libs, hardening_libs = _read_apk_zip_info(apk_path)
+
+    with tempfile.TemporaryDirectory(prefix="agent_router_apk_") as tmp:
+        try:
+            os.chmod(tmp, 0o700)
+        except OSError:
+            pass
+        export_dir = Path(tmp)
+        jadx_code = _run_jadx_export(apk_path, jadx_exe, export_dir) or 0
+        files, notes = _load_jadx_export(export_dir)
+        if jadx_code:
+            notes.append(
+                f"jadx 导出过程中报告了部分错误（退出码 {jadx_code}），个别类可能没反编译出来，分析结果可能不完整"
+            )
+
+    if not files:
+        raise UnderstandError(
+            "jadx 没有导出任何可分析的文件，可能这不是有效的 APK，或导出过程失败。"
+        )
+    manifest_file = _find_manifest_file(files)
+    if manifest_file is None:
+        raise UnderstandError(
+            "jadx 导出完成，但没找到 AndroidManifest.xml，无法读取包名和组件信息；可能这不是标准 APK。"
+        )
+    manifest = parse_apk_manifest(manifest_file.text)
+    app_name = resolve_apk_app_name(manifest.get("app_name_raw", ""), files)
+    permissions = list(manifest.get("permissions") or [])
+    components = list(manifest.get("components") or [])
+    libs = detect_apk_third_party_libs(files)
+    urls = extract_apk_urls(files)
+    sensitive = scan_apk_sensitive_actions(files)
+    chain_results = find_apk_call_chains(files, manifest)
+
+    items: list[dict] = []
+    seen_keys: set[tuple] = set()
+
+    def add_item(kind: str, title: str, detail: str,
+                 source: dict | None = None, chain: list[str] | None = None) -> None:
+        key = (
+            kind,
+            title,
+            (source or {}).get("file") or (source or {}).get("url"),
+            (source or {}).get("line"),
+        )
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "title": title,
+            "detail": detail,
+            "source": source,
+        }
+        if chain:
+            entry["chain"] = chain
+        items.append(entry)
+
+    filename = apk_path.name
+    pkg = str(manifest.get("package") or "").strip()
+    version_name = str(manifest.get("version_name") or "").strip()
+    version_code = str(manifest.get("version_code") or "").strip()
+    min_sdk = str(manifest.get("min_sdk") or "").strip()
+    target_sdk = str(manifest.get("target_sdk") or "").strip()
+    manifest_lines = manifest.get("lines") or {}
+
+    def mline(key: str, fallback_needle: str = "") -> int:
+        line = manifest_lines.get(key)
+        if isinstance(line, int) and line > 0:
+            return line
+        if fallback_needle:
+            return _letter_tag_line(manifest_file.lines, fallback_needle)
+        return 1
+
+    def msource(key: str, fallback_needle: str = "") -> dict:
+        return _source_at_line(manifest_file, mline(key, fallback_needle))
+
+    # ---------- 概览 ----------
+    add_item(
+        "evidence",
+        f"APK 文件：{filename}",
+        f"【证据】分析的是 APK 文件 {filename}，大小 {_format_bytes(file_size)}；"
+        "先用 jadx 反编译导出，再对导出结果做静态分析（只读，不运行 APK）。",
+        _source_at_line(manifest_file, 1),
+    )
+    add_item(
+        "evidence",
+        f"包名：{pkg or '未识别'}",
+        f"【证据】AndroidManifest.xml 第 {mline('package', 'package=')} 行的 package 字段是 {pkg or '空的'}。",
+        msource("package", "package="),
+    )
+    if app_name:
+        add_item(
+            "evidence",
+            f"应用名：{app_name}",
+            f"【证据】AndroidManifest.xml 的 application 标签声明了应用名（解析后是「{app_name}」）。",
+            msource("application", "<application"),
+        )
+    add_item(
+        "evidence",
+        f"版本名：{version_name or '未识别'}",
+        f"【证据】AndroidManifest.xml 第 {mline('versionName', 'versionName')} 行记录的版本名是 {version_name or '空的'}。",
+        msource("versionName", "versionName"),
+    )
+    add_item(
+        "evidence",
+        f"版本号：{version_code or '未识别'}",
+        f"【证据】AndroidManifest.xml 第 {mline('versionCode', 'versionCode')} 行记录的版本号是 {version_code or '空的'}。",
+        msource("versionCode", "versionCode"),
+    )
+    add_item(
+        "evidence",
+        f"minSdk：{min_sdk or '未识别'}",
+        f"【证据】AndroidManifest.xml 的 uses-sdk 标签写着 minSdkVersion={min_sdk or '空'}。",
+        msource("uses-sdk", "<uses-sdk"),
+    )
+    add_item(
+        "evidence",
+        f"targetSdk：{target_sdk or '未识别'}",
+        f"【证据】AndroidManifest.xml 的 uses-sdk 标签写着 targetSdkVersion={target_sdk or '空'}。",
+        msource("uses-sdk", "<uses-sdk"),
+    )
+    add_item(
+        "evidence",
+        f"文件大小：{_format_bytes(file_size)}",
+        f"【证据】APK 文件 {filename} 在磁盘上的大小是 {_format_bytes(file_size)}。",
+        None,
+    )
+    comp_counts = {
+        ctype: sum(1 for c in components if c.get("type") == ctype)
+        for ctype in ("activity", "activity-alias", "service", "receiver", "provider")
+    }
+    comp_brief = (
+        f"Activity {comp_counts['activity'] + comp_counts['activity-alias']}、"
+        f"Service {comp_counts['service']}、Receiver {comp_counts['receiver']}、Provider {comp_counts['provider']}"
+    )
+    add_item(
+        "evidence",
+        f"权限数：{len(permissions)} 条",
+        f"【证据】AndroidManifest.xml 里共声明了 {len(permissions)} 条 uses-permission（已去重），下面会逐条列出。",
+        msource("package", "package="),
+    )
+    add_item(
+        "evidence",
+        f"组件数：{len(components)} 个（{comp_brief}）",
+        f"【证据】AndroidManifest.xml 的 application 下共声明了 {len(components)} 个组件：{comp_brief}。",
+        msource("application", "<application"),
+    )
+    if native_libs:
+        native_detail = (
+            f"【证据】从 APK 压缩包的 lib/ 目录里找到 {len(native_libs)} 个 .so native 库："
+            + "、".join(native_libs[:20])
+            + (" 等。" if len(native_libs) > 20 else "。")
+        )
+        add_item(
+            "evidence",
+            f"Native 库：有（{len(native_libs)} 个 .so）",
+            native_detail,
+            None,
+        )
+    else:
+        add_item(
+            "evidence",
+            "Native 库：没有发现 lib/*.so",
+            "【证据】检查 APK 压缩包里的 lib/ 目录，没有发现 .so 文件；如果代码用了系统 WebView 或纯 Java，这很常见。",
+            None,
+        )
+    if hardening_libs:
+        add_item(
+            "inferred",
+            f"加固特征：像加固壳（命中 {len(hardening_libs)} 个特征库）",
+            "【推断】APK 的 native 库里出现了常见加固壳特征："
+            + "、".join(hardening_libs[:10])
+            + "。据此推断它可能使用了加固/加壳工具，真实业务代码可能藏在壳里，"
+            "静态分析能看到的可能不完整。",
+            None,
+        )
+    else:
+        add_item(
+            "evidence",
+            "加固特征：没有发现常见加固壳特征",
+            "【证据】检查 lib/*.so 文件名，没有命中 libjiagu、libsecshell、libsgmain 等常见加固壳特征；"
+            "但这不能完全排除使用了不常见的加固方案。",
+            None,
+        )
+
+    # ---------- 权限 ----------
+    shown_permissions = permissions[:_MAX_APK_PERMISSION_ITEMS]
+    for perm in shown_permissions:
+        desc = explain_permission(perm)
+        line = int((manifest.get("permission_lines") or {}).get(perm) or _letter_tag_line(manifest_file.lines, perm))
+        if desc:
+            add_item(
+                "evidence",
+                f"权限：{perm}（{desc}）",
+                f"【证据】AndroidManifest.xml 第 {line} 行声明了权限 {perm}，中文白话说明：{desc}。",
+                _source_at_line(manifest_file, line),
+            )
+        else:
+            add_item(
+                "evidence",
+                f"权限：{perm}",
+                f"【证据】AndroidManifest.xml 第 {line} 行声明了权限 {perm}；"
+                "这个权限不在内置常见权限表里，原样列出权限名。",
+                _source_at_line(manifest_file, line),
+            )
+    if len(permissions) > len(shown_permissions):
+        add_item(
+            "evidence",
+            f"权限还有 {len(permissions) - len(shown_permissions)} 条未逐条列出",
+            "权限条目太多，报告只逐条列了前面一部分；完整列表可以看 AndroidManifest.xml。",
+            None,
+        )
+
+    # ---------- 组件 ----------
+    comp_labels = {
+        "activity": "Activity",
+        "activity-alias": "Activity",
+        "service": "Service",
+        "receiver": "Receiver",
+        "provider": "Provider",
+    }
+    for ctype in ("activity", "activity-alias", "service", "receiver", "provider"):
+        comps = [c for c in components if c.get("type") == ctype]
+        label = comp_labels[ctype]
+        for comp in comps[:_MAX_APK_COMPONENTS_PER_TYPE]:
+            name = str(comp.get("name") or comp.get("raw_name") or "").strip()
+            line = int(comp.get("line") or 1)
+            exported = bool(comp.get("exported"))
+            if ctype == "activity-alias":
+                title = f"Activity（别名）：{name}（{'已导出 exported' if exported else '未导出'}）"
+            else:
+                title = f"{label}：{name}（{'已导出 exported' if exported else '未导出'}）"
+            detail = f"【证据】AndroidManifest.xml 第 {line} 行声明了 {label} {name}。"
+            if exported:
+                detail += " 这个组件是导出的（exported），别的 App 可以唤起它"
+                if comp.get("exported_explicit"):
+                    detail += "（清单里显式写了 android:exported=\"true\"）"
+                else:
+                    detail += "（没有显式写 exported，按有 intent-filter 默认导出判定）"
+            if comp.get("permission"):
+                detail += f"；它声明了访问权限 {comp.get('permission')}。"
+            else:
+                detail += "。"
+            if comp.get("has_intent_filter"):
+                detail += " 它带有 intent-filter，可能被隐式 Intent 唤起。"
+            add_item("evidence", title, detail, _source_at_line(manifest_file, line))
+        if len(comps) > _MAX_APK_COMPONENTS_PER_TYPE:
+            add_item(
+                "evidence",
+                f"{label} 还有 {len(comps) - _MAX_APK_COMPONENTS_PER_TYPE} 个组件未逐条列出",
+                "组件数量太多，报告只逐条列了前面一部分；完整列表可以看 AndroidManifest.xml。",
+                None,
+            )
+
+    # ---------- 第三方库 ----------
+    for lib in libs:
+        lib_file: SourceFile = lib["file"]
+        lib_line = int(lib.get("line") or 1)
+        add_item(
+            "evidence",
+            f"第三方库：{lib['name']}",
+            f"【证据】在 jadx 导出目录的 {lib_file.rel} 第 {lib_line} 行发现包名前缀特征 {lib['prefix']}，"
+            f"判断这个 APK 用到了 {lib['name']}。",
+            _source_at_line(lib_file, lib_line),
+        )
+
+    # ---------- 网址 / IP ----------
+    network_list: list[dict] = []
+    for item in urls:
+        network_list.append(
+            {
+                "url": item["url"],
+                "file": item["file"].rel,
+                "line": item["line"],
+                "kind": item.get("kind", "url"),
+            }
+        )
+    for item in urls[:_MAX_APK_URL_ITEMS]:
+        kind_label = "IP 地址" if item.get("kind") == "ip" else "网址"
+        add_item(
+            "evidence",
+            f"{kind_label}：{item['url']}",
+            f"【证据】{item['file'].rel} 第 {item['line']} 行出现{kind_label} {item['url']}"
+            "（从源码和资源里扫描并按首次出现去重）。",
+            item["source"],
+        )
+    if len(urls) > _MAX_APK_URL_ITEMS:
+        add_item(
+            "evidence",
+            f"网址/IP 共 {len(urls)} 条，逐条列出了前 {_MAX_APK_URL_ITEMS} 条",
+            "扫描去重后得到的网址和 IP 较多，剩下的记录在报告的联网地址列表里。",
+            None,
+        )
+    if not urls:
+        add_item(
+            "unknown",
+            "接口地址：没扫到 http(s) 网址或 IP",
+            "【未知】在 jadx 导出的源码和资源里没有扫到网址字面量或 IPv4 地址；"
+            "域名可能是拼接出来或加密后存放在 native 库里的，静态分析看不到。",
+            None,
+        )
+
+    # ---------- 敏感动作 ----------
+    sensitive_by_cat: dict[str, list[dict]] = {}
+    for finding in sensitive:
+        sensitive_by_cat.setdefault(finding["category"], []).append(finding)
+    if sensitive:
+        breakdown = "、".join(
+            f"{category} {len(sensitive_by_cat.get(category) or [])} 处"
+            for category, _pat in _SENSITIVE_ACTION_PATTERNS
+            if sensitive_by_cat.get(category)
+        )
+        add_item(
+            "evidence",
+            f"敏感动作：共 {len(sensitive)} 处",
+            f"【证据】在源码里按规则扫描到 {len(sensitive)} 处敏感动作：{breakdown}。下面按类别逐处列出文件:行号和那一行代码。",
+            None,
+        )
+    for category, _pattern in _SENSITIVE_ACTION_PATTERNS:
+        entries = sensitive_by_cat.get(category) or []
+        if not entries:
+            continue
+        for finding in entries[:_MAX_APK_SENSITIVE_PER_CATEGORY]:
+            f_file: SourceFile = finding["file"]
+            add_item(
+                "evidence",
+                f"{category}：{f_file.rel}:{finding['line']}",
+                f"【证据】{f_file.rel} 第 {finding['line']} 行出现「{category}」相关调用：{finding['code']}",
+                finding["source"],
+            )
+        if len(entries) > _MAX_APK_SENSITIVE_PER_CATEGORY:
+            add_item(
+                "evidence",
+                f"{category}还有 {len(entries) - _MAX_APK_SENSITIVE_PER_CATEGORY} 处未逐条列出",
+                f"这一类敏感动作共 {len(entries)} 处，报告只逐条列了前 {_MAX_APK_SENSITIVE_PER_CATEGORY} 处；"
+                "其余请结合导出源码自行确认。",
+                None,
+            )
+
+    # ---------- 调用链 ----------
+    chains_out: list[dict] = []
+    for found_chain in chain_results:
+        add_item(
+            "evidence",
+            found_chain["title"],
+            found_chain["detail"],
+            found_chain["source"],
+            found_chain["chain"],
+        )
+        chains_out.append(
+            {
+                "title": found_chain["title"],
+                "detail": found_chain["detail"],
+                "source": found_chain["source"],
+                "chain": found_chain["chain"],
+            }
+        )
+    if not chains_out:
+        launcher = str(manifest.get("launcher") or "").strip()
+        if launcher:
+            detail = (
+                f"【未知】尝试从启动页 {launcher} 的 onCreate 出发，按项目内方法调用最多追 "
+                f"{_MAX_CHAIN_DEPTH} 层，没有追到 WebView.loadUrl 等明显敏感落点；"
+                "可能被混淆、通过反射动态调用，或在 native 代码里，静态分析没找到证据，不能说明它一定没有。"
+            )
+        else:
+            detail = (
+                "【未知】AndroidManifest.xml 里没找到 MAIN/LAUNCHER 启动页，无法从启动页追调用链；"
+                "可能是动态注册的组件或清单被改过，静态分析无法确认。"
+            )
+        add_item("unknown", "启动页调用链：没追到明显落点", detail, None)
+
+    # ---------- 未知项 ----------
+    add_item(
+        "unknown",
+        "未知项：混淆过的名字",
+        "【未知】如果 APK 做过名称混淆，反编译出来的类名、方法名、变量名可能是 a、b、c 这类短名字，"
+        "按名字判断用途和追调用链都会受限；静态分析只能按代码结构推断，不能保证看懂原意。",
+        None,
+    )
+    if hardening_libs:
+        shell_detail = (
+            "【未知】已发现加固特征 "
+            + "、".join(hardening_libs[:10])
+            + "，壳里的真实业务代码可能被加密或藏在 native 库；jadx 只能看到壳暴露出来的部分，"
+            "壳里的加解密逻辑静态分析看不到。"
+        )
+    else:
+        shell_detail = (
+            "【未知】没有发现常见加固壳特征，但如果使用了不常见的加固方案，"
+            "壳里的真实业务代码仍可能被加密隐藏，静态分析看不全。"
+        )
+    add_item("unknown", "未知项：加壳保护的代码", shell_detail, None)
+    if native_libs:
+        native_unknown = (
+            "【未知】APK 含 native 库（"
+            + "、".join(Path(lib).name for lib in native_libs[:10])
+            + (" 等" if len(native_libs) > 10 else "")
+            + "），.so 里的加密、通信或校验逻辑不在 jadx 导出范围内，"
+            "需要用 IDA/Ghidra 等工具单独分析；这里无法下结论。"
+        )
+    else:
+        native_unknown = (
+            "【未知】没有在 lib/ 下发现 .so native 库；如果以后有 native 代码，"
+            "那部分加密逻辑同样不在 jadx 导出范围内，静态分析看不到。"
+        )
+    add_item("unknown", "未知项：native 库里的加密逻辑", native_unknown, None)
+    truncated_files = [f for f in files if f.truncated]
+    if truncated_files:
+        add_item(
+            "unknown",
+            f"有 {len(truncated_files)} 个导出文件超过 512KB，只分析了前面部分",
+            "单个文件上限 512KB，被截断文件后面的代码没有扫描，可能漏掉网址、敏感动作或调用链。"
+            "例如：" + "、".join(f.rel for f in truncated_files[:5]),
+            None,
+        )
+
+    # ---------- 汇总统计 ----------
+    stats = {"evidence": 0, "inferred": 0, "unknown": 0}
+    for item in items:
+        kind = item.get("kind")
+        if kind in stats:
+            stats[kind] += 1
+
+    summary = (
+        f"这是一个 Android APK 应用（文件：{filename}），包名 {pkg or '未识别'}，"
+        f"版本 {version_name or '未识别'}（版本号 {version_code or '未识别'}），"
+        f"应用名 {app_name or '未识别'}，minSdk {min_sdk or '未识别'}、targetSdk {target_sdk or '未识别'}。"
+        f"共 {len(permissions)} 条权限、{len(components)} 个组件，"
+        f"扫到 {len(urls)} 个网址/IP，{len(sensitive)} 处敏感动作，"
+        f"识别出 {len(libs)} 个第三方库，调用链 {len(chains_out)} 条，"
+        f"未知项 {stats['unknown']} 条。用 jadx 反编译导出后做静态分析（只读，不运行 APK）。"
+    )
+    if notes:
+        summary += " " + "；".join(notes) + "。"
+
+    report: dict[str, Any] = {
+        "ok": True,
+        "id": "un_" + secrets.token_hex(6),
+        "title": f"Android APK：{filename}",
+        "target": target_text,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "target_kind": "apk",
+        "framework": "Android APK",
+        "summary": summary,
+        "stats": stats,
+        "items": items,
+        "pages": [],
+        "ipc_channels": [],
+        "local_paths": [],
+        "network_urls": network_list,
+        "dependencies": [lib["name"] for lib in libs],
+        "preloads": [],
+        "chains": chains_out,
+        "files_scanned": len(files),
+        "limits": {
+            "max_files": _MAX_APK_FILES,
+            "max_file_bytes": MAX_FILE_BYTES,
+            "max_urls": _MAX_APK_URLS,
+        },
+        "notes": notes,
+        "read_only": True,
+    }
+    save_report(report)
+    return report
+
+
+# ---------------------------------------------------------------------------
 # 主分析流程
 # ---------------------------------------------------------------------------
 
@@ -1387,6 +2936,9 @@ def _js_files(files: list[SourceFile]) -> list[SourceFile]:
 def analyze(target: str) -> dict:
     """分析一个目标，返回报告 dict，并落盘到数据目录 understand/<id>.json。"""
     target_text = str(target or "").strip()
+    apk_path = _resolve_apk_target(target_text)
+    if apk_path is not None:
+        return _analyze_apk(target_text, apk_path)
     files, loaded_kind, notes = _load_target(target_text)
     js_files = _js_files(files)
     html_files = [f for f in files if f.kind == "html"]

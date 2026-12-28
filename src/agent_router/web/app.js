@@ -12265,7 +12265,7 @@
     hideUnderstandError();
     var target = understandTarget ? understandTarget.value.trim() : "";
     if (!target) {
-      showUnderstandError("请填写要分析的文件路径或网址");
+      showUnderstandError("请填写要分析的本地文件夹 / 文件（支持 .apk）或网址");
       return;
     }
     if (!understandAuth || !understandAuth.checked) {

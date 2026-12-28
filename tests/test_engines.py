@@ -534,7 +534,9 @@ class ConversionBehaviorTest(EngineTestBase):
             ("mac", "docx", "pdf", docx, "brew install --cask libreoffice"),
             ("mac", "pdf", "png", pdf, "PDF 需要 PyMuPDF：pip3 install pymupdf"),
         ]
-        with mock.patch.object(engines, "detect_engines", return_value=all_missing_detect()):
+        # 本机装了 pymupdf 也要按「缺引擎」走提示，所以连 load_pymupdf 一起假掉
+        with mock.patch.object(engines, "detect_engines", return_value=all_missing_detect()), \
+                mock.patch.object(engines, "load_pymupdf", return_value=None):
             for platform, _s, dst, path, expected in cases:
                 with self.subTest(platform=platform, dst=dst):
                     with mock.patch.object(engines, "current_platform", return_value=platform):

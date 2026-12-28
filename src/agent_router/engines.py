@@ -1,6 +1,7 @@
 """T27 转换引擎检测与安装指引。
 
-检测四个引擎：ffmpeg / libreoffice / pandoc / pdf（PyMuPDF，缺了退回 Ghostscript）。
+检测四个转换引擎：ffmpeg / libreoffice / pandoc / pdf（PyMuPDF，缺了退回 Ghostscript）；
+另检测 jadx（「看懂它」拆 APK 用的外部工具，不列入转换页的引擎列表）。
 查找顺序：环境变量 → PATH → 固定安装路径 → python 包 pymupdf。
 
 设计要点：
@@ -24,13 +25,17 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+# 转换页只展示这 4 个转换引擎；jadx 是「看懂它」拆 APK 用的外部工具，不进转换列表
 ENGINE_IDS = ("ffmpeg", "libreoffice", "pandoc", "pdf")
+EXTRA_ENGINE_IDS = ("jadx",)
+ALL_ENGINE_IDS = ENGINE_IDS + EXTRA_ENGINE_IDS
 
 ENGINE_DISPLAY = {
     "ffmpeg": "FFmpeg",
     "libreoffice": "LibreOffice",
     "pandoc": "Pandoc",
     "pdf": "PDF（PyMuPDF）",
+    "jadx": "jadx（APK 反编译）",
 }
 
 # 旧名字/别名统一归到四个引擎 id
@@ -41,6 +46,7 @@ ENGINE_ALIASES = {
     "fitz": "pdf",
     "soffice": "libreoffice",
     "lo": "libreoffice",
+    "jadx": "jadx",
 }
 
 ENGINE_ENV = {
@@ -48,6 +54,7 @@ ENGINE_ENV = {
     "libreoffice": "AGENT_ROUTER_SOFFICE",
     "pandoc": "AGENT_ROUTER_PANDOC",
     "pdf": "AGENT_ROUTER_GS",
+    "jadx": "AGENT_ROUTER_JADX",
 }
 
 # pandoc 额外支持一个库/可执行文件路径环境变量（兼容旧配置）
@@ -75,24 +82,28 @@ INSTALL_COMMANDS = {
         "libreoffice": "winget install --id TheDocumentFoundation.LibreOffice -e",
         "pandoc": "winget install --id JohnMacFarlane.Pandoc -e",
         "pdf": "pip install pymupdf",
+        "jadx": "到 https://github.com/skylot/jadx/releases 下载 zip 解压，把 bin 目录加进 PATH",
     },
     "mac": {
         "ffmpeg": "brew install ffmpeg",
         "libreoffice": "brew install --cask libreoffice",
         "pandoc": "brew install pandoc",
         "pdf": "pip3 install pymupdf",
+        "jadx": "brew install jadx",
     },
     "linux": {
         "ffmpeg": "sudo apt install ffmpeg",
         "libreoffice": "sudo apt install libreoffice",
         "pandoc": "sudo apt install pandoc",
         "pdf": "pip3 install pymupdf",
+        "jadx": "sudo apt install jadx",
     },
 }
 
 VERSION_TIMEOUT = 8  # 秒
 
-_CACHE: dict[str, Any] = {"key": None, "result": None}
+# 按「平台 + 环境变量 + 平台函数 + 检测的引擎集合」分别缓存
+_CACHE: dict[tuple, dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
@@ -109,7 +120,7 @@ def current_platform(platform: str | None = None) -> str:
 def normalize_engine(engine: Any) -> str:
     key = str(engine or "").strip().lower()
     key = ENGINE_ALIASES.get(key, key)
-    return key if key in ENGINE_IDS else ""
+    return key if key in ALL_ENGINE_IDS else ""
 
 
 def install_command(engine: Any, platform: str | None = None) -> str:
@@ -129,6 +140,11 @@ def missing_message(engine: Any, platform: str | None = None) -> str:
         return (
             f"没找到 PDF 引擎（你缺的是 PDF 引擎）。"
             f"PDF 需要 PyMuPDF：{cmd}，装完请重启 agent router 后再试。"
+        )
+    if eng == "jadx":
+        return (
+            f"没找到 jadx（APK 反编译引擎，你缺的是 jadx）。"
+            f"分析 APK 需要 jadx，请先安装：{cmd}，装完请重启 agent router 后再试。"
         )
     return (
         f"没找到 {display}（你缺的是 {display} 引擎）。"
@@ -194,6 +210,10 @@ def _binary_names(kind: str, platform: str) -> list[str]:
         if platform == "windows":
             return ["gswin64c.exe", "gswin32c.exe", "gs.exe"]
         return ["gs"]
+    if kind == "jadx":
+        if platform == "windows":
+            return ["jadx.bat", "jadx.exe", "jadx"]
+        return ["jadx"]
     return []
 
 
@@ -375,6 +395,29 @@ def _fixed_candidates(
             )
         else:
             cands.extend([Path("/usr/bin/gs"), Path("/usr/local/bin/gs")])
+    elif kind == "jadx":
+        if platform == "windows":
+            local = _env_get(env, "LOCALAPPDATA")
+            cands.append(home / "bin" / "jadx.bat")
+            if local:
+                cands.append(Path(local) / "jadx" / "bin" / "jadx.bat")
+        elif platform == "mac":
+            cands.extend(
+                [
+                    Path("/opt/homebrew/bin/jadx"),
+                    Path("/usr/local/bin/jadx"),
+                    home / "bin" / "jadx",
+                    home / ".local/bin/jadx",
+                ]
+            )
+        else:
+            cands.extend(
+                [
+                    Path("/usr/bin/jadx"),
+                    Path("/usr/local/bin/jadx"),
+                    home / ".local/bin/jadx",
+                ]
+            )
 
     out: list[str] = []
     seen: set[str] = set()
@@ -418,6 +461,10 @@ def _parse_version(kind: str, text: str) -> str:
         if m:
             return m.group(1).strip()
     elif kind == "pdf":
+        m = re.search(r"([0-9]+(?:\.[0-9]+)+)", body)
+        if m:
+            return m.group(1)
+    elif kind == "jadx":
         m = re.search(r"([0-9]+(?:\.[0-9]+)+)", body)
         if m:
             return m.group(1)
@@ -579,6 +626,7 @@ def _cache_key(
     which_fn: Callable | None,
     version_runner: Callable | None,
     probe_version: bool,
+    kinds: tuple[str, ...] = ENGINE_IDS,
 ) -> tuple:
     env_map = _env_map(env)
     env_snapshot = tuple((key, _env_get(env_map, key)) for key in _ALL_ENV_KEYS)
@@ -590,14 +638,55 @@ def _cache_key(
         id(version_runner) if version_runner is not None else None,
         bool(probe_version),
         env is not None,
+        tuple(kinds),
     )
 
 
 def clear_engine_cache() -> None:
     """测试或需要强制刷新时清空进程内缓存。"""
     with _CACHE_LOCK:
-        _CACHE["key"] = None
-        _CACHE["result"] = None
+        _CACHE.clear()
+
+
+def _detect_kinds(
+    kinds: tuple[str, ...],
+    force: bool = False,
+    *,
+    platform: str | None = None,
+    which: Callable | None = None,
+    env: Mapping[str, str] | None = None,
+    home: str | os.PathLike | None = None,
+    version_runner: Callable | None = None,
+    probe_version: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """按给定引擎集合检测，沿用同一套缓存、查找顺序和缺引擎提示。"""
+    plat = current_platform(platform)
+    env_map = _env_map(env)
+    key = _cache_key(
+        platform, env, home, which, version_runner, probe_version, kinds
+    )
+    if not force:
+        with _CACHE_LOCK:
+            cached = _CACHE.get(key)
+            if cached is not None:
+                return copy.deepcopy(cached)
+
+    which_fn = which if which is not None else shutil.which
+    home_path = _home_path(home, env_map)
+    result: dict[str, dict[str, Any]] = {}
+    for kind in kinds:
+        result[kind] = _detect_one(
+            kind,
+            plat,
+            env_map,
+            home_path,
+            which_fn,
+            probe_version,
+            version_runner,
+        )
+    with _CACHE_LOCK:
+        _CACHE[key] = copy.deepcopy(result)
+    return result
 
 
 def detect_engines(
@@ -610,42 +699,37 @@ def detect_engines(
     version_runner: Callable | None = None,
     probe_version: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """检测四个引擎，返回 {ffmpeg, libreoffice, pandoc, pdf}。
+    """检测四个转换引擎，返回 {ffmpeg, libreoffice, pandoc, pdf}。
 
     - 查找顺序：环境变量 → PATH → 固定路径 → python 包 pymupdf
     - 结果按「平台 + 相关环境变量 + PATH」缓存在进程内；force=True 强制重查
     - which 默认 shutil.which，测试可以注入假函数
     - version_runner(exe, kind) 可注入假版本输出，避免测试起子进程
     """
-    plat = current_platform(platform)
-    env_map = _env_map(env)
-    key = _cache_key(platform, env, home, which, version_runner, probe_version)
-    if not force:
-        with _CACHE_LOCK:
-            if _CACHE["key"] == key and _CACHE["result"] is not None:
-                return copy.deepcopy(_CACHE["result"])
-
-    which_fn = which if which is not None else shutil.which
-    home_path = _home_path(home, env_map)
-    result: dict[str, dict[str, Any]] = {}
-    for kind in ENGINE_IDS:
-        result[kind] = _detect_one(
-            kind,
-            plat,
-            env_map,
-            home_path,
-            which_fn,
-            probe_version,
-            version_runner,
-        )
-    with _CACHE_LOCK:
-        _CACHE["key"] = key
-        _CACHE["result"] = copy.deepcopy(result)
-    return result
+    return _detect_kinds(
+        ENGINE_IDS,
+        force=force,
+        platform=platform,
+        which=which,
+        env=env,
+        home=home,
+        version_runner=version_runner,
+        probe_version=probe_version,
+    )
 
 
-def engine_info(engine: Any, force: bool = False) -> dict[str, Any]:
-    """按引擎名取单个检测结果。"""
+def detect_engine(
+    engine: Any,
+    force: bool = False,
+    *,
+    platform: str | None = None,
+    which: Callable | None = None,
+    env: Mapping[str, str] | None = None,
+    home: str | os.PathLike | None = None,
+    version_runner: Callable | None = None,
+    probe_version: bool = True,
+) -> dict[str, Any]:
+    """检测单个引擎（含 jadx 这类非转换引擎），复用同一套缓存与提示。"""
     eng = normalize_engine(engine)
     if not eng:
         return {
@@ -660,7 +744,23 @@ def engine_info(engine: Any, force: bool = False) -> dict[str, Any]:
             "install_hint": "",
             "message": f"不认识的引擎：{engine}",
         }
-    return detect_engines(force=force).get(eng, {})
+    kinds = ENGINE_IDS if eng in ENGINE_IDS else (eng,)
+    result = _detect_kinds(
+        kinds,
+        force=force,
+        platform=platform,
+        which=which,
+        env=env,
+        home=home,
+        version_runner=version_runner,
+        probe_version=probe_version,
+    )
+    return result.get(eng, {})
+
+
+def engine_info(engine: Any, force: bool = False) -> dict[str, Any]:
+    """按引擎名取单个检测结果。"""
+    return detect_engine(engine, force=force)
 
 
 def engines_api_payload(force: bool = False) -> dict[str, Any]:

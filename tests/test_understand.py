@@ -10,11 +10,13 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from agent_router import web  # noqa: E402
+from agent_router import engines, understand, web  # noqa: E402
 
 CJK_RE = re.compile(r"[一-鿿]")
 
@@ -341,19 +343,15 @@ class UnderstandApiTest(unittest.TestCase):
         else:
             self.assertTrue(has_chinese(data["error"]))
 
-    # ---- 7. exe/apk 本轮提示 + 不存在路径 ----
+    # ---- 7. exe 提示 / 不存在路径 ----
 
-    def test_exe_apk_and_missing_target_errors_are_chinese(self):
+    def test_exe_and_missing_target_errors_are_chinese(self):
         exe = self.root / "demo.exe"
         exe.write_bytes(b"MZ")
         status, data, raw = self._run(str(exe))
         self.assertEqual(status, 400, raw)
-        self.assertIn("这一版先支持 Electron 目录和网页，exe/apk 下一轮", data["error"])
-        apk = self.root / "demo.apk"
-        apk.write_bytes(b"PK")
-        status, data, _raw = self._run(str(apk))
-        self.assertEqual(status, 400)
-        self.assertIn("exe/apk 下一轮", data["error"])
+        self.assertIn("这一版支持 Electron 目录、网页目录、单个 js/html 文件和 APK", data["error"])
+        self.assertIn("exe 和原生二进制暂不支持", data["error"])
 
         status, data, _raw = self._run(str(self.root / "不存在目录"))
         self.assertEqual(status, 400)
@@ -581,6 +579,322 @@ class UnderstandApiTest(unittest.TestCase):
         self.assertIn("/api/understand/run", js)
         self.assertIn('data-view="understand"', css)
         self.assertIn(".understand-panel", css)
+
+
+APK_MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.demo.app" android:versionName="5.2" android:versionCode="52">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.MY_WEIRD_PERMISSION"/>
+    <application android:label="@string/app_name">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name="com.demo.app.HiddenActivity"/>
+        <service android:name=".SyncService" android:exported="false"/>
+        <service android:name=".FilteredService">
+            <intent-filter><action android:name="com.demo.SYNC"/></intent-filter>
+        </service>
+        <receiver android:name=".BootReceiver" android:exported="true"/>
+        <provider android:name=".DataProvider" android:authorities="com.demo.provider"/>
+    </application>
+</manifest>
+"""
+
+APK_MAIN_JAVA = """package com.demo.app;
+
+import android.webkit.WebView;
+import okhttp3.OkHttpClient;
+
+public class MainActivity extends Activity {
+    private WebView webView;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        String a = "https://api.example.com/v1";
+        String b = "https://api.example.com/v1";
+        String ip = "10.0.0.8";
+        loadPage(a);
+    }
+
+    private void loadPage(String u) {
+        this.webView.loadUrl(u);
+        String id = telephony.getDeviceId();
+    }
+}
+"""
+
+
+class ApkUnderstandTest(unittest.TestCase):
+    """T24a：APK 解析纯函数 + 假导出目录走完整 analyze。"""
+
+    def test_parse_manifest_permissions_duplicate_and_exported_rules(self):
+        info = understand.parse_apk_manifest(APK_MANIFEST)
+        self.assertEqual(info["package"], "com.demo.app")
+        self.assertEqual(info["version_name"], "5.2")
+        self.assertEqual(info["version_code"], "52")
+        self.assertEqual(info["min_sdk"], "24")
+        self.assertEqual(info["target_sdk"], "34")
+        # 重复权限去重
+        self.assertEqual(
+            info["permissions"],
+            [
+                "android.permission.INTERNET",
+                "android.permission.CAMERA",
+                "android.permission.MY_WEIRD_PERMISSION",
+            ],
+        )
+        self.assertEqual(info["launcher"], "com.demo.app.MainActivity")
+        by_name = {c["name"]: c for c in info["components"]}
+        self.assertTrue(by_name["com.demo.app.MainActivity"]["exported"])
+        self.assertFalse(by_name["com.demo.app.HiddenActivity"]["exported"])
+        self.assertFalse(by_name["com.demo.app.SyncService"]["exported"])
+        # 没有显式 exported 但有 intent-filter：默认导出
+        self.assertTrue(by_name["com.demo.app.FilteredService"]["exported"])
+        self.assertTrue(by_name["com.demo.app.BootReceiver"]["exported"])
+        # Provider 默认不导出
+        self.assertFalse(by_name["com.demo.app.DataProvider"]["exported"])
+        # 显式规则直接测
+        self.assertFalse(understand.is_component_exported("activity", "false", True))
+        self.assertTrue(understand.is_component_exported("service", None, True))
+        self.assertFalse(understand.is_component_exported("receiver", None, False))
+        self.assertTrue(understand.is_component_exported("provider", None, False, "16"))
+        self.assertFalse(understand.is_component_exported("provider", None, False, "34"))
+        # 权限中文解释 + 不认识的权限留空（报告里原样写）
+        self.assertIn("相机", understand.explain_permission("android.permission.CAMERA"))
+        self.assertIn("定位", understand.explain_permission("android.permission.ACCESS_FINE_LOCATION"))
+        self.assertEqual(understand.explain_permission("android.permission.MY_WEIRD_PERMISSION"), "")
+
+    def test_resolve_app_name_from_strings_xml(self):
+        files = [
+            understand.SourceFile(
+                "resources/res/values/strings.xml",
+                '<resources><string name="app_name">山那边</string></resources>',
+                kind="xml",
+            )
+        ]
+        self.assertEqual(understand.resolve_apk_app_name("@string/app_name", files), "山那边")
+        self.assertEqual(understand.resolve_apk_app_name("直接写的名字", files), "直接写的名字")
+        self.assertEqual(understand.resolve_apk_app_name("@string/missing", files), "")
+
+    def test_third_party_lib_detection_by_package_prefix(self):
+        files = [
+            understand.SourceFile(
+                "sources/com/demo/app/MainActivity.java",
+                "package com.demo.app;\nimport okhttp3.OkHttpClient;\nimport retrofit2.Retrofit;\n",
+                kind="java",
+            ),
+            understand.SourceFile(
+                "sources/com/tencent/mm/opensdk/openapi/WXApiImpl.java",
+                "package com.tencent.mm.opensdk.openapi;\n",
+                kind="java",
+            ),
+            understand.SourceFile(
+                "sources/io/flutter/embedding/FlutterActivity.java",
+                "package io.flutter.embedding;\n",
+                kind="java",
+            ),
+            understand.SourceFile(
+                "sources/com/example/NoLibrary.java",
+                "package com.example;\nimport com.tencent.mmkv.MMKV;\n",
+                kind="java",
+            ),
+        ]
+        found = understand.detect_apk_third_party_libs(files)
+        names = [item["name"] for item in found]
+        self.assertTrue(any("OkHttp" in n for n in names), names)
+        self.assertTrue(any("Retrofit" in n for n in names), names)
+        self.assertTrue(any("微信" in n for n in names), names)
+        self.assertTrue(any("Flutter" in n for n in names), names)
+        # com.tencent.mm 不能把 com.tencent.mmkv 误认成微信
+        self.assertFalse(
+            any("微信" in item["name"] and "NoLibrary" in item["file"].rel for item in found)
+        )
+
+    def test_url_extraction_dedupes_urls_and_ips(self):
+        files = [
+            understand.SourceFile(
+                "sources/A.java",
+                'String a = "https://api.example.com/v1";\n'
+                'String b = "https://api.example.com/v1";\n'
+                'String c = "10.0.0.8";\n'
+                'String d = "http://schemas.android.com/apk/res/android";\n',
+                kind="java",
+            ),
+            understand.SourceFile(
+                "resources/res/values/strings.xml",
+                "<resources><string name=\"x\">http://10.0.0.9:8080/api</string>"
+                "<string name=\"ip\">10.0.0.8</string></resources>",
+                kind="xml",
+            ),
+        ]
+        urls = understand.extract_apk_urls(files)
+        values = [item["url"] for item in urls]
+        self.assertEqual(values.count("https://api.example.com/v1"), 1)
+        self.assertEqual(values.count("10.0.0.8"), 1)
+        self.assertIn("http://10.0.0.9:8080/api", values)
+        self.assertNotIn("http://schemas.android.com/apk/res/android", values)
+        first = next(item for item in urls if item["url"] == "https://api.example.com/v1")
+        self.assertEqual(first["file"].rel, "sources/A.java")
+        self.assertEqual(first["line"], 1)
+
+    def test_sensitive_action_line_numbers_and_snippets(self):
+        files = [understand.SourceFile("sources/com/demo/app/MainActivity.java", APK_MAIN_JAVA, kind="java")]
+        hits = understand.scan_apk_sensitive_actions(files)
+        cats = {h["category"] for h in hits}
+        self.assertIn("WebView 加载 / JS 桥", cats)
+        self.assertIn("读取设备标识", cats)
+        load_line = line_no_of(APK_MAIN_JAVA, "loadUrl")
+        dev_line = line_no_of(APK_MAIN_JAVA, "getDeviceId")
+        load_hit = next(h for h in hits if h["category"] == "WebView 加载 / JS 桥")
+        dev_hit = next(h for h in hits if h["category"] == "读取设备标识")
+        self.assertEqual(load_hit["line"], load_line)
+        self.assertEqual(dev_hit["line"], dev_line)
+        self.assertIn("loadUrl", load_hit["code"])
+        self.assertEqual(load_hit["source"]["file"], "sources/com/demo/app/MainActivity.java")
+        self.assertEqual(load_hit["source"]["line"], load_line)
+        self.assertIn("loadUrl", load_hit["source"]["snippet"])
+
+    def test_call_chain_from_launcher_oncreate_to_webview_loadurl(self):
+        files = [
+            understand.SourceFile(
+                "sources/com/demo/app/MainActivity.java", APK_MAIN_JAVA, kind="java"
+            )
+        ]
+        info = understand.parse_apk_manifest(APK_MANIFEST)
+        chains = understand.find_apk_call_chains(files, info)
+        self.assertTrue(chains)
+        joined = " → ".join(chains[0]["chain"])
+        self.assertIn("MainActivity#onCreate", joined)
+        self.assertIn("loadPage", joined)
+        self.assertIn("WebView.loadUrl", joined)
+        self.assertIn(f"MainActivity.java:{line_no_of(APK_MAIN_JAVA, 'loadUrl')}", joined)
+        self.assertEqual(chains[0]["source"]["line"], line_no_of(APK_MAIN_JAVA, "loadUrl"))
+
+    def test_missing_jadx_raises_chinese_understand_error_with_install_command(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        apk = Path(tmp.name) / "demo.apk"
+        apk.write_bytes(b"PK")
+        with mock.patch.object(
+            understand.engmod,
+            "detect_engine",
+            return_value={"found": False, "path": "", "version": ""},
+        ):
+            with self.assertRaises(understand.UnderstandError) as ctx:
+                understand.analyze(str(apk))
+        msg = str(ctx.exception)
+        self.assertTrue(has_chinese(msg), msg)
+        self.assertIn("jadx", msg)
+        self.assertIn(engines.install_command("jadx"), msg)
+        self.assertIn("重启 agent router", msg)
+        self.assertNotIn("Traceback", msg)
+
+    def test_analyze_apk_with_fake_jadx_export_dir(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        data = root / "data"
+        data.mkdir()
+        old_env = os.environ.get("AGENT_ROUTER_HOME")
+        os.environ["AGENT_ROUTER_HOME"] = str(data)
+        self.addCleanup(
+            lambda: os.environ.__setitem__("AGENT_ROUTER_HOME", old_env)
+            if old_env is not None
+            else os.environ.pop("AGENT_ROUTER_HOME", None)
+        )
+        apk = root / "山那边_v5.2.apk"
+        with zipfile.ZipFile(apk, "w") as zf:
+            zf.writestr("AndroidManifest.xml", "dummy")
+            zf.writestr("lib/arm64-v8a/libjiagu_a64.so", b"fake")
+            zf.writestr("lib/arm64-v8a/libnative.so", b"fake")
+
+        def fake_export(apk_path: Path, jadx_exe: str, out_dir: Path) -> None:
+            res = out_dir / "resources"
+            (res / "res" / "values").mkdir(parents=True)
+            (res / "AndroidManifest.xml").write_text(APK_MANIFEST, encoding="utf-8")
+            (res / "res" / "values" / "strings.xml").write_text(
+                '<resources><string name="app_name">山那边</string></resources>',
+                encoding="utf-8",
+            )
+            src = out_dir / "sources" / "com" / "demo" / "app"
+            src.mkdir(parents=True)
+            (src / "MainActivity.java").write_text(APK_MAIN_JAVA, encoding="utf-8")
+
+        with mock.patch.object(understand, "_find_jadx", return_value="/fake/jadx"), \
+             mock.patch.object(understand, "_run_jadx_export", side_effect=fake_export):
+            report = understand.analyze("file://" + str(apk))
+
+        self.assertEqual(report["target_kind"], "apk")
+        self.assertEqual(report["framework"], "Android APK")
+        self.assertIn("山那边_v5.2.apk", report["summary"])
+        self.assertIn("山那边_v5.2.apk", report["title"])
+        self.assertIn("com.demo.app", report["summary"])
+        self.assertEqual(report["dependencies"], ["OkHttp（网络库）"])
+        items = report["items"]
+        titles = [it["title"] for it in items]
+        self.assertTrue(any("包名：com.demo.app" in t for t in titles))
+        self.assertTrue(any("版本名：5.2" in t for t in titles))
+        self.assertTrue(any("版本号：52" in t for t in titles))
+        self.assertTrue(any("minSdk：24" in t for t in titles))
+        self.assertTrue(any("targetSdk：34" in t for t in titles))
+        self.assertTrue(any("应用名：山那边" in t for t in titles))
+        self.assertTrue(any("权限数：3 条" in t for t in titles))
+        self.assertTrue(any("组件数：6 个" in t for t in titles))
+        self.assertTrue(any("Native 库：有" in t for t in titles))
+        self.assertTrue(any(it["kind"] == "inferred" and "加固" in it["title"] for it in items))
+        # 权限逐条 + 未知权限原样
+        self.assertTrue(any("权限：android.permission.CAMERA（相机" in t for t in titles))
+        self.assertTrue(any("权限：android.permission.MY_WEIRD_PERMISSION" in t for t in titles))
+        # 组件 exported 单独说明
+        exported_items = [
+            it for it in items
+            if "MainActivity" in it["title"] and "已导出" in it["title"]
+        ]
+        self.assertTrue(exported_items)
+        self.assertIn("别的 App 可以唤起它", exported_items[0]["detail"])
+        # 敏感动作带导出目录相对路径和行号，点开能看原文
+        load_line = line_no_of(APK_MAIN_JAVA, "loadUrl")
+        load_item = next(
+            it for it in items
+            if "WebView 加载 / JS 桥" in it["title"] and it["source"]
+            and it["source"].get("line") == load_line
+        )
+        self.assertEqual(
+            load_item["source"]["file"], "sources/com/demo/app/MainActivity.java"
+        )
+        self.assertIn("loadUrl", load_item["source"]["snippet"])
+        # 网址去重
+        urls = [u["url"] for u in report["network_urls"]]
+        self.assertEqual(urls.count("https://api.example.com/v1"), 1)
+        self.assertIn("10.0.0.8", urls)
+        # 调用链
+        self.assertTrue(report["chains"])
+        self.assertTrue(any("WebView.loadUrl" in " → ".join(c["chain"]) for c in report["chains"]))
+        # 未知项至少包含混淆/加壳/native
+        unknown_titles = [it["title"] for it in items if it["kind"] == "unknown"]
+        self.assertTrue(any("混淆" in t for t in unknown_titles))
+        self.assertTrue(any("加壳" in t for t in unknown_titles))
+        self.assertTrue(any("native" in t for t in unknown_titles))
+
+    def test_jadx_export_failure_message_is_chinese_without_english_error(self):
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(out, ignore_errors=True))
+        fake_result = mock.Mock(returncode=1, stdout="", stderr="Error: bad dex")
+        with mock.patch.object(understand.subprocess, "run", return_value=fake_result):
+            with self.assertRaises(understand.UnderstandError) as ctx:
+                understand._run_jadx_export(Path("/x.apk"), "/fake/jadx", out)
+        msg = str(ctx.exception)
+        self.assertTrue(has_chinese(msg), msg)
+        self.assertIn("jadx", msg)
+        self.assertNotIn("bad dex", msg)
 
 
 if __name__ == "__main__":
