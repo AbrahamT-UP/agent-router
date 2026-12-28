@@ -2781,3 +2781,9 @@ button:focus-visible{outline-offset:1px}
   .understand-tab{height:34px;padding:0 12px;font-size:12.5px}
   .understand-detail-label{flex-basis:74px}
 }
+/* T43 窗口偏窄时收紧顶栏按钮间距，品牌名「多 AI 干活工作台」不再被截成「多 AI 干活工…」 */
+@media (max-width:1320px){
+  .brand{flex:0 0 auto}
+  .top-right{gap:6px}
+  .top-git-btn{padding-left:9px;padding-right:9px}
+}
