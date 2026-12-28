@@ -40,6 +40,24 @@ STATUS_TEXT = {
 # 检测单个 CLI 的超时（秒），避免某条命令卡住整个列表
 DETECT_TIMEOUT = 2.0
 
+# T46：智能体快捷键
+HOTKEY_FORMAT_ERROR = "快捷键要带修饰键，例如 Alt+1 或 Ctrl+Shift+K"
+# 规范化顺序固定为 Ctrl、Alt、Shift、Meta（Mac 上 Meta 即 ⌘）
+HOTKEY_MODIFIER_ORDER = ("Ctrl", "Alt", "Shift", "Meta")
+_HOTKEY_MODIFIER_ALIASES = {
+    "ctrl": "Ctrl",
+    "control": "Ctrl",
+    "alt": "Alt",
+    "option": "Alt",
+    "opt": "Alt",
+    "shift": "Shift",
+    "meta": "Meta",
+    "cmd": "Meta",
+    "command": "Meta",
+    "⌘": "Meta",
+}
+_HOTKEY_MAIN_KEY_RE = re.compile(r"^(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))$")
+
 # T45：智能体回复颜色
 COLOR_FORMAT_ERROR = "颜色格式不对，请输入像 #ff8a8a 这样的六位十六进制颜色"
 _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -297,6 +315,75 @@ def _agent_color_pair(agent: dict) -> tuple[str, str]:
     return color, agent_color_light(color)
 
 
+def normalize_agent_hotkey(raw) -> str:
+    """T46：校验并规范化智能体快捷键；空值表示没设。
+
+    合法格式：至少一个修饰键（Ctrl / Alt / Shift / Meta）加一个主键
+    （A-Z、0-9、F1-F12），修饰键按 Ctrl+Alt+Shift+Meta 顺序、用 + 连接，
+    主键大写。不合法统一报中文错误。
+    """
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise AgentError(HOTKEY_FORMAT_ERROR)
+    value = raw.strip()
+    if not value:
+        return ""
+    parts = [part.strip() for part in value.split("+")]
+    if not parts or any(not part for part in parts):
+        raise AgentError(HOTKEY_FORMAT_ERROR)
+    modifiers: set[str] = set()
+    main_key = ""
+    for part in parts:
+        lower = part.lower()
+        if lower in _HOTKEY_MODIFIER_ALIASES:
+            modifiers.add(_HOTKEY_MODIFIER_ALIASES[lower])
+            continue
+        if main_key:
+            # 只允许一个主键
+            raise AgentError(HOTKEY_FORMAT_ERROR)
+        upper = part.upper()
+        if not _HOTKEY_MAIN_KEY_RE.match(upper):
+            raise AgentError(HOTKEY_FORMAT_ERROR)
+        main_key = upper
+    if not modifiers or not main_key:
+        raise AgentError(HOTKEY_FORMAT_ERROR)
+    ordered = [mod for mod in HOTKEY_MODIFIER_ORDER if mod in modifiers]
+    ordered.append(main_key)
+    return "+".join(ordered)
+
+
+def _hotkey_identity(hotkey: str) -> str:
+    """比较快捷键冲突用：忽略大小写和修饰键顺序（规范化后本已统一）。"""
+    return str(hotkey or "").strip().lower()
+
+
+def _agent_hotkey(agent: dict) -> str:
+    """读取智能体已存的快捷键；老数据/异常值当作没设。"""
+    raw = agent.get("hotkey")
+    if not isinstance(raw, str):
+        return ""
+    try:
+        return normalize_agent_hotkey(raw)
+    except AgentError:
+        return ""
+
+
+def _check_hotkey_conflict(cfg: dict, agent_id: str, hotkey: str) -> None:
+    """同一工作台里两个智能体不能设同一个快捷键，冲突时中文报出占用者名字。"""
+    if not hotkey:
+        return
+    target = _hotkey_identity(hotkey)
+    for other in _agent_list(cfg):
+        other_id = str(other.get("id") or "")
+        if other_id and other_id == str(agent_id or ""):
+            continue
+        existing = _agent_hotkey(other)
+        if existing and _hotkey_identity(existing) == target:
+            name = str(other.get("name") or "").strip() or "未命名智能体"
+            raise AgentError(f"这个快捷键已经被「{name}」占用了")
+
+
 def _normalize_cli(cfg: dict, raw: str, command: str) -> tuple[str, str]:
     cli = str(raw or "").strip().lower()
     if not cli:
@@ -353,6 +440,8 @@ def create_agent(cfg: dict, data: dict) -> dict:
     base_url = _as_str(data, "base_url", "接口地址", max_len=1000)
     work_dir = _as_str(data, "work_dir", "工作目录", max_len=1000)
     color = normalize_agent_color(data.get("color"))
+    hotkey = normalize_agent_hotkey(data.get("hotkey"))
+    _check_hotkey_conflict(cfg, "", hotkey)
     _ensure_provider_entry(cfg, provider_id)
 
     existing_ids = {str(a.get("id") or "") for a in _agent_list(cfg)}
@@ -369,6 +458,7 @@ def create_agent(cfg: dict, data: dict) -> dict:
         "base_url": base_url,
         "work_dir": work_dir,
         "color": color,
+        "hotkey": hotkey,
         "created_at": int(time.time()),
     }
     cfg.setdefault("agents", []).append(agent)
@@ -386,6 +476,11 @@ def update_agent(cfg: dict, agent_id: str, data: dict) -> dict:
     agent = find_agent(cfg, agent_id)
     if not agent:
         raise AgentError("智能体不存在", 404)
+    # 快捷键先校验再改其它字段，避免失败时改了一半配置
+    next_hotkey = None
+    if "hotkey" in data:
+        next_hotkey = normalize_agent_hotkey(data.get("hotkey"))
+        _check_hotkey_conflict(cfg, str(agent.get("id") or ""), next_hotkey)
     if "name" in data:
         agent["name"] = _as_str(data, "name", "智能体名字", allow_empty=False, max_len=100)
     if "command" in data:
@@ -406,6 +501,9 @@ def update_agent(cfg: dict, agent_id: str, data: dict) -> dict:
     if "color" in data:
         # 传空字符串 = 恢复默认色；不传就不改
         agent["color"] = normalize_agent_color(data.get("color"))
+    if next_hotkey is not None:
+        # 传空字符串 = 清空快捷键；不传就不改
+        agent["hotkey"] = next_hotkey
     if "api_key" in data:
         _set_key_from_data(agent["id"], data)
     cfgmod.save_config(cfg)
@@ -540,6 +638,7 @@ def agent_public(
     has_key = bool(key)
     running_task_id = str(active.get(str(agent.get("id") or "")) or "")
     color, color_light = _agent_color_pair(agent)
+    hotkey = _agent_hotkey(agent)
     if running_task_id:
         status = "running"
     elif not found:
@@ -560,6 +659,7 @@ def agent_public(
         "model": str(agent.get("model") or ""),
         "color": color,
         "color_light": color_light,
+        "hotkey": hotkey,
         "has_key": has_key,
         "key_masked": providers.mask_key(key),
         "status": status,

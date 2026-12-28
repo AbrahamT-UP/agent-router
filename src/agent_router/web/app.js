@@ -284,6 +284,8 @@
   var agentEditColor = document.getElementById("agentEditColor");
   var agentEditColorResetBtn = document.getElementById("agentEditColorResetBtn");
   var agentEditColorValue = document.getElementById("agentEditColorValue");
+  var agentEditHotkey = document.getElementById("agentEditHotkey");
+  var agentEditHotkeyClearBtn = document.getElementById("agentEditHotkeyClearBtn");
   var agentEditProvider = document.getElementById("agentEditProvider");
   var agentEditModel = document.getElementById("agentEditModel");
   var agentEditKey = document.getElementById("agentEditKey");
@@ -481,6 +483,7 @@
   var shortcutsModal = document.getElementById("shortcutsModal");
   var shortcutsCloseBtn = document.getElementById("shortcutsCloseBtn");
   var shortcutList = document.getElementById("shortcutList");
+  var shortcutAgentList = document.getElementById("shortcutAgentList");
   var commandPaletteModal = document.getElementById("commandPaletteModal");
   var commandPaletteInput = document.getElementById("commandPaletteInput");
   var commandPaletteList = document.getElementById("commandPaletteList");
@@ -624,6 +627,9 @@
       candidates: [],
       editingId: "",
       editColor: "",
+      editHotkey: "",
+      editHotkeyRecording: false,
+      hotkeyBusy: false,
       lastAt: 0,
       busy: false,
       loaded: false
@@ -3645,6 +3651,10 @@
     var top = makeEl("div", "agent-side-top");
     var name = makeEl("span", "agent-side-name");
     top.appendChild(name);
+    // T46：名字右边小字显示该智能体设置的快捷键（没设就隐藏）
+    var hotkey = makeEl("span", "agent-side-hotkey");
+    hotkey.hidden = true;
+    top.appendChild(hotkey);
     var badge = makeEl("span", "agent-side-badge", "默认");
     badge.hidden = true;
     top.appendChild(badge);
@@ -3670,6 +3680,7 @@
     });
     li.appendChild(edit);
     li._name = name;
+    li._hotkey = hotkey;
     li._badge = badge;
     li._sub = sub;
     li._status = status;
@@ -3686,6 +3697,11 @@
     var text = agentStatusDisplay(item);
     row._name.textContent = item.name || "未命名智能体";
     applyAgentReplyColor(row, item.color || "", item.color_light || item.color || "");
+    row._hotkey.textContent = item.hotkey ? hotkeyDisplayText(item.hotkey) : "";
+    row._hotkey.hidden = !item.hotkey;
+    row._hotkey.title = item.hotkey
+      ? ("快捷键 " + hotkeyDisplayText(item.hotkey) + "，按下切到它的聊天窗口")
+      : "";
     row._badge.hidden = !(item.id && item.id === state.agents.defaultId);
     var subParts = [];
     if (item.provider_name || item.provider_id) {
@@ -4143,6 +4159,371 @@
     });
   }
 
+  // T46：智能体快捷键——校验规范化、显示、录制与触发
+  var HOTKEY_FORMAT_ERROR_ZH = "快捷键要带修饰键，例如 Alt+1 或 Ctrl+Shift+K";
+  var HOTKEY_MODIFIER_ORDER = ["Ctrl", "Alt", "Shift", "Meta"];
+
+  // 规范化规则和后端一致：修饰键按 Ctrl+Alt+Shift+Meta 排序，主键大写。
+  // 空值表示没设；不合法（缺修饰键、主键不是 A-Z / 0-9 / F1-F12 等）返回空字符串。
+  function normalizeHotkeyString(raw) {
+    var value = String(raw == null ? "" : raw).trim();
+    if (!value) {
+      return "";
+    }
+    var aliases = {
+      ctrl: "Ctrl", control: "Ctrl",
+      alt: "Alt", option: "Alt", opt: "Alt",
+      shift: "Shift",
+      meta: "Meta", cmd: "Meta", command: "Meta", "⌘": "Meta"
+    };
+    var parts = value.split("+");
+    var mods = {};
+    var mainKey = "";
+    for (var i = 0; i < parts.length; i += 1) {
+      var token = String(parts[i] || "").trim();
+      if (!token) {
+        return "";
+      }
+      var lower = token.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(aliases, lower)) {
+        mods[aliases[lower]] = true;
+        continue;
+      }
+      if (mainKey) {
+        return "";
+      }
+      var upper = token.toUpperCase();
+      if (!/^(?:[A-Z0-9]|F(?:[1-9]|1[0-2]))$/.test(upper)) {
+        return "";
+      }
+      mainKey = upper;
+    }
+    if (!mainKey) {
+      return "";
+    }
+    var ordered = [];
+    HOTKEY_MODIFIER_ORDER.forEach(function (mod) {
+      if (mods[mod]) {
+        ordered.push(mod);
+      }
+    });
+    if (!ordered.length) {
+      return "";
+    }
+    ordered.push(mainKey);
+    return ordered.join("+");
+  }
+
+  function isMacPlatform() {
+    try {
+      var nav = window.navigator || {};
+      var platform = String(nav.platform || "");
+      var ua = String(nav.userAgent || "");
+      return /Mac|iPhone|iPad|iPod/i.test(platform) || /Mac OS X/i.test(ua);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // 显示文案：Mac 上把 Meta 显示成 ⌘，其余保持规范化后的键位
+  function hotkeyDisplayText(hotkey) {
+    var canonical = normalizeHotkeyString(hotkey);
+    if (!canonical) {
+      return "";
+    }
+    if (!isMacPlatform()) {
+      return canonical;
+    }
+    return canonical.split("+").map(function (part) {
+      return part === "Meta" ? "⌘" : part;
+    }).join("+");
+  }
+
+  function parseHotkeySpec(hotkey) {
+    var canonical = normalizeHotkeyString(hotkey);
+    if (!canonical) {
+      return null;
+    }
+    var spec = { ctrl: false, alt: false, shift: false, meta: false, key: "" };
+    var parts = canonical.split("+");
+    for (var i = 0; i < parts.length; i += 1) {
+      var part = parts[i];
+      if (part === "Ctrl") { spec.ctrl = true; }
+      else if (part === "Alt") { spec.alt = true; }
+      else if (part === "Shift") { spec.shift = true; }
+      else if (part === "Meta") { spec.meta = true; }
+      else { spec.key = part; }
+    }
+    return spec.key ? spec : null;
+  }
+
+  // 从键盘事件里取主键：优先用 code，避免按住 Shift 时数字变成符号或键盘布局不同
+  function hotkeyEventMainKey(event) {
+    if (!event) {
+      return "";
+    }
+    var code = String(event.code || "");
+    var codeLetter = /^Key([A-Z])$/.exec(code);
+    if (codeLetter) {
+      return codeLetter[1];
+    }
+    var codeDigit = /^Digit([0-9])$/.exec(code);
+    if (codeDigit) {
+      return codeDigit[1];
+    }
+    var codeFn = /^F([1-9]|1[0-2])$/.exec(code);
+    if (codeFn) {
+      return "F" + codeFn[1];
+    }
+    var key = String(event.key || "");
+    var fnKey = /^f([1-9]|1[0-2])$/i.exec(key);
+    if (fnKey) {
+      return "F" + fnKey[1];
+    }
+    if (/^[a-zA-Z0-9]$/.test(key)) {
+      return key.toUpperCase();
+    }
+    return "";
+  }
+
+  // 精确匹配：修饰键必须完全一致（多按住或没按住都不算），主键也必须一致
+  function hotkeyMatchesEvent(spec, event) {
+    if (!spec || !event) {
+      return false;
+    }
+    if (!!event.ctrlKey !== spec.ctrl) {
+      return false;
+    }
+    if (!!event.altKey !== spec.alt) {
+      return false;
+    }
+    if (!!event.shiftKey !== spec.shift) {
+      return false;
+    }
+    if (!!event.metaKey !== spec.meta) {
+      return false;
+    }
+    var mainKey = hotkeyEventMainKey(event);
+    return !!mainKey && mainKey === spec.key;
+  }
+
+  function findAgentByHotkey(event) {
+    var items = Array.isArray(state.agents.items) ? state.agents.items : [];
+    for (var i = 0; i < items.length; i += 1) {
+      var item = items[i];
+      if (!item || !item.id) {
+        continue;
+      }
+      var spec = parseHotkeySpec(item.hotkey);
+      if (hotkeyMatchesEvent(spec, event)) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  function hasOpenWorkbenchModal() {
+    if (state.palette.open) {
+      return true;
+    }
+    try {
+      return !!document.querySelector(".modal-backdrop:not([hidden])");
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function agentLatestSession(agentId) {
+    var list = Array.isArray(state.sessions) ? state.sessions : [];
+    var best = null;
+    var bestTime = -1;
+    for (var i = 0; i < list.length; i += 1) {
+      var session = list[i];
+      if (!session || !session.id || session.kind === "group") {
+        continue;
+      }
+      if (agentForSession(session.id) !== agentId) {
+        continue;
+      }
+      var stamp = Number(session.updated_at || session.created_at || 0) || 0;
+      if (!best || stamp > bestTime) {
+        best = session;
+        bestTime = stamp;
+      }
+    }
+    return best;
+  }
+
+  function focusMessageInput() {
+    if (!messageInput) {
+      return;
+    }
+    try {
+      messageInput.focus();
+    } catch (e) {
+      /* 某些环境下聚焦失败，忽略 */
+    }
+  }
+
+  // 切到某个智能体的聊天窗口：当前就是它就复用；有会话选最近那个；没有会话直接新建
+  function switchToAgentChat(agentId) {
+    var active = activeSession();
+    if (active && active.kind !== "group" && agentForSession(active.id) === agentId) {
+      if (state.view !== "chat") {
+        setView("chat");
+      }
+      focusMessageInput();
+      return;
+    }
+    var latest = agentLatestSession(agentId);
+    if (latest) {
+      selectSession(latest.id);
+      if (state.view !== "chat") {
+        setView("chat");
+      }
+      focusMessageInput();
+      return;
+    }
+    // 不弹选智能体的遮罩，直接复用现有新建会话路径
+    if (state.agents.hotkeyBusy) {
+      return;
+    }
+    state.agents.hotkeyBusy = true;
+    createSessionRemote(agentId).then(function () {
+      state.agents.hotkeyBusy = false;
+      if (state.view !== "chat") {
+        setView("chat");
+      }
+      focusMessageInput();
+    }).catch(function (err) {
+      state.agents.hotkeyBusy = false;
+      toast("新建会话失败：" + (err && err.message ? err.message : "网络错误"));
+    });
+  }
+
+  function triggerAgentHotkey(item) {
+    if (!item || !item.id) {
+      return;
+    }
+    switchToAgentChat(String(item.id));
+  }
+
+  // T46：全局键盘监听。只在工作台窗口聚焦时生效——跨平台系统级热键（窗口不在前台也监听）
+  // 需要额外权限，本次不做。在输入框里打字时也能触发（快捷键都带修饰键不冲突），
+  // 但模态弹窗打开、正在录制快捷键或命令面板打开时不触发。
+  function agentHotkeyKeydown(event) {
+    if (!event) {
+      return;
+    }
+    if (event.repeat) {
+      return;
+    }
+    if (state.agents.editHotkeyRecording || state.agents.hotkeyBusy || hasOpenWorkbenchModal()) {
+      return;
+    }
+    var item = findAgentByHotkey(event);
+    if (!item) {
+      return;
+    }
+    // 阻止浏览器默认行为（例如 Ctrl+1 在 Mac 浏览器切标签页），也别让其它快捷键再处理
+    event.preventDefault();
+    if (event.stopPropagation) {
+      event.stopPropagation();
+    }
+    if (event.stopImmediatePropagation) {
+      event.stopImmediatePropagation();
+    }
+    triggerAgentHotkey(item);
+  }
+
+  function renderEditHotkey() {
+    if (!agentEditHotkey) {
+      return;
+    }
+    if (state.agents.editHotkeyRecording) {
+      agentEditHotkey.value = "请按下快捷键…";
+      agentEditHotkey.classList.add("is-recording");
+      return;
+    }
+    agentEditHotkey.classList.remove("is-recording");
+    agentEditHotkey.value = state.agents.editHotkey
+      ? hotkeyDisplayText(state.agents.editHotkey)
+      : "未设置";
+  }
+
+  function stopHotkeyRecording() {
+    state.agents.editHotkeyRecording = false;
+    renderEditHotkey();
+  }
+
+  function startHotkeyRecording() {
+    state.agents.editHotkeyRecording = true;
+    if (agentEditError) {
+      agentEditError.textContent = "";
+    }
+    renderEditHotkey();
+  }
+
+  function initAgentHotkeyInput() {
+    if (!agentEditHotkey) {
+      return;
+    }
+    agentEditHotkey.addEventListener("click", function () {
+      if (!state.agents.editHotkeyRecording) {
+        startHotkeyRecording();
+      }
+    });
+    agentEditHotkey.addEventListener("keydown", function (event) {
+      if (!state.agents.editHotkeyRecording) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        // Esc 取消录制，保留原来的快捷键
+        stopHotkeyRecording();
+        return;
+      }
+      if (event.key === "Control" || event.key === "Shift" || event.key === "Alt" || event.key === "Meta") {
+        // 只按住了修饰键，继续等主键
+        return;
+      }
+      var mainKey = hotkeyEventMainKey(event);
+      var mods = [];
+      if (event.ctrlKey) { mods.push("Ctrl"); }
+      if (event.altKey) { mods.push("Alt"); }
+      if (event.shiftKey) { mods.push("Shift"); }
+      if (event.metaKey) { mods.push("Meta"); }
+      if (mainKey) {
+        mods.push(mainKey);
+      }
+      var next = normalizeHotkeyString(mods.join("+"));
+      if (!next) {
+        if (agentEditError) {
+          agentEditError.textContent = HOTKEY_FORMAT_ERROR_ZH;
+        }
+        return;
+      }
+      state.agents.editHotkey = next;
+      state.agents.editHotkeyRecording = false;
+      if (agentEditError) {
+        agentEditError.textContent = "";
+      }
+      renderEditHotkey();
+    });
+    if (agentEditHotkeyClearBtn) {
+      agentEditHotkeyClearBtn.addEventListener("click", function () {
+        state.agents.editHotkey = "";
+        state.agents.editHotkeyRecording = false;
+        if (agentEditError) {
+          agentEditError.textContent = "";
+        }
+        renderEditHotkey();
+      });
+    }
+    renderEditHotkey();
+  }
+
   // T45：回复颜色选择器（预设色块 + 自定义取色 + 恢复默认）
   function renderEditColorPicker() {
     var current = String(state.agents.editColor || "").toLowerCase();
@@ -4214,6 +4595,9 @@
     agentEditName.value = item.name || "";
     state.agents.editColor = String(item.color || "").toLowerCase();
     renderEditColorPicker();
+    state.agents.editHotkey = normalizeHotkeyString(item.hotkey) || String(item.hotkey || "");
+    state.agents.editHotkeyRecording = false;
+    renderEditHotkey();
     agentEditModel.value = item.model || "";
     agentEditKey.value = "";
     agentEditKeyMasked.textContent = "当前 Key：" + (
@@ -4242,6 +4626,9 @@
     agentEditOverlay.hidden = true;
     state.agents.editingId = "";
     state.agents.editColor = "";
+    state.agents.editHotkey = "";
+    state.agents.editHotkeyRecording = false;
+    renderEditHotkey();
     if (agentEditKey) {
       agentEditKey.value = "";
     }
@@ -4278,7 +4665,9 @@
       provider_id: agentEditProvider.value,
       model: agentEditModel.value.trim(),
       // 空字符串 = 恢复默认色，保存时随其它字段一起提交
-      color: state.agents.editColor || ""
+      color: state.agents.editColor || "",
+      // T46：空字符串 = 清空快捷键，跟着其它字段一起提交
+      hotkey: state.agents.editHotkey || ""
     };
     var keyVal = agentEditKey.value.trim();
     if (keyVal) {
@@ -9778,6 +10167,32 @@
     });
   }
 
+  // T46：「? 快捷键」弹窗里的「智能体快捷键」动态列表（名字 + 键位 + 切到它的聊天窗口）
+  function renderShortcutAgentList() {
+    if (!shortcutAgentList) { return; }
+    shortcutAgentList.textContent = "";
+    var items = (Array.isArray(state.agents.items) ? state.agents.items : []).filter(function (item) {
+      return !!(item && item.id && normalizeHotkeyString(item.hotkey));
+    });
+    if (!items.length) {
+      shortcutAgentList.appendChild(makeEl(
+        "li",
+        "shortcut-row shortcut-empty",
+        "还没有智能体设置快捷键（在左侧智能体「编辑」里设置）"
+      ));
+      return;
+    }
+    items.forEach(function (item) {
+      var li = makeEl("li", "shortcut-row shortcut-agent-row");
+      li.appendChild(makeEl("kbd", "shortcut-keys", hotkeyDisplayText(item.hotkey)));
+      var desc = makeEl("span", "shortcut-desc");
+      desc.appendChild(makeEl("span", "shortcut-agent-name", item.name || "未命名智能体"));
+      desc.appendChild(document.createTextNode(" · 切到它的聊天窗口"));
+      li.appendChild(desc);
+      shortcutAgentList.appendChild(li);
+    });
+  }
+
   function renderShortcutList() {
     if (!shortcutList) { return; }
     shortcutList.textContent = "";
@@ -9789,6 +10204,7 @@
       li.appendChild(makeEl("span", "shortcut-desc", item.desc || ""));
       shortcutList.appendChild(li);
     }
+    renderShortcutAgentList();
   }
 
   function openShortcutsModal() {
@@ -9797,6 +10213,13 @@
     shortcutsModal.hidden = false;
     if (!state.shortcuts.loaded) {
       loadDesktopMeta();
+    }
+    if (!state.agents.loaded) {
+      loadAgents().then(function () {
+        if (shortcutsModal && !shortcutsModal.hidden) {
+          renderShortcutAgentList();
+        }
+      });
     }
   }
 
@@ -13996,6 +14419,9 @@
   function boot() {
     initTheme();
     initAgentColorPicker();
+    initAgentHotkeyInput();
+    // T46：快捷键触发用捕获阶段监听，命中智能体快捷键时先拦住其它快捷键和浏览器默认行为
+    document.addEventListener("keydown", agentHotkeyKeydown, true);
     loadDesktopPrefs();
     loadSessionAgents();
     renderAll();

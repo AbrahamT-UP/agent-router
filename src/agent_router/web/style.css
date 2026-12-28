@@ -1872,6 +1872,12 @@ button:focus-visible{outline-offset:1px}
   background:var(--surface-0);border:1px solid var(--line-input);border-radius:6px;padding:3px 7px;text-align:center;
 }
 .shortcut-desc{flex:1;min-width:0;font-size:11.5px;color:var(--text-body);line-height:1.55}
+.shortcut-section-title{
+  font-size:11px;font-weight:600;color:var(--text-label);
+  margin-top:4px;padding-top:8px;border-top:1px solid var(--line);
+}
+.shortcut-empty{font-size:11px;color:var(--text-muted-2)}
+.shortcut-agent-name{font-weight:600;color:var(--text-title)}
 .shortcut-foot,.palette-foot{font-size:10.5px;color:var(--text-muted-2);line-height:1.5}
 .palette-modal{
   width:min(580px,100%);max-height:76vh;display:flex;flex-direction:column;gap:8px;
@@ -2878,6 +2884,23 @@ button:focus-visible{outline-offset:1px}
 .agent-color-current{
   font-family:var(--mono);font-size:10px;color:var(--text-muted);
   overflow-wrap:anywhere;
+}
+/* T46 智能体快捷键：编辑弹窗录制控件 + 侧栏小字键位 */
+.agent-hotkey-field{gap:6px}
+.agent-hotkey-row{display:flex;align-items:center;gap:8px;min-width:0}
+.agent-hotkey-input{
+  flex:1;min-width:0;height:30px;padding:0 9px;cursor:pointer;
+  font-family:var(--mono);font-size:11px;
+}
+.agent-hotkey-input.is-recording{
+  border-color:var(--green);color:var(--green);
+  box-shadow:0 0 0 2px rgba(var(--green-rgb),.16);
+}
+.agent-hotkey-clear{height:28px;padding:0 10px;font-size:10.5px;flex:0 0 auto}
+.agent-side-hotkey{
+  flex:0 0 auto;font-family:var(--mono);font-size:9px;line-height:1.5;
+  padding:0 4px;border:1px solid var(--line);border-radius:5px;
+  color:var(--text-muted);background:var(--surface-0);white-space:nowrap;
 }
 .lane-chip.has-agent-color{color:var(--agent-reply-color);border-color:currentColor}
 .agent-side-item.has-agent-color .agent-side-name{color:var(--agent-reply-color)}

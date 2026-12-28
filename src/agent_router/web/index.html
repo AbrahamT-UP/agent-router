@@ -1339,6 +1339,15 @@
             <span class="agent-color-current" id="agentEditColorValue">当前：默认</span>
           </div>
         </div>
+        <!-- T46 快捷键：点输入框录制组合键，清除按钮清空；只在工作台窗口聚焦时生效 -->
+        <div class="agent-field agent-field-wide agent-hotkey-field">
+          <span>快捷键</span>
+          <div class="agent-hotkey-row">
+            <input id="agentEditHotkey" class="agent-hotkey-input" type="text" readonly value="未设置" aria-label="智能体快捷键" autocomplete="off">
+            <button type="button" class="task-btn agent-hotkey-clear" id="agentEditHotkeyClearBtn">清除</button>
+          </div>
+          <div class="agent-form-hint">点输入框后按下组合键（至少一个修饰键 + A-Z / 0-9 / F1-F12，例如 Alt+1）；Esc 取消录制。只在工作台窗口聚焦时生效。</div>
+        </div>
         <label class="agent-field">
           <span>供应商</span>
           <select id="agentEditProvider" aria-label="编辑的供应商"></select>
@@ -1542,6 +1551,8 @@
       <button type="button" class="task-btn" id="shortcutsCloseBtn">关闭</button>
     </div>
     <ul class="shortcut-list" id="shortcutList"></ul>
+    <div class="shortcut-section-title">智能体快捷键</div>
+    <ul class="shortcut-list" id="shortcutAgentList"></ul>
     <div class="shortcut-foot">输入框聚焦时 Ctrl+1…Ctrl+9 不抢占；Ctrl+K 和 Ctrl+Enter 仍可用。</div>
   </div>
 </div>
