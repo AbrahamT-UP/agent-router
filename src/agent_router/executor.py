@@ -16,6 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -280,12 +281,169 @@ def _executable_prefix(resolved_path: str) -> list[str]:
     return [resolved_path]
 
 
+# T52：claude CLI 的 MCP 配置键名只用 ASCII，避免中文名不被接受
+_MCP_KEY_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def mcp_server_key(server_id: str) -> str:
+    """生成 claude --mcp-config 里用的纯 ASCII 服务器键名：srv_<服务器id>。"""
+    raw = str(server_id or "").strip()
+    safe = _MCP_KEY_RE.sub("_", raw)
+    return "srv_" + (safe or "server")
+
+
+def split_mcp_tool_name(name: str) -> tuple[str, str] | None:
+    """把 mcp__srv_xxx__read_file 拆成 (服务器键, 工具名)；不是 MCP 工具返回 None。"""
+    raw = str(name or "")
+    if not raw.startswith("mcp__"):
+        return None
+    rest = raw[len("mcp__"):]
+    if "__" in rest:
+        server_key, tool_name = rest.split("__", 1)
+    else:
+        server_key, tool_name = rest, ""
+    if not server_key:
+        return None
+    return server_key, tool_name
+
+
+def load_agent_mcp_servers(agent: dict, db_path=None) -> list[dict]:
+    """按该智能体勾选的 mcp_ids 取启用中的 MCP 服务器（复用 T48 的读取逻辑）。"""
+    mcp_ids = agents.parse_mcp_ids((agent or {}).get("mcp_ids"))
+    if not mcp_ids:
+        return []
+    servers: list[dict] = []
+    try:
+        conn = db.connect(db_path) if db_path else db.connect()
+        try:
+            for mid in mcp_ids:
+                server = db.get_mcp_server(conn, mid)
+                if server and server.get("enabled"):
+                    servers.append(server)
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    return servers
+
+
+def build_mcp_config_payload(servers: list[dict]) -> dict:
+    """把 MCP 服务器列表转成 claude --mcp-config 的 JSON 结构。"""
+    entries: dict[str, dict] = {}
+    for server in servers or []:
+        if not isinstance(server, dict):
+            continue
+        server_id = str(server.get("id") or "").strip()
+        if not server_id:
+            continue
+        key = mcp_server_key(server_id)
+        transport = str(server.get("transport") or "stdio").strip().lower()
+        if transport in ("http", "streamable-http", "streamable_http", "sse"):
+            entries[key] = {"type": "http", "url": str(server.get("url") or "")}
+        else:
+            args = server.get("args")
+            env = server.get("env")
+            entries[key] = {
+                "command": str(server.get("command") or ""),
+                "args": [str(item) for item in args] if isinstance(args, list) else [],
+                "env": {
+                    str(k): str(v)
+                    for k, v in (env.items() if isinstance(env, dict) else [])
+                },
+            }
+    return {"mcpServers": entries}
+
+
+def write_mcp_config_file(servers: list[dict]) -> str:
+    """写一份权限 0600 的临时 MCP 配置 JSON，返回文件路径。"""
+    payload = build_mcp_config_payload(servers)
+    fd, path = tempfile.mkstemp(prefix="agent-router-mcp-", suffix=".json")
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        cleanup_mcp_config_file(path)
+        raise
+    return path
+
+
+def cleanup_mcp_config_file(path: str) -> None:
+    """删除临时 MCP 配置文件；不存在或删不掉都不抛错。"""
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def mcp_config_path_from_argv(argv: list[str] | None) -> str:
+    """从命令行参数里取出 --mcp-config 的路径，方便跑完清理临时文件。"""
+    if not argv:
+        return ""
+    items = [str(a) for a in argv]
+    for idx, arg in enumerate(items):
+        if arg == "--mcp-config" and idx + 1 < len(items):
+            return items[idx + 1]
+        if arg.startswith("--mcp-config="):
+            return arg.split("=", 1)[1]
+    return ""
+
+
+def _mcp_safe_task_env(env):
+    """T52：任务带 MCP 时保证 npm/npx 用真 shell，别落到 T15 压缩垫片上。
+
+    T15 会把任务环境的 SHELL 指到压缩垫片；垫片要等子进程退出才吐 stdout，
+    而 npx 起的 stdio MCP 服务器是长连接（靠管道实时收发），会 30 秒握手超时。
+    npm_config_script_shell 让 npm/npx 启动包内命令时绕开 SHELL。
+    """
+    if not isinstance(env, dict) or os.name == "nt":
+        return env
+    if env.get("npm_config_script_shell"):
+        return env
+    shell = str(env.get("SHELL") or "")
+    shim_dir = ""
+    try:
+        shim_dir = str(compress.shim_dir())
+    except Exception:
+        shim_dir = ""
+    if not shell or not shim_dir:
+        return env
+    try:
+        shell_path = os.path.normcase(os.path.abspath(shell))
+        shim_path = os.path.normcase(os.path.abspath(shim_dir))
+    except OSError:
+        return env
+    if shell_path != shim_path and not shell_path.startswith(shim_path + os.sep):
+        return env
+    for candidate in ("/bin/bash", "/bin/zsh", "/bin/sh"):
+        if os.path.isfile(candidate):
+            env["npm_config_script_shell"] = candidate
+            break
+    return env
+
+
 def build_command(
     cli: str,
     prompt: str,
     mode: str = MODE_READONLY,
     *,
     continue_: bool = False,
+    mcp_config_path: str = "",
+    mcp_servers: list[dict] | None = None,
+    mcp_server_keys: list[str] | None = None,
 ) -> tuple[list[str], bool]:
     """拼出要跑的 argv 和「是否按 stream-json 解析」。
 
@@ -293,6 +451,8 @@ def build_command(
     continue_=True 时给 Claude Code 加 --continue，接着同一个 CLI 会话跑。
     其它 CLI 只给 `-p <任务>`，当纯文本兜底。
     T30：hermes 一次性调用用 `-z <任务>`。
+    T52：勾选了 MCP 服务器时加 --mcp-config <临时配置>；只读模式把
+    mcp__srv_<id> 加进 --allowedTools，放开模式不受限。
     """
     normalized = normalize_mode(mode)
     raw_cli = (cli or "").strip()
@@ -313,12 +473,30 @@ def build_command(
     resolved = resolve_cli(cli)
     prefix = _executable_prefix(resolved)
     if is_claude_cli(cli, resolved):
+        if mcp_servers and not mcp_config_path:
+            mcp_config_path = write_mcp_config_file(mcp_servers)
+        server_keys: list[str] = []
+        if mcp_servers:
+            server_keys = [
+                mcp_server_key(str(item.get("id") or ""))
+                for item in mcp_servers
+                if isinstance(item, dict) and item.get("id")
+            ]
+        elif mcp_server_keys:
+            server_keys = [str(key).strip() for key in mcp_server_keys if str(key).strip()]
         argv = prefix + ["-p", prompt, "--output-format", "stream-json", "--verbose"]
         if normalized == MODE_FULL:
             argv.append("--dangerously-skip-permissions")
         else:
-            # 只读：plan 模式 + 只放行读/查工具，不给写权限
-            argv += ["--permission-mode", "plan", "--allowedTools", READONLY_ALLOWED_TOOLS]
+            # 只读：plan 模式 + 只放行读/查工具（以及勾选的 MCP 服务器），不给写权限
+            allowed = READONLY_ALLOWED_TOOLS
+            mcp_rules = list(dict.fromkeys("mcp__" + key for key in server_keys if key))
+            if mcp_rules:
+                allowed += "," + ",".join(mcp_rules)
+            argv += ["--permission-mode", "plan", "--allowedTools", allowed]
+        if mcp_config_path:
+            # 不加 --strict-mcp-config，保留用户自己 ~/.claude 里已有的 MCP 配置
+            argv += ["--mcp-config", mcp_config_path]
         if continue_:
             argv.append("--continue")
         return argv, True
@@ -334,11 +512,15 @@ def build_agent_command(
     mode: str = MODE_READONLY,
     *,
     continue_: bool = False,
+    db_path=None,
+    mcp_config_path: str = "",
+    mcp_servers: list[dict] | None = None,
 ) -> tuple[list[str], bool, bool]:
     """按智能体配置拼命令，返回 (argv, 是否 stream-json, 是否自定义命令从 stdin 读提示词)。
 
     内置 CLI（claude/qwen/codex/opencode/hermes）沿用 build_command 的逻辑；
     custom 按 shlex 拆 agent.command，提示词从 stdin 写入，stdout 当回复。
+    T52：claude 智能体勾选了 MCP 服务器时，生成临时 --mcp-config 文件。
     """
     cli = str((agent or {}).get("cli") or "").strip().lower()
     if cli == agents.CUSTOM_CLI_ID:
@@ -354,15 +536,85 @@ def build_agent_command(
         return argv, False, True
     if not cli:
         raise ExecutorError("智能体没有配置命令行工具（cli）")
-    argv, is_stream = build_command(cli, prompt, mode, continue_=continue_)
+    created_config = ""
+    if not mcp_config_path and mcp_servers is None:
+        try:
+            resolved = runner.resolve_cli(cli)
+        except Exception:
+            resolved = None
+        if resolved and is_claude_cli(cli, resolved):
+            mcp_servers = load_agent_mcp_servers(agent, db_path)
+    if mcp_servers and not mcp_config_path:
+        mcp_config_path = write_mcp_config_file(mcp_servers)
+        created_config = mcp_config_path
+    try:
+        argv, is_stream = build_command(
+            cli,
+            prompt,
+            mode,
+            continue_=continue_,
+            mcp_config_path=mcp_config_path,
+            mcp_servers=mcp_servers,
+        )
+    except Exception:
+        if created_config:
+            cleanup_mcp_config_file(created_config)
+        raise
     return argv, is_stream, False
 
 
-def translate_tool(name: str, tool_input) -> tuple[str, str]:
-    """把一个 tool_use 翻成（中文动作, 参数要点 ≤80 字）。"""
+def _lookup_mcp_server_name(server_key: str, db_path=None) -> str:
+    """按服务器键查服务器名字（查不到返回空串）。"""
+    key = str(server_key or "").strip()
+    if not key:
+        return ""
+    server_id = key[len("srv_"):] if key.startswith("srv_") else key
+    try:
+        conn = db.connect(db_path) if db_path else db.connect()
+        try:
+            server = db.get_mcp_server(conn, server_id)
+            if not server and not key.startswith("srv_"):
+                server = db.get_mcp_server_by_name(conn, key)
+            if server:
+                return str(server.get("name") or "")
+        finally:
+            conn.close()
+    except Exception:
+        return ""
+    return ""
+
+
+def translate_tool(name: str, tool_input, mcp_names: dict | None = None) -> tuple[str, str]:
+    """把一个 tool_use 翻成（中文动作, 参数要点 ≤80 字）。
+
+    T52：mcp__srv_xxx__read_file 这类 MCP 工具显示成「服务器名/工具名」；
+    没传服务器名映射时按服务器编号查库，查不到就保持原来的兜底显示。
+    """
     raw_name = str(name or "未知工具")
     action = TOOL_ACTIONS.get(raw_name, "调工具")
     data = tool_input if isinstance(tool_input, dict) else {}
+    mcp_parts = split_mcp_tool_name(raw_name)
+    if mcp_parts is not None:
+        server_key, tool_name = mcp_parts
+        server_name = ""
+        if isinstance(mcp_names, dict):
+            server_name = str(mcp_names.get(server_key) or "")
+        else:
+            server_name = _lookup_mcp_server_name(server_key)
+        if server_name and tool_name:
+            readable = f"{server_name}/{tool_name}"
+            detail = readable
+            for key in ("file_path", "path", "command", "pattern", "query", "url", "text", "description", "prompt"):
+                if data.get(key):
+                    detail = f"{readable} {data[key]}"
+                    break
+            else:
+                if data:
+                    try:
+                        detail = f"{readable} {json.dumps(data, ensure_ascii=False)}"
+                    except (TypeError, ValueError):
+                        detail = readable
+            return readable, _preview(detail, PARAM_LIMIT)
 
     if raw_name in ("Read", "Write", "Edit", "MultiEdit"):
         detail = data.get("file_path") or data.get("path") or ""
@@ -458,9 +710,10 @@ class StreamParser:
       on_step_update(step_id, status, summary)
     """
 
-    def __init__(self, on_step=None, on_step_update=None):
+    def __init__(self, on_step=None, on_step_update=None, mcp_names=None):
         self.on_step = on_step
         self.on_step_update = on_step_update
+        self.mcp_names = mcp_names if isinstance(mcp_names, dict) else None
         # tool_use_id -> step_id
         self.pending_tools: dict[str, int] = {}
         self.assistant_texts: list[str] = []
@@ -565,7 +818,7 @@ class StreamParser:
             elif btype == "tool_use":
                 name = str(block.get("name") or "")
                 tool_input = block.get("input")
-                action, detail = translate_tool(name, tool_input)
+                action, detail = translate_tool(name, tool_input, self.mcp_names)
                 if isinstance(tool_input, str):
                     input_text = tool_input
                 else:
@@ -1139,6 +1392,7 @@ def start_task(
 
 def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> None:
     """任务线程主体：建工作副本、起子进程、解析流、落库、回调。"""
+    mcp_config_path = ""
     try:
         conn = _open(db_path)
         try:
@@ -1429,12 +1683,17 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                 try:
                     if task_agent is not None:
                         argv, is_stream, is_custom_cli = build_agent_command(
-                            task_agent, launch_prompt, mode, continue_=continue_session
+                            task_agent,
+                            launch_prompt,
+                            mode,
+                            continue_=continue_session,
+                            db_path=db_path,
                         )
                     else:
                         argv, is_stream = build_command(
                             cli, launch_prompt, mode, continue_=continue_session
                         )
+                    mcp_config_path = mcp_config_path_from_argv(argv)
                 except Exception as exc:
                     status = "failed"
                     error = str(exc)
@@ -1445,7 +1704,18 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         if argv is not None or (run_allowed and remote_host is not None and remote_cmd):
             if is_stream:
                 on_step, on_step_update = _make_parser_callbacks(db_path, task_id)
-                parser = StreamParser(on_step=on_step, on_step_update=on_step_update)
+                parser_mcp_names: dict = {}
+                if task_agent is not None and not agents.is_direct_agent(task_agent):
+                    for server in load_agent_mcp_servers(task_agent, db_path):
+                        server_id = str(server.get("id") or "")
+                        server_name = str(server.get("name") or "")
+                        if server_id and server_name:
+                            parser_mcp_names[mcp_server_key(server_id)] = server_name
+                parser = StreamParser(
+                    on_step=on_step,
+                    on_step_update=on_step_update,
+                    mcp_names=parser_mcp_names,
+                )
 
             def on_line(line: str) -> None:
                 if parser is not None:
@@ -1462,9 +1732,12 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                         runner.terminate(proc)
 
                 try:
+                    task_env = _task_env(task, db_path)
+                    if mcp_config_path:
+                        task_env = _mcp_safe_task_env(task_env)
                     run_kwargs = dict(
                         cwd=actual_workdir,
-                        env=_task_env(task, db_path),
+                        env=task_env,
                         timeout=timeout_seconds,
                         on_line=on_line,
                         on_proc=on_proc,
@@ -1518,6 +1791,11 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
                     )
                 else:
                     _finish_task_step(db_path, remote_step, "error", error)
+
+            # T52：任务已经跑完（成功/失败/超时/异常），马上删除临时 MCP 配置文件
+            if mcp_config_path:
+                cleanup_mcp_config_file(mcp_config_path)
+                mcp_config_path = ""
 
             if res is None:
                 if parser is not None:
@@ -1710,6 +1988,9 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
             except Exception:
                 pass
     finally:
+        if mcp_config_path:
+            cleanup_mcp_config_file(mcp_config_path)
+            mcp_config_path = ""
         _unregister_handle(handle)
         _dispatch()
 
