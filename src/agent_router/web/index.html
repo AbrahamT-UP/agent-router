@@ -1326,6 +1326,19 @@
           <span>名字</span>
           <input id="agentEditName" type="text" autocomplete="off">
         </label>
+        <!-- T45 回复颜色：预设色块 + 自定义取色 + 恢复默认 -->
+        <div class="agent-field agent-field-wide agent-color-field">
+          <span>回复颜色</span>
+          <div class="agent-color-row" id="agentEditColorRow">
+            <div class="agent-color-swatches" id="agentEditColorSwatches" role="group" aria-label="预设回复颜色"></div>
+            <label class="agent-color-custom">
+              <span>自定义</span>
+              <input id="agentEditColor" type="color" aria-label="自定义回复颜色">
+            </label>
+            <button type="button" class="task-btn agent-color-reset" id="agentEditColorResetBtn">恢复默认</button>
+            <span class="agent-color-current" id="agentEditColorValue">当前：默认</span>
+          </div>
+        </div>
         <label class="agent-field">
           <span>供应商</span>
           <select id="agentEditProvider" aria-label="编辑的供应商"></select>

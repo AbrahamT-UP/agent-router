@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import colorsys
+import re
 import secrets
 import shlex
 import time
@@ -37,6 +39,16 @@ STATUS_TEXT = {
 
 # 检测单个 CLI 的超时（秒），避免某条命令卡住整个列表
 DETECT_TIMEOUT = 2.0
+
+# T45：智能体回复颜色
+COLOR_FORMAT_ERROR = "颜色格式不对，请输入像 #ff8a8a 这样的六位十六进制颜色"
+_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+# 相对亮度（WCAG）：太暗在深色底上看不清，太亮在浅色底上看不清
+COLOR_MIN_LUMINANCE = 0.12
+COLOR_MAX_LUMINANCE = 0.85
+# 亮色主题消息气泡底色（对应 style.css 里亮色的 --panel-2），按最严格的一块底色算对比度
+LIGHT_BG_RGB = (0xED, 0xF2, 0xEE)
+LIGHT_TEXT_MIN_CONTRAST = 4.5
 
 
 class AgentError(Exception):
@@ -192,6 +204,99 @@ def _as_str(data: dict, key: str, label: str, *, allow_empty: bool = True, max_l
     return value
 
 
+def _hex_to_rgb(value: str) -> tuple[int, int, int]:
+    return (
+        int(value[1:3], 16),
+        int(value[3:5], 16),
+        int(value[5:7], 16),
+    )
+
+
+def _rgb_to_hex(rgb: tuple[float, float, float]) -> str:
+    return "#%02x%02x%02x" % tuple(
+        max(0, min(255, int(round(channel * 255)))) for channel in rgb
+    )
+
+
+def _relative_luminance(rgb: tuple[int, int, int]) -> float:
+    """按 WCAG 公式算相对亮度，用来判断颜色是否太暗或太亮。"""
+    channels = []
+    for value in rgb:
+        c = value / 255.0
+        channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    r, g, b = channels
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast_ratio(lum_a: float, lum_b: float) -> float:
+    high, low = max(lum_a, lum_b), min(lum_a, lum_b)
+    return (high + 0.05) / (low + 0.05)
+
+
+def normalize_agent_color(raw) -> str:
+    """校验回复颜色：空值表示恢复默认色，否则必须是看得清的 #rrggbb。"""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise AgentError(COLOR_FORMAT_ERROR)
+    value = raw.strip()
+    if not value:
+        return ""
+    if not _COLOR_RE.match(value):
+        raise AgentError(COLOR_FORMAT_ERROR)
+    value = value.lower()
+    lightness = _relative_luminance(_hex_to_rgb(value))
+    if lightness < COLOR_MIN_LUMINANCE or lightness > COLOR_MAX_LUMINANCE:
+        raise AgentError(COLOR_FORMAT_ERROR)
+    return value
+
+
+def agent_color_light(color: str) -> str:
+    """亮色主题用的颜色：浅色底上对比度不够 4.5:1 时，保持色相压暗一档。"""
+    if not color:
+        return ""
+    bg_lum = _relative_luminance(LIGHT_BG_RGB)
+
+    def ratio_for(hex_value: str) -> float:
+        return _contrast_ratio(_relative_luminance(_hex_to_rgb(hex_value)), bg_lum)
+
+    if ratio_for(color) >= LIGHT_TEXT_MIN_CONTRAST:
+        return color
+    r, g, b = (channel / 255.0 for channel in _hex_to_rgb(color))
+    hue, lightness, saturation = colorsys.rgb_to_hls(r, g, b)
+    low, high = 0.0, lightness
+    best = 0.0
+    # 二分找能过对比度（留一点余量）的最亮值，尽量保留原色观感
+    for _ in range(24):
+        mid = (low + high) / 2
+        candidate = _rgb_to_hex(colorsys.hls_to_rgb(hue, mid, saturation))
+        if ratio_for(candidate) >= LIGHT_TEXT_MIN_CONTRAST + 0.1:
+            best = mid
+            low = mid
+        else:
+            high = mid
+    result = _rgb_to_hex(colorsys.hls_to_rgb(hue, best, saturation))
+    # 四舍五入偶尔会让对比度差一点，兜底再压暗一档
+    while ratio_for(result) < LIGHT_TEXT_MIN_CONTRAST and best > 0:
+        best = max(0.0, best - 0.005)
+        result = _rgb_to_hex(colorsys.hls_to_rgb(hue, best, saturation))
+    return result
+
+
+def _agent_color_pair(agent: dict) -> tuple[str, str]:
+    """读取智能体已存的颜色；老数据/异常值当作没设颜色。"""
+    raw = agent.get("color")
+    if not isinstance(raw, str):
+        return "", ""
+    try:
+        color = normalize_agent_color(raw)
+    except AgentError:
+        return "", ""
+    if not color:
+        return "", ""
+    return color, agent_color_light(color)
+
+
 def _normalize_cli(cfg: dict, raw: str, command: str) -> tuple[str, str]:
     cli = str(raw or "").strip().lower()
     if not cli:
@@ -247,6 +352,7 @@ def create_agent(cfg: dict, data: dict) -> dict:
     model = _as_str(data, "model", "模型名", max_len=200)
     base_url = _as_str(data, "base_url", "接口地址", max_len=1000)
     work_dir = _as_str(data, "work_dir", "工作目录", max_len=1000)
+    color = normalize_agent_color(data.get("color"))
     _ensure_provider_entry(cfg, provider_id)
 
     existing_ids = {str(a.get("id") or "") for a in _agent_list(cfg)}
@@ -262,6 +368,7 @@ def create_agent(cfg: dict, data: dict) -> dict:
         "model": model,
         "base_url": base_url,
         "work_dir": work_dir,
+        "color": color,
         "created_at": int(time.time()),
     }
     cfg.setdefault("agents", []).append(agent)
@@ -296,6 +403,9 @@ def update_agent(cfg: dict, agent_id: str, data: dict) -> dict:
         agent["base_url"] = _as_str(data, "base_url", "接口地址", max_len=1000)
     if "work_dir" in data:
         agent["work_dir"] = _as_str(data, "work_dir", "工作目录", max_len=1000)
+    if "color" in data:
+        # 传空字符串 = 恢复默认色；不传就不改
+        agent["color"] = normalize_agent_color(data.get("color"))
     if "api_key" in data:
         _set_key_from_data(agent["id"], data)
     cfgmod.save_config(cfg)
@@ -429,6 +539,7 @@ def agent_public(
     key = effective_agent_key(cfg, agent)
     has_key = bool(key)
     running_task_id = str(active.get(str(agent.get("id") or "")) or "")
+    color, color_light = _agent_color_pair(agent)
     if running_task_id:
         status = "running"
     elif not found:
@@ -447,6 +558,8 @@ def agent_public(
         "provider_id": provider_id,
         "provider_name": provider_name,
         "model": str(agent.get("model") or ""),
+        "color": color,
+        "color_light": color_light,
         "has_key": has_key,
         "key_masked": providers.mask_key(key),
         "status": status,

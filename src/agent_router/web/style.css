@@ -2851,3 +2851,48 @@ button:focus-visible{outline-offset:1px}
   .top-right{gap:6px}
   .top-git-btn{padding-left:9px;padding-right:9px}
 }
+
+/* T45 智能体回复颜色：编辑弹窗取色控件 + 对话/侧栏按智能体着色（亮色主题用后端压暗后的颜色） */
+.agent-color-field{gap:6px}
+.agent-color-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.agent-color-swatches{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.agent-color-swatch{
+  width:24px;height:24px;flex:0 0 auto;padding:0;border-radius:7px;
+  border:2px solid var(--line-strong);cursor:pointer;
+  box-shadow:inset 0 0 0 1px rgba(var(--shadow-rgb),.35);
+}
+.agent-color-swatch:hover{border-color:var(--line-hover)}
+.agent-color-swatch.is-selected{
+  border-color:var(--green);
+  box-shadow:0 0 0 2px var(--surface-0),0 0 0 4px var(--green);
+}
+.agent-color-custom{
+  display:inline-flex;align-items:center;gap:5px;font-size:10.5px;
+  color:var(--text-label);white-space:nowrap;
+}
+.agent-color-custom input[type="color"]{
+  width:36px;height:28px;padding:2px;border:1px solid var(--line-input);
+  border-radius:7px;background:var(--surface-0);cursor:pointer;
+}
+.agent-color-reset{height:28px;padding:0 9px;font-size:10.5px}
+.agent-color-current{
+  font-family:var(--mono);font-size:10px;color:var(--text-muted);
+  overflow-wrap:anywhere;
+}
+.lane-chip.has-agent-color{color:var(--agent-reply-color);border-color:currentColor}
+.agent-side-item.has-agent-color .agent-side-name{color:var(--agent-reply-color)}
+.group-member.has-agent-color .group-member-name{color:var(--agent-reply-color)}
+.msg.agent.has-agent-color .msg-body,
+.msg.agent.has-agent-color .msg-text{color:var(--agent-reply-color)}
+.msg.agent.has-agent-color .who{color:var(--agent-reply-color)}
+:root[data-theme="light"] .lane-chip.has-agent-color{color:var(--agent-reply-color-light,var(--agent-reply-color))}
+:root[data-theme="light"] .agent-side-item.has-agent-color .agent-side-name{color:var(--agent-reply-color-light,var(--agent-reply-color))}
+:root[data-theme="light"] .group-member.has-agent-color .group-member-name{color:var(--agent-reply-color-light,var(--agent-reply-color))}
+:root[data-theme="light"] .msg.agent.has-agent-color .msg-body,
+:root[data-theme="light"] .msg.agent.has-agent-color .msg-text,
+:root[data-theme="light"] .msg.agent.has-agent-color .who{color:var(--agent-reply-color-light,var(--agent-reply-color))}
+@media (max-width:759px){
+  .agent-color-swatch{width:28px;height:28px}
+  .agent-color-custom input[type="color"]{width:42px;height:34px}
+  .agent-color-reset{height:34px;padding:0 12px;font-size:11.5px}
+}

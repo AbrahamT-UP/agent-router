@@ -280,6 +280,10 @@
   var agentEditCloseBtn = document.getElementById("agentEditCloseBtn");
   var agentEditSub = document.getElementById("agentEditSub");
   var agentEditName = document.getElementById("agentEditName");
+  var agentEditColorSwatches = document.getElementById("agentEditColorSwatches");
+  var agentEditColor = document.getElementById("agentEditColor");
+  var agentEditColorResetBtn = document.getElementById("agentEditColorResetBtn");
+  var agentEditColorValue = document.getElementById("agentEditColorValue");
   var agentEditProvider = document.getElementById("agentEditProvider");
   var agentEditModel = document.getElementById("agentEditModel");
   var agentEditKey = document.getElementById("agentEditKey");
@@ -619,6 +623,7 @@
       defaultId: "",
       candidates: [],
       editingId: "",
+      editColor: "",
       lastAt: 0,
       busy: false,
       loaded: false
@@ -1014,6 +1019,48 @@
     { bg: "rgba(120,200,220,.17)", fg: "#a6dfea", border: "rgba(120,200,220,.4)" }
   ];
 
+  // T45：回复颜色预设色块（红 / 橙 / 黄 / 绿 / 青 / 蓝 / 紫 / 粉）
+  var AGENT_REPLY_COLOR_PRESETS = [
+    "#ff8a8a",
+    "#ffb86b",
+    "#ffd23f",
+    "#7ff0ab",
+    "#67e8f9",
+    "#8fb7e8",
+    "#c4a7ff",
+    "#ff9ecd"
+  ];
+
+  // T45：把智能体的回复颜色写到元素 CSS 变量上（亮色主题由 CSS 换成压暗后的 --agent-reply-color-light）
+  function applyAgentReplyColor(el, color, colorLight) {
+    if (!el) {
+      return;
+    }
+    if (color) {
+      el.classList.add("has-agent-color");
+      el.style.setProperty("--agent-reply-color", color);
+      el.style.setProperty("--agent-reply-color-light", colorLight || color);
+    } else {
+      el.classList.remove("has-agent-color");
+      el.style.removeProperty("--agent-reply-color");
+      el.style.removeProperty("--agent-reply-color-light");
+    }
+  }
+
+  function agentReplyColorsFor(agentId, agentName) {
+    var agent = agentId ? findAgent(String(agentId)) : null;
+    if (!agent && agentName) {
+      var foundId = findAgentIdByName(agentName);
+      if (foundId) {
+        agent = findAgent(foundId);
+      }
+    }
+    if (!agent || !agent.color) {
+      return null;
+    }
+    return { color: agent.color, light: agent.color_light || agent.color };
+  }
+
   function agentColorFor(key) {
     var text = String(key || "");
     var hash = 0;
@@ -1197,6 +1244,7 @@
       pill.dataset.agentId = mid;
       if (agent) {
         pill.title = agent.model ? ("模型：" + agent.model) : "";
+        applyAgentReplyColor(pill, agent.color || "", agent.color_light || agent.color || "");
       }
       pill.appendChild(makeEl("span", "group-member-dot " + info.cls));
       pill.appendChild(makeEl("span", "group-member-name", name));
@@ -1377,6 +1425,12 @@
       item.dataset.taskId = work.taskId;
       var color = agentColorFor(work.agentId || name);
       item.style.setProperty("--agent-accent", color.border);
+      var runningColors = agentReplyColorsFor(work.agentId || "", name);
+      applyAgentReplyColor(
+        item,
+        runningColors ? runningColors.color : "",
+        runningColors ? runningColors.light : ""
+      );
       var meta = makeEl("div", "msg-meta");
       meta.appendChild(makeAgentAvatar(work.agentId, name));
       meta.appendChild(makeEl("span", "who", name));
@@ -1699,6 +1753,16 @@
             agentName = work.agentName;
           }
         }
+      }
+
+      // T45：按这条消息所属智能体给正文和名字行着色（群聊里各智能体互不影响）
+      if (roleClass === "agent" && !isCoord) {
+        var replyColors = agentReplyColorsFor(agentId, agentName);
+        applyAgentReplyColor(
+          item,
+          replyColors ? replyColors.color : "",
+          replyColors ? replyColors.light : ""
+        );
       }
 
       var meta = makeEl("div", "msg-meta");
@@ -3444,6 +3508,7 @@
       chatAgentChip.hidden = false;
       chatAgentChip.textContent = "群聊 · " + count + " 人";
       chatAgentChip.title = "群聊里写 @名字 单独派活，不 @ 全员都要回";
+      applyAgentReplyColor(chatAgentChip, "", "");
       return;
     }
     var aid = session ? agentForSession(session.id) : "";
@@ -3452,6 +3517,7 @@
       chatAgentChip.hidden = true;
       chatAgentChip.textContent = "";
       chatAgentChip.removeAttribute("title");
+      applyAgentReplyColor(chatAgentChip, "", "");
       return;
     }
     chatAgentChip.hidden = false;
@@ -3464,6 +3530,7 @@
       meta.push(agent.model);
     }
     chatAgentChip.title = meta.join(" · ");
+    applyAgentReplyColor(chatAgentChip, agent.color || "", agent.color_light || agent.color || "");
   }
 
   function providerOptions() {
@@ -3618,6 +3685,7 @@
     var statusClass = st === "running" ? "is-running" : (st === "idle" ? "is-idle" : "is-missing");
     var text = agentStatusDisplay(item);
     row._name.textContent = item.name || "未命名智能体";
+    applyAgentReplyColor(row, item.color || "", item.color_light || item.color || "");
     row._badge.hidden = !(item.id && item.id === state.agents.defaultId);
     var subParts = [];
     if (item.provider_name || item.provider_id) {
@@ -4075,6 +4143,66 @@
     });
   }
 
+  // T45：回复颜色选择器（预设色块 + 自定义取色 + 恢复默认）
+  function renderEditColorPicker() {
+    var current = String(state.agents.editColor || "").toLowerCase();
+    if (agentEditColorSwatches) {
+      var buttons = agentEditColorSwatches.querySelectorAll(".agent-color-swatch");
+      for (var i = 0; i < buttons.length; i += 1) {
+        var swatchColor = String(buttons[i].dataset.color || "").toLowerCase();
+        var selected = !!current && swatchColor === current;
+        buttons[i].classList.toggle("is-selected", selected);
+        buttons[i].setAttribute("aria-pressed", selected ? "true" : "false");
+      }
+    }
+    if (agentEditColor) {
+      agentEditColor.value = current || AGENT_REPLY_COLOR_PRESETS[0];
+    }
+    if (agentEditColorValue) {
+      agentEditColorValue.textContent = current ? ("当前：" + current) : "当前：默认";
+    }
+  }
+
+  function setEditColor(value) {
+    var next = String(value || "").trim().toLowerCase();
+    state.agents.editColor = next;
+    renderEditColorPicker();
+  }
+
+  function initAgentColorPicker() {
+    if (!agentEditColorSwatches) {
+      return;
+    }
+    agentEditColorSwatches.textContent = "";
+    AGENT_REPLY_COLOR_PRESETS.forEach(function (color) {
+      var btn = makeEl("button", "agent-color-swatch");
+      btn.type = "button";
+      btn.dataset.color = color;
+      btn.style.backgroundColor = color;
+      btn.title = color;
+      btn.setAttribute("aria-label", "使用颜色 " + color);
+      btn.setAttribute("aria-pressed", "false");
+      btn.addEventListener("click", function () {
+        setEditColor(color);
+      });
+      agentEditColorSwatches.appendChild(btn);
+    });
+    if (agentEditColor) {
+      agentEditColor.addEventListener("input", function () {
+        setEditColor(agentEditColor.value);
+      });
+      agentEditColor.addEventListener("change", function () {
+        setEditColor(agentEditColor.value);
+      });
+    }
+    if (agentEditColorResetBtn) {
+      agentEditColorResetBtn.addEventListener("click", function () {
+        setEditColor("");
+      });
+    }
+    renderEditColorPicker();
+  }
+
   function openEditDialog(agentId) {
     var item = findAgent(agentId);
     if (!item || !agentEditOverlay) {
@@ -4084,6 +4212,8 @@
     agentEditOverlay.hidden = false;
     agentEditSub.textContent = item.cli_name ? ("类型：" + item.cli_name) : "";
     agentEditName.value = item.name || "";
+    state.agents.editColor = String(item.color || "").toLowerCase();
+    renderEditColorPicker();
     agentEditModel.value = item.model || "";
     agentEditKey.value = "";
     agentEditKeyMasked.textContent = "当前 Key：" + (
@@ -4111,6 +4241,7 @@
     }
     agentEditOverlay.hidden = true;
     state.agents.editingId = "";
+    state.agents.editColor = "";
     if (agentEditKey) {
       agentEditKey.value = "";
     }
@@ -4145,7 +4276,9 @@
     var payload = {
       name: agentEditName.value.trim(),
       provider_id: agentEditProvider.value,
-      model: agentEditModel.value.trim()
+      model: agentEditModel.value.trim(),
+      // 空字符串 = 恢复默认色，保存时随其它字段一起提交
+      color: state.agents.editColor || ""
     };
     var keyVal = agentEditKey.value.trim();
     if (keyVal) {
@@ -13862,6 +13995,7 @@
 
   function boot() {
     initTheme();
+    initAgentColorPicker();
     loadDesktopPrefs();
     loadSessionAgents();
     renderAll();
