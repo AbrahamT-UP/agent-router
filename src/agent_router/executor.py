@@ -791,9 +791,20 @@ def _task_env(task=None, db_path=None) -> dict | None:
         return env
 
 
-def _direct_chat_messages(db_path, task: dict, task_meta: dict, prompt_text: str) -> list[dict]:
-    """直连模型对话上下文：带上会话里本次消息之前的最近若干条，再拼本次用户消息。"""
+def _direct_chat_messages(
+    db_path,
+    task: dict,
+    task_meta: dict,
+    prompt_text: str,
+    protocol: str = "openai",
+) -> list[dict]:
+    """直连模型对话上下文：带上会话里本次消息之前的最近若干条，再拼本次用户消息。
+
+    Anthropic 协议时额外保留 system 历史消息（之后由 direct_model 抽到顶层 system 字段），
+    历史 assistant 只保留纯文字，不做 tool_use 转换（老回复本来就是文字）。
+    """
     messages: list[dict] = []
+    is_anthropic = str(protocol or "").strip().lower() == "anthropic"
     session_id = str(task.get("session_id") or "")
     current_mid = str(task_meta.get("from_message") or "")
     if session_id:
@@ -813,10 +824,15 @@ def _direct_chat_messages(db_path, task: dict, task_meta: dict, prompt_text: str
             for row in prior:
                 role = str(row.get("role") or "")
                 content = str(row.get("content") or "").strip()
-                if role not in ("user", "assistant") or not content:
+                allowed = ("user", "assistant") + (("system",) if is_anthropic else ())
+                if role not in allowed or not content:
                     continue
                 meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
                 if meta.get("placeholder") is True or meta.get("pending") is True:
+                    continue
+                if is_anthropic and role == "system":
+                    # 顶层 system 只需要文字
+                    messages.append({"role": "system", "content": content})
                     continue
                 messages.append({"role": role, "content": content})
         except Exception:
@@ -861,8 +877,8 @@ def _run_direct_model_task(
         out["answer"] = msg
         out["duration_ms"] = int((time.monotonic() - started) * 1000)
         return out
-    if kind != "openai":
-        msg = "直连模型只支持 OpenAI 兼容的供应商（当前供应商不是 OpenAI 兼容接口）"
+    if kind not in direct_model.SUPPORTED_PROTOCOLS:
+        msg = f"直连模型只支持 OpenAI 兼容或 Anthropic 协议的供应商（当前协议：{kind or '未知'}）"
         out["error"] = msg
         out["answer"] = msg
         out["duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -903,7 +919,7 @@ def _run_direct_model_task(
             servers = []
 
     task_meta = task.get("meta") if isinstance(task.get("meta"), dict) else {}
-    messages = _direct_chat_messages(db_path, task, task_meta, prompt_text)
+    messages = _direct_chat_messages(db_path, task, task_meta, prompt_text, kind)
 
     result = direct_model.run_tool_loop(
         base_url,
@@ -911,6 +927,7 @@ def _run_direct_model_task(
         model,
         messages,
         servers,
+        protocol=kind,
     )
     out["tool_calls"] = result.get("tool_calls") or []
     out["tokens_in"] = int(result.get("tokens_in") or 0)

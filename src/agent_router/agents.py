@@ -28,9 +28,9 @@ from . import wizard
 DEFAULT_AGENT_NAME = "默认智能体"
 CUSTOM_CLI_ID = "custom"
 CUSTOM_CLI_NAME = "自定义命令"
-# T48：直连模型的智能体（不经过命令行，直接调 OpenAI 兼容模型接口；含本机 Ollama）
+# T48/T49：直连模型的智能体（不经过命令行，直接调 OpenAI 兼容或 Anthropic 协议接口）
 DIRECT_CLI_ID = "direct"
-DIRECT_CLI_NAME = "直连模型（OpenAI 兼容）"
+DIRECT_CLI_NAME = "直连模型（OpenAI / Anthropic）"
 _DIRECT_CLI_ALIASES = {
     "direct",
     "api",

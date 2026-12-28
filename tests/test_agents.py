@@ -438,6 +438,48 @@ class AgentsApiTest(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertIn("智能体不存在", data.get("error", ""))
 
+    def test_agent_test_supports_anthropic_provider(self):
+        # T49：DeepSeek 预设 kind=anthropic，/api/agents/<id>/test 要按 Anthropic 协议打桩
+        key = "sk-agent-deepseek-12345678"
+        status, data, raw = self._request(
+            "POST",
+            "/api/agents",
+            {"name": "DeepSeek 智能体", "cli": "claude", "provider_id": "deepseek", "api_key": key},
+        )
+        self.assertEqual(status, 200, raw)
+        agent_id = data["agent"]["id"]
+
+        calls = []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append((req, timeout))
+            body = json.dumps(
+                {
+                    "id": "msg_test",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "pong"}],
+                    "stop_reason": "end_turn",
+                }
+            ).encode("utf-8")
+            return _FakeResponse(200, body)
+
+        with mock.patch.object(wizard.urllib.request, "urlopen", side_effect=fake_urlopen):
+            status, data, raw = self._request("POST", f"/api/agents/{agent_id}/test", {})
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(data.get("ok"), data)
+        self.assertIn("通了", data.get("message", ""))
+        self.assertEqual(len(calls), 1)
+        req, _timeout = calls[0]
+        self.assertEqual(req.full_url, "https://api.deepseek.com/anthropic/v1/messages")
+        self.assertEqual(req.method, "POST")
+        self.assertEqual(req.get_header("X-api-key"), key)
+        self.assertEqual(req.get_header("Anthropic-version"), "2023-06-01")
+        payload = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(payload["model"], "deepseek-v4-flash")
+        self.assertEqual(payload["max_tokens"], 1)
+        self.assertNotIn(key, raw.decode("utf-8"))
+
     # ---- 状态跟着任务变 ----
 
     def test_status_reflects_tasks_and_cli_key(self):
