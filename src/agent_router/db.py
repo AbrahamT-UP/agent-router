@@ -421,6 +421,30 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        16,
+        """
+        -- T51 插件库：已安装插件、用户添加的插件源；MCP 服务器记下来源插件
+        CREATE TABLE IF NOT EXISTS plugins (
+            id             TEXT PRIMARY KEY,
+            name           TEXT NOT NULL,
+            version        TEXT NOT NULL,
+            type           TEXT NOT NULL,
+            description    TEXT NOT NULL DEFAULT '',
+            source         TEXT NOT NULL DEFAULT '',
+            manifest       TEXT NOT NULL DEFAULT '{}',
+            enabled        INTEGER NOT NULL DEFAULT 1,
+            mcp_server_id  TEXT NOT NULL DEFAULT '',
+            installed_at   INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS plugin_sources (
+            id          TEXT PRIMARY KEY,
+            url         TEXT NOT NULL UNIQUE,
+            created_at  INTEGER NOT NULL
+        );
+        ALTER TABLE mcp_servers ADD COLUMN plugin_id TEXT NOT NULL DEFAULT '';
+        """,
+    ),
 ]
 
 # T15：压缩原文限制
@@ -1861,6 +1885,7 @@ def _mcp_server_public(row) -> dict:
     d["args"] = _parse_mcp_json(d.get("args"), [])
     d["env"] = _parse_mcp_json(d.get("env"), {})
     d["created_at"] = int(d.get("created_at") or 0)
+    d["plugin_id"] = str(d.get("plugin_id") or "")
     return d
 
 
@@ -1874,6 +1899,7 @@ def create_mcp_server(
     url: str = "",
     enabled: bool = True,
     server_id: str = "",
+    plugin_id: str = "",
 ) -> str:
     """新建一条 MCP 服务器记录，返回 id。名字重复抛 ValueError（中文）。"""
     clean_name = str(name or "").strip()
@@ -1889,8 +1915,8 @@ def create_mcp_server(
     env_dict = env if isinstance(env, dict) else {}
     with conn:
         conn.execute(
-            "INSERT INTO mcp_servers(id, name, transport, command, args, env, url, enabled, created_at)"
-            " VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO mcp_servers(id, name, transport, command, args, env, url, enabled, created_at, plugin_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
                 sid,
                 clean_name,
@@ -1901,6 +1927,7 @@ def create_mcp_server(
                 str(url or ""),
                 1 if enabled else 0,
                 now_ms(),
+                str(plugin_id or ""),
             ),
         )
     return sid
@@ -1908,7 +1935,7 @@ def create_mcp_server(
 
 def get_mcp_server(conn: sqlite3.Connection, server_id: str) -> dict | None:
     row = conn.execute(
-        "SELECT id, name, transport, command, args, env, url, enabled, created_at"
+        "SELECT id, name, transport, command, args, env, url, enabled, created_at, plugin_id"
         " FROM mcp_servers WHERE id=?",
         (str(server_id or ""),),
     ).fetchone()
@@ -1917,7 +1944,7 @@ def get_mcp_server(conn: sqlite3.Connection, server_id: str) -> dict | None:
 
 def get_mcp_server_by_name(conn: sqlite3.Connection, name: str) -> dict | None:
     row = conn.execute(
-        "SELECT id, name, transport, command, args, env, url, enabled, created_at"
+        "SELECT id, name, transport, command, args, env, url, enabled, created_at, plugin_id"
         " FROM mcp_servers WHERE name=?",
         (str(name or ""),),
     ).fetchone()
@@ -1926,7 +1953,7 @@ def get_mcp_server_by_name(conn: sqlite3.Connection, name: str) -> dict | None:
 
 def list_mcp_servers(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute(
-        "SELECT id, name, transport, command, args, env, url, enabled, created_at"
+        "SELECT id, name, transport, command, args, env, url, enabled, created_at, plugin_id"
         " FROM mcp_servers ORDER BY created_at, rowid"
     ).fetchall()
     return [_mcp_server_public(r) for r in rows]
@@ -1983,5 +2010,137 @@ def delete_mcp_server(conn: sqlite3.Connection, server_id: str) -> bool:
     with conn:
         cur = conn.execute(
             "DELETE FROM mcp_servers WHERE id=?", (str(server_id),)
+        )
+    return cur.rowcount > 0
+
+
+# ---------- T51 插件库 ----------
+
+def _plugin_public(row) -> dict:
+    """把 plugins 行整理成接口格式：enabled 转布尔，manifest 解析成字典。"""
+    d = dict(row)
+    d["enabled"] = bool(d.get("enabled"))
+    d["installed_at"] = int(d.get("installed_at") or 0)
+    manifest = _parse_mcp_json(d.get("manifest"), {})
+    d["manifest"] = manifest if isinstance(manifest, dict) else {}
+    return d
+
+
+def create_plugin(
+    conn: sqlite3.Connection,
+    plugin_id: str,
+    name: str,
+    version: str,
+    plugin_type: str,
+    description: str,
+    source: str,
+    manifest: dict,
+    enabled: bool = True,
+    mcp_server_id: str = "",
+) -> str:
+    """写入一条已安装插件记录。id 重复抛 ValueError（中文）。"""
+    pid = str(plugin_id or "").strip()
+    if not pid:
+        raise ValueError("插件 id 不能为空")
+    existing = conn.execute("SELECT id FROM plugins WHERE id=?", (pid,)).fetchone()
+    if existing is not None:
+        raise ValueError(f"插件已经安装：{pid}")
+    with conn:
+        conn.execute(
+            "INSERT INTO plugins(id, name, version, type, description, source, manifest, enabled, mcp_server_id, installed_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                pid,
+                str(name or pid),
+                str(version or ""),
+                str(plugin_type or ""),
+                str(description or ""),
+                str(source or ""),
+                json.dumps(manifest if isinstance(manifest, dict) else {}, ensure_ascii=False),
+                1 if enabled else 0,
+                str(mcp_server_id or ""),
+                now_ms(),
+            ),
+        )
+    return pid
+
+
+def get_plugin(conn: sqlite3.Connection, plugin_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT id, name, version, type, description, source, manifest, enabled, mcp_server_id, installed_at"
+        " FROM plugins WHERE id=?",
+        (str(plugin_id or ""),),
+    ).fetchone()
+    return _plugin_public(row) if row else None
+
+
+def list_plugins(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, name, version, type, description, source, manifest, enabled, mcp_server_id, installed_at"
+        " FROM plugins ORDER BY installed_at, rowid"
+    ).fetchall()
+    return [_plugin_public(r) for r in rows]
+
+
+def update_plugin_enabled(conn: sqlite3.Connection, plugin_id: str, enabled: bool) -> bool:
+    with conn:
+        cur = conn.execute(
+            "UPDATE plugins SET enabled=? WHERE id=?",
+            (1 if enabled else 0, str(plugin_id or "")),
+        )
+    return cur.rowcount > 0
+
+
+def delete_plugin(conn: sqlite3.Connection, plugin_id: str) -> bool:
+    with conn:
+        cur = conn.execute(
+            "DELETE FROM plugins WHERE id=?", (str(plugin_id or ""),)
+        )
+    return cur.rowcount > 0
+
+
+def create_plugin_source(conn: sqlite3.Connection, url: str, source_id: str = "") -> str:
+    """添加插件源，返回 id；地址重复抛 ValueError（中文）。"""
+    clean = str(url or "").strip()
+    if not clean:
+        raise ValueError("插件源地址不能为空")
+    existing = conn.execute(
+        "SELECT id FROM plugin_sources WHERE url=?", (clean,)
+    ).fetchone()
+    if existing is not None:
+        raise ValueError("这个插件源已经添加过了")
+    sid = str(source_id or "").strip() or new_id("psrc_")
+    with conn:
+        conn.execute(
+            "INSERT INTO plugin_sources(id, url, created_at) VALUES(?,?,?)",
+            (sid, clean, now_ms()),
+        )
+    return sid
+
+
+def list_plugin_sources(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, url, created_at FROM plugin_sources ORDER BY created_at, rowid"
+    ).fetchall()
+    return [
+        {"id": str(r["id"]), "url": str(r["url"]), "created_at": int(r["created_at"] or 0)}
+        for r in rows
+    ]
+
+
+def get_plugin_source(conn: sqlite3.Connection, source_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT id, url, created_at FROM plugin_sources WHERE id=?",
+        (str(source_id or ""),),
+    ).fetchone()
+    if not row:
+        return None
+    return {"id": str(row["id"]), "url": str(row["url"]), "created_at": int(row["created_at"] or 0)}
+
+
+def delete_plugin_source(conn: sqlite3.Connection, source_id: str) -> bool:
+    with conn:
+        cur = conn.execute(
+            "DELETE FROM plugin_sources WHERE id=?", (str(source_id or ""),)
         )
     return cur.rowcount > 0

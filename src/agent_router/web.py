@@ -153,6 +153,17 @@ T48 MCP 服务器接口：
   PATCH  /api/mcp/servers/<id>               修改 MCP 服务器（局部更新）
   DELETE /api/mcp/servers/<id>               删除 MCP 服务器
   POST   /api/mcp/servers/<id>/test          试连并返回工具清单（name + description）
+
+T51 插件库接口：
+  GET    /api/plugins                        已安装插件列表（含启用状态；默认为空）
+  POST   /api/plugins/inspect                只读取并校验插件清单，供安装确认框展示
+  POST   /api/plugins/install                安装插件（source 为 URL / 本地路径 / 插件源里的 id）
+  POST   /api/plugins/<id>/enable            启用插件
+  POST   /api/plugins/<id>/disable           停用插件
+  DELETE /api/plugins/<id>                   卸载插件（MCP 类连带删掉它加的 MCP 服务器）
+  GET    /api/plugin-sources                 插件源列表与拉取到的插件清单
+  POST   /api/plugin-sources                 添加插件源（{"url": "..."}）
+  DELETE /api/plugin-sources                 删除插件源（?id= 或 {"id": "..."}）
 """
 
 from __future__ import annotations
@@ -184,7 +195,7 @@ from . import codemap
 from . import compress
 from . import config as cfgmod
 from . import convert as convert_mod
-from . import coordinator, db, direct_model, engines, executor, files as files_mod, git_hosts, groupchat, mcp_client, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, speech, understand, updates, voice, wizard
+from . import coordinator, db, direct_model, engines, executor, files as files_mod, git_hosts, groupchat, mcp_client, mobile, notifications, pdfedit, plugins, remote_hosts, review, safety, shortcuts, speech, understand, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -221,6 +232,9 @@ _AGENT_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})$")
 _AGENT_TEST_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})/test$")
 _MCP_SERVER_PATH_RE = re.compile(r"^/api/mcp/servers/([A-Za-z0-9_-]{1,64})$")
 _MCP_TEST_PATH_RE = re.compile(r"^/api/mcp/servers/([A-Za-z0-9_-]{1,64})/test$")
+_PLUGIN_PATH_RE = re.compile(r"^/api/plugins/([A-Za-z0-9][A-Za-z0-9._-]{0,63})$")
+_PLUGIN_ACTION_PATH_RE = re.compile(r"^/api/plugins/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/(enable|disable)$")
+_PLUGIN_SOURCE_PATH_RE = re.compile(r"^/api/plugin-sources/([A-Za-z0-9_-]{1,64})$")
 _UNDERSTAND_ID_PATH_RE = re.compile(r"^/api/understand/([A-Za-z0-9_-]{1,64})$")
 
 # T28 转换任务限制
@@ -1379,6 +1393,14 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._mcp_list_servers()
             return
 
+        # ---------- T51 插件库 ----------
+        if path == "/api/plugins":
+            self._plugins_list()
+            return
+        if path == "/api/plugin-sources":
+            self._plugin_sources_get()
+            return
+
         # ---------- T30 多智能体 ----------
         if path == "/api/agents":
             self._agents_list_get()
@@ -1406,6 +1428,32 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         # ---------- T23「看懂它」：同步静态分析 ----------
         if method == "POST" and path == "/api/understand/run":
             self._understand_run()
+            return
+
+        # ---------- T51 插件库 ----------
+        if method == "POST" and path == "/api/plugins/install":
+            self._plugins_install()
+            return
+        if method == "POST" and path == "/api/plugins/inspect":
+            self._plugins_inspect()
+            return
+        m = _PLUGIN_ACTION_PATH_RE.match(path)
+        if m and method == "POST":
+            self._plugins_set_enabled(m.group(1), m.group(2) == "enable")
+            return
+        m = _PLUGIN_PATH_RE.match(path)
+        if m and method == "DELETE":
+            self._plugins_delete(m.group(1))
+            return
+        if method == "POST" and path == "/api/plugin-sources":
+            self._plugin_sources_add()
+            return
+        if method == "DELETE" and path == "/api/plugin-sources":
+            self._plugin_sources_delete()
+            return
+        m = _PLUGIN_SOURCE_PATH_RE.match(path)
+        if m and method == "DELETE":
+            self._plugin_sources_delete(m.group(1))
             return
 
         # ---------- T48 MCP 服务器 ----------
@@ -6862,6 +6910,173 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         result = mcp_client.test_server(server)
         result["server_id"] = server_id
         self._send_json(result)
+
+    # ---------- T51 插件库 ----------
+
+    def _plugins_dir(self) -> Path:
+        configured = getattr(self.server, "plugins_dir", None)
+        return Path(configured) if configured else (cfgmod.app_dir() / "plugins")
+
+    def _plugin_source_from_body(self, data: dict) -> str:
+        raw = data.get("source")
+        if not isinstance(raw, str) or not raw.strip():
+            raise plugins.PluginError("请填写插件地址、本地路径或插件源里的插件 id")
+        return raw.strip()
+
+    def _plugins_list(self) -> None:
+        conn = self._connect()
+        try:
+            items = plugins.list_plugins(conn)
+        except Exception as exc:
+            self._api_error(500, f"读取插件列表失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "plugins": items, "items": items})
+
+    def _plugins_inspect(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        try:
+            source = self._plugin_source_from_body(data)
+        except plugins.PluginError as exc:
+            self._api_error(exc.status, exc.message)
+            return
+        conn = self._connect()
+        try:
+            preview = plugins.inspect_source(conn, source)
+        except plugins.PluginError as exc:
+            self._api_error(exc.status, exc.message)
+            return
+        except Exception as exc:
+            self._api_error(500, f"检查插件失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "plugin": preview, "item": preview})
+
+    def _plugins_install(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        try:
+            source = self._plugin_source_from_body(data)
+        except plugins.PluginError as exc:
+            self._api_error(exc.status, exc.message)
+            return
+        conn = self._connect()
+        try:
+            item = plugins.install_plugin(conn, source, self._plugins_dir())
+        except plugins.PluginError as exc:
+            self._api_error(exc.status, exc.message)
+            return
+        except Exception as exc:
+            self._api_error(500, f"安装插件失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        self._send_json({"ok": True, "plugin": item, "item": item}, status=201)
+
+    def _plugins_set_enabled(self, plugin_id: str, enabled: bool) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        conn = self._connect()
+        try:
+            item = plugins.set_plugin_enabled(conn, plugin_id, enabled)
+        except Exception as exc:
+            self._api_error(500, f"切换插件状态失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        if item is None:
+            self._api_error(404, "插件不存在")
+            return
+        self._send_json({"ok": True, "plugin": item, "item": item})
+
+    def _plugins_delete(self, plugin_id: str) -> None:
+        conn = self._connect()
+        try:
+            deleted = plugins.uninstall_plugin(conn, plugin_id, self._plugins_dir())
+        except Exception as exc:
+            self._api_error(500, f"卸载插件失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        if not deleted:
+            self._api_error(404, "插件不存在")
+            return
+        self._send_json({"ok": True, "deleted_id": plugin_id})
+
+    def _plugin_sources_get(self) -> None:
+        conn = self._connect()
+        try:
+            catalog = plugins.source_catalog(conn)
+        except Exception as exc:
+            self._api_error(500, f"读取插件源失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        self._send_json(
+            {
+                "ok": True,
+                "sources": catalog["sources"],
+                "items": catalog["items"],
+                "plugins": catalog["items"],
+            }
+        )
+
+    def _plugin_sources_add(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        raw_url = data.get("url")
+        if not isinstance(raw_url, str):
+            self._api_error(400, "请填写插件源地址（一个 JSON 索引 URL）")
+            return
+        conn = self._connect()
+        try:
+            item = plugins.add_source(conn, raw_url)
+        except plugins.PluginError as exc:
+            self._api_error(exc.status, exc.message)
+            return
+        except Exception as exc:
+            self._api_error(500, f"添加插件源失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        self._send_json(
+            {"ok": True, "source": item, "item": item, "id": item.get("id", "")},
+            status=201,
+        )
+
+    def _plugin_sources_delete(self, source_id: str = "") -> None:
+        sid = str(source_id or "").strip()
+        if not sid:
+            query = parse_qs(urlsplit(self.path).query)
+            sid = ((query.get("id") or [""])[0] or "").strip()
+        if not sid:
+            data = self._read_json(self._json_body_limit(), allow_empty=True)
+            if data is None:
+                return
+            raw = data.get("id")
+            sid = raw.strip() if isinstance(raw, str) else ""
+        if not sid:
+            self._api_error(400, "缺少插件源 id")
+            return
+        conn = self._connect()
+        try:
+            deleted = plugins.delete_source(conn, sid)
+        except Exception as exc:
+            self._api_error(500, f"删除插件源失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        if not deleted:
+            self._api_error(404, "插件源不存在")
+            return
+        self._send_json({"ok": True, "deleted_id": sid})
 
     # ---------- T30 多智能体 ----------
 

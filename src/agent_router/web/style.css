@@ -3041,3 +3041,105 @@ button:focus-visible{outline-offset:1px}
   .mcp-tool-summary{font-size:11px}
   .agent-mcp-list{max-height:180px}
 }
+
+/* ==========================================================================
+   T51 插件库：安装、已装插件卡片、插件源与安装确认框
+   ========================================================================== */
+.panel.plugins-panel{display:none}
+.workspace[data-view="plugins"]{grid-template-columns:minmax(0,1fr)}
+.workspace[data-view="plugins"] .panel:not(.plugins-panel){display:none}
+.workspace[data-view="plugins"] .plugins-panel{display:flex}
+.plugins-panel{flex:1;min-height:0;flex-direction:column;overflow:hidden}
+.plugins-scroll{
+  flex:1;min-height:0;overflow:auto;padding:12px 14px 24px;
+  display:flex;flex-direction:column;gap:12px;min-width:0;
+}
+.plugins-card{
+  display:flex;flex-direction:column;gap:9px;min-width:0;
+  border:1px solid var(--line);border-radius:10px;background:var(--surface-card);
+  padding:11px 12px;overflow-wrap:anywhere;
+}
+.plugins-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.plugins-count{
+  margin-left:auto;font-size:10px;padding:1px 7px;border-radius:99px;
+  border:1px solid var(--line-strong);color:var(--text-faint);background:var(--surface-raised);
+}
+.plugins-install-row{display:flex;gap:7px;align-items:center;flex-wrap:wrap;min-width:0}
+.plugins-install-row input,
+.plugins-source-search-row input{
+  flex:1;min-width:180px;height:33px;padding:0 10px;
+  border:1px solid var(--line-input);border-radius:7px;
+  background:var(--surface-0);color:var(--text);font-size:12px;outline:none;
+}
+.plugins-install-row input:focus,
+.plugins-source-search-row input:focus{border-color:rgba(var(--green-rgb),.45)}
+.plugins-install-row input::placeholder,
+.plugins-source-search-row input::placeholder{color:var(--placeholder)}
+.plugins-hint{font-size:10.5px;line-height:1.55;color:var(--text-muted)}
+.plugins-error{
+  font-size:11px;line-height:1.55;color:var(--red-text);
+  border:1px solid rgba(var(--red-rgb),.35);border-radius:7px;
+  background:rgba(var(--red-rgb),.08);padding:6px 9px;overflow-wrap:anywhere;
+}
+.plugins-empty{
+  font-size:11.5px;line-height:1.6;color:var(--text-muted);
+  padding:8px 2px;overflow-wrap:anywhere;
+}
+.plugins-list,.plugins-source-list{display:flex;flex-direction:column;gap:7px;min-width:0}
+.plugin-card{
+  display:flex;flex-direction:column;gap:6px;min-width:0;
+  border:1px solid var(--line);border-radius:9px;background:var(--surface-raised);
+  padding:9px 10px;overflow-wrap:anywhere;
+}
+.plugin-card.is-disabled{opacity:.78}
+.plugin-card-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.plugin-name{font-size:12.5px;font-weight:600;color:var(--text-strong);overflow-wrap:anywhere}
+.plugin-badge{
+  font-size:9.5px;padding:1px 6px;border-radius:99px;white-space:nowrap;
+  border:1px solid var(--line-strong);color:var(--text-faint);background:var(--surface-card);
+}
+.plugin-type-badge{border-color:rgba(var(--green-rgb),.35);color:var(--green);background:rgba(var(--green-rgb),.08)}
+.plugin-badge.is-off{border-color:rgba(var(--red-rgb),.35);color:var(--red);background:rgba(var(--red-rgb),.08)}
+.plugin-desc{font-size:11px;line-height:1.55;color:var(--text-soft-2)}
+.plugin-perm-row,.plugin-meta{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:10.5px;min-width:0}
+.plugin-meta-label{color:var(--text-label);white-space:nowrap}
+.plugin-perm{
+  font-size:10px;padding:1px 7px;border-radius:99px;
+  border:1px solid var(--line-strong);color:var(--text-faint);background:var(--surface-card);
+}
+.plugin-meta-value{color:var(--text-muted)}
+.plugin-source{
+  font-family:var(--mono);font-size:10px;color:var(--green-pale);
+  overflow-wrap:anywhere;word-break:break-word;min-width:0;
+}
+.plugin-extra{font-size:10.5px;line-height:1.55;color:var(--text-muted)}
+.plugin-mcp-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.plugin-mcp-hint{font-size:10.5px;color:var(--yellow-text);line-height:1.5}
+.plugin-card-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.plugin-card-actions .task-btn{height:25px;padding:0 8px;font-size:10.5px}
+.plugin-toggle{display:flex;align-items:center;gap:4px;font-size:10.5px;color:var(--text-faint);white-space:nowrap}
+.plugin-toggle input{flex:0 0 auto;width:auto;height:auto;padding:0;margin:0;accent-color:var(--green);cursor:pointer}
+.plugin-source-row{
+  display:flex;align-items:center;gap:8px;min-width:0;
+  border:1px solid var(--line);border-radius:8px;background:var(--surface-raised);
+  padding:7px 9px;overflow-wrap:anywhere;
+}
+.plugin-source-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.plugin-source-url{font-family:var(--mono);font-size:10.5px;color:var(--green-pale);overflow-wrap:anywhere;word-break:break-word}
+.plugin-source-state{font-size:10.5px;color:var(--text-muted);line-height:1.5}
+.plugin-source-state.is-fail{color:var(--red-text)}
+.plugin-source-search-row{display:flex;min-width:0}
+.plugin-confirm-modal{max-width:520px}
+.plugin-confirm-detail{
+  display:flex;flex-direction:column;gap:6px;min-width:0;
+  border:1px solid var(--line);border-radius:9px;background:var(--surface-card);
+  padding:9px 10px;
+}
+.plugin-confirm-row{display:flex;gap:8px;font-size:11.5px;line-height:1.55;min-width:0}
+.plugin-confirm-label{flex:0 0 68px;color:var(--text-label)}
+.plugin-confirm-value{flex:1;min-width:0;color:var(--text-strong);overflow-wrap:anywhere;word-break:break-word}
+.plugin-confirm-actions{display:flex;justify-content:flex-end;gap:7px;margin-top:11px}
+@media (max-width:759px){
+  .plugins-install-row input,.plugins-source-search-row input{font-size:16px;min-width:0;flex-basis:100%}
+  .plugin-card-actions .task-btn{height:32px;padding:0 10px;font-size:11px}
+}

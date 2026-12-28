@@ -945,6 +945,7 @@ def public_server(server: dict, *, tool_count: int = 0, error: str = "") -> dict
         "url": str(server.get("url") or ""),
         "enabled": bool(server.get("enabled")),
         "created_at": int(server.get("created_at") or 0),
+        "plugin_id": str(server.get("plugin_id") or ""),
         "tool_count": int(tool_count),
     }
     if error:

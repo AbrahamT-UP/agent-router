@@ -1126,6 +1126,62 @@
       </div>
     </section>
 
+    <!-- T51 插件库：只做机制，不预置任何插件；默认空 -->
+    <section class="panel plugins-panel" id="panel-plugins" aria-label="插件库">
+      <div class="lane-head">
+        <div class="lane-id">
+          <div class="lane-title">插件库</div>
+          <div class="lane-sub">安装、启用或卸载插件；装什么由你自己定</div>
+        </div>
+        <div class="lane-side">
+          <button type="button" class="task-btn" id="pluginsRefreshBtn">刷新</button>
+          <button type="button" class="task-btn" id="pluginsBackBtn">返回工作台</button>
+        </div>
+      </div>
+      <div class="plugins-scroll">
+        <section class="plugins-card">
+          <div class="plugins-card-head">
+            <span class="task-section-title">安装插件</span>
+          </div>
+          <div class="plugins-install-row">
+            <input id="pluginInstallSource" type="text" placeholder="插件包 https://…/插件.zip、本地目录或 zip 路径，或插件源里的插件 id" autocomplete="off" aria-label="插件地址或本地路径">
+            <button type="button" class="task-btn primary" id="pluginInstallBtn">安装</button>
+          </div>
+          <div class="plugins-hint">支持 ① http(s) 直链的插件包（.zip）或插件清单 ② 本地目录 / zip 路径 ③ 插件源里的插件 id。安装前会先让你确认名称、来源和权限。</div>
+          <div class="plugins-error" id="pluginInstallError" hidden></div>
+        </section>
+        <section class="plugins-card">
+          <div class="plugins-card-head">
+            <span class="task-section-title">已安装插件</span>
+            <span class="plugins-count" id="pluginCount">0 个</span>
+          </div>
+          <div class="plugins-list" id="pluginList">
+            <div class="plugins-empty" id="pluginEmpty">还没有安装插件。粘贴插件地址（或本地插件包路径）点安装，装什么由你自己定。</div>
+          </div>
+        </section>
+        <section class="plugins-card">
+          <div class="plugins-card-head">
+            <span class="task-section-title">插件源</span>
+            <button type="button" class="task-btn" id="pluginSourcesRefreshBtn">刷新列表</button>
+          </div>
+          <div class="plugins-install-row">
+            <input id="pluginSourceUrl" type="text" placeholder="插件源索引地址（一个 JSON URL，例如 https://…/plugins.json）" autocomplete="off" aria-label="插件源地址">
+            <button type="button" class="task-btn primary" id="pluginSourceAddBtn">添加插件源</button>
+          </div>
+          <div class="plugins-error" id="pluginSourceError" hidden></div>
+          <div class="plugins-source-list" id="pluginSourceList">
+            <div class="plugins-empty" id="pluginSourcesEmpty">还没有添加插件源。填一个 JSON 索引地址就能拉插件列表。</div>
+          </div>
+          <div class="plugins-source-search-row">
+            <input id="pluginSourceSearch" type="text" placeholder="搜索插件源里的插件" autocomplete="off" aria-label="搜索插件源里的插件">
+          </div>
+          <div class="plugins-list" id="pluginSourcePlugins">
+            <div class="plugins-empty">添加插件源后会在这里列出可安装的插件。</div>
+          </div>
+        </section>
+      </div>
+    </section>
+
     <!-- T23/T24a/T24b「看懂它」：丢进 Electron 应用目录、网页目录、网址、APK 或原生可执行文件，纯静态分析出带出处的中文报告 -->
     <section class="panel understand-panel" id="panel-understand" aria-label="看懂它">
       <div class="lane-head">
@@ -1317,6 +1373,7 @@
     <button type="button" class="tab-btn" data-view="files" aria-pressed="false">工作区</button>
     <button type="button" class="tab-btn" data-view="convert" aria-pressed="false">转换</button>
     <button type="button" class="tab-btn" data-view="understand" aria-pressed="false">看懂它</button>
+    <button type="button" class="tab-btn" data-view="plugins" aria-pressed="false">插件库</button>
     <button type="button" class="tab-btn" data-view="browser" aria-pressed="false">浏览器</button>
     <button type="button" class="tab-btn" data-view="map" aria-pressed="false">地图</button>
     <button type="button" class="tab-btn" data-view="automation" aria-pressed="false">自动化</button>
@@ -1652,6 +1709,27 @@
     <div class="danger-actions">
       <button type="button" class="task-btn danger" id="dangerConfirmOkBtn">确认执行</button>
       <button type="button" class="task-btn" id="dangerConfirmCancelBtn">取消</button>
+    </div>
+  </div>
+</div>
+<!-- T51 插件安装确认框：先列出名称 / 来源 / 权限，点「确认安装」才真正发安装请求 -->
+<div class="modal-backdrop agent-modal-backdrop" id="pluginConfirmOverlay" hidden>
+  <div class="agent-modal plugin-confirm-modal" id="pluginConfirmModal" role="dialog" aria-modal="true" aria-labelledby="pluginConfirmTitle">
+    <div class="agent-modal-head">
+      <div>
+        <div class="agent-modal-kicker">PLUGIN</div>
+        <h2 class="agent-modal-title" id="pluginConfirmTitle">确认安装插件</h2>
+        <div class="agent-modal-sub">请核对名称、来源和权限，点「确认安装」后才会开始安装。</div>
+      </div>
+      <button type="button" class="agent-modal-close" id="pluginConfirmCloseBtn" aria-label="关闭">×</button>
+    </div>
+    <div class="agent-modal-body">
+      <div class="plugin-confirm-detail" id="pluginConfirmDetail"></div>
+      <div class="plugins-error" id="pluginConfirmError" hidden></div>
+      <div class="plugin-confirm-actions">
+        <button type="button" class="task-btn" id="pluginConfirmCancelBtn">取消</button>
+        <button type="button" class="task-btn primary" id="pluginConfirmInstallBtn">确认安装</button>
+      </div>
     </div>
   </div>
 </div>

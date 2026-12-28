@@ -473,6 +473,28 @@
   var understandTabOverview = document.getElementById("understandTabOverview");
   var understandTabEvidence = document.getElementById("understandTabEvidence");
   var understandTabUnknown = document.getElementById("understandTabUnknown");
+  // T51 插件库
+  var panelPlugins = document.getElementById("panel-plugins");
+  var pluginsRefreshBtn = document.getElementById("pluginsRefreshBtn");
+  var pluginsBackBtn = document.getElementById("pluginsBackBtn");
+  var pluginInstallSource = document.getElementById("pluginInstallSource");
+  var pluginInstallBtn = document.getElementById("pluginInstallBtn");
+  var pluginInstallError = document.getElementById("pluginInstallError");
+  var pluginCount = document.getElementById("pluginCount");
+  var pluginList = document.getElementById("pluginList");
+  var pluginSourceUrl = document.getElementById("pluginSourceUrl");
+  var pluginSourceAddBtn = document.getElementById("pluginSourceAddBtn");
+  var pluginSourceError = document.getElementById("pluginSourceError");
+  var pluginSourceList = document.getElementById("pluginSourceList");
+  var pluginSourcesRefreshBtn = document.getElementById("pluginSourcesRefreshBtn");
+  var pluginSourceSearch = document.getElementById("pluginSourceSearch");
+  var pluginSourcePlugins = document.getElementById("pluginSourcePlugins");
+  var pluginConfirmOverlay = document.getElementById("pluginConfirmOverlay");
+  var pluginConfirmDetail = document.getElementById("pluginConfirmDetail");
+  var pluginConfirmError = document.getElementById("pluginConfirmError");
+  var pluginConfirmCloseBtn = document.getElementById("pluginConfirmCloseBtn");
+  var pluginConfirmCancelBtn = document.getElementById("pluginConfirmCancelBtn");
+  var pluginConfirmInstallBtn = document.getElementById("pluginConfirmInstallBtn");
   var convertStartBtn = document.getElementById("convertStartBtn");
   var convertCancelBtn = document.getElementById("convertCancelBtn");
   var convertFileInput = document.getElementById("convertFileInput");
@@ -677,6 +699,15 @@
       servers: [],
       loaded: false,
       editingId: ""
+    },
+    // T51 插件库状态：已装插件、插件源、拉取到的源内插件、待确认安装的预览
+    plugins: {
+      items: [],
+      loaded: false,
+      sources: [],
+      sourcesLoaded: false,
+      catalog: [],
+      pending: null
     },
     sessionAgents: {},
     // T33 群聊前端状态
@@ -10657,6 +10688,7 @@
     { view: "files", label: "工作区" },
     { view: "convert", label: "转换" },
     { view: "understand", label: "看懂它" },
+    { view: "plugins", label: "插件库" },
     { view: "browser", label: "浏览器" },
     { view: "map", label: "地图" },
     { view: "automation", label: "自动化" },
@@ -10769,6 +10801,7 @@
     if (view === "files") { return panelFiles ? [panelFiles] : []; }
     if (view === "convert") { return panelConvert ? [panelConvert] : []; }
     if (view === "understand") { return panelUnderstand ? [panelUnderstand] : []; }
+    if (view === "plugins") { return panelPlugins ? [panelPlugins] : []; }
     if (view === "browser") { return panelBrowser ? [panelBrowser] : []; }
     if (view === "map") { return panelMap ? [panelMap] : []; }
     if (view === "automation") { return panelAutomation ? [panelAutomation] : []; }
@@ -10782,7 +10815,7 @@
 
   function normalPanelElements() {
     var ids = ["panel-sessions", "panel-chat", "panel-task", "panel-git", "panel-settings", "panel-mobile",
-      "panel-map", "panel-automation", "panel-files", "panel-convert", "panel-understand", "panel-browser",
+      "panel-map", "panel-automation", "panel-files", "panel-convert", "panel-understand", "panel-plugins", "panel-browser",
       "panel-phone", "panel-computer"];
     var out = [];
     for (var i = 0; i < ids.length; i += 1) {
@@ -10866,6 +10899,9 @@
       loadEngines(false);
       loadConvertJobs();
       loadConvertFormats(false).catch(function () {});
+    } else if (view === "plugins") {
+      loadPlugins();
+      loadPluginSources();
     }
   }
 
@@ -14232,8 +14268,562 @@
     }
   }
 
+  // ---------- T51 插件库：安装确认、启用停用、卸载与插件源 ----------
+
+  function pluginTypeLabel(type) {
+    if (type === "mcp") { return "MCP 服务器"; }
+    if (type === "prompt") { return "提示词包"; }
+    if (type === "tool") { return "小工具"; }
+    return "插件";
+  }
+
+  function pluginSetError(el, message) {
+    if (!el) { return; }
+    el.textContent = message || "";
+    el.hidden = !message;
+  }
+
+  function loadPlugins() {
+    return api("/api/plugins").then(function (data) {
+      var list = data && Array.isArray(data.plugins)
+        ? data.plugins
+        : (data && Array.isArray(data.items) ? data.items : []);
+      state.plugins.items = list;
+      state.plugins.loaded = true;
+      renderPlugins();
+      return list;
+    }, function (err) {
+      state.plugins.loaded = true;
+      if (pluginList) {
+        pluginList.textContent = "";
+        pluginList.appendChild(makeEl(
+          "div",
+          "plugins-empty",
+          "读取插件列表失败：" + (err && err.message ? err.message : "网络错误")
+        ));
+      }
+      return [];
+    });
+  }
+
+  function renderPlugins() {
+    if (!pluginList) {
+      return;
+    }
+    var items = state.plugins.items || [];
+    if (pluginCount) {
+      pluginCount.textContent = String(items.length) + " 个";
+    }
+    pluginList.textContent = "";
+    if (!items.length) {
+      pluginList.appendChild(makeEl(
+        "div",
+        "plugins-empty",
+        state.plugins.loaded
+          ? "还没有安装插件。粘贴插件地址（或本地插件包路径）点安装，装什么由你自己定。"
+          : "正在读取插件列表…"
+      ));
+      return;
+    }
+    items.forEach(function (item) {
+      var enabled = item.enabled !== false;
+      var card = makeEl("div", "plugin-card" + (enabled ? "" : " is-disabled"));
+      var head = makeEl("div", "plugin-card-head");
+      head.appendChild(makeEl("span", "plugin-name", String(item.name || item.id || "")));
+      head.appendChild(makeEl("span", "plugin-badge", "v" + String(item.version || "")));
+      head.appendChild(makeEl(
+        "span",
+        "plugin-badge plugin-type-badge",
+        item.type_label || pluginTypeLabel(item.type)
+      ));
+      if (!enabled) {
+        head.appendChild(makeEl("span", "plugin-badge is-off", "已停用"));
+      }
+      card.appendChild(head);
+
+      if (item.description) {
+        card.appendChild(makeEl("div", "plugin-desc", String(item.description)));
+      }
+      var perms = Array.isArray(item.permissions) ? item.permissions : [];
+      var permRow = makeEl("div", "plugin-perm-row");
+      permRow.appendChild(makeEl("span", "plugin-meta-label", "权限："));
+      if (perms.length) {
+        perms.forEach(function (perm) {
+          permRow.appendChild(makeEl("span", "plugin-perm", String(perm)));
+        });
+      } else {
+        permRow.appendChild(makeEl("span", "plugin-meta-value", "未声明"));
+      }
+      card.appendChild(permRow);
+
+      var meta = makeEl("div", "plugin-meta");
+      meta.appendChild(makeEl("span", "plugin-meta-label", "来源："));
+      meta.appendChild(makeEl("span", "plugin-source", String(item.source || "（未知来源）")));
+      card.appendChild(meta);
+
+      if (item.type === "mcp") {
+        var mcpRow = makeEl("div", "plugin-mcp-row");
+        mcpRow.appendChild(makeEl(
+          "span",
+          "plugin-mcp-hint",
+          "已自动加入 MCP 服务器，在智能体编辑里勾选即用。"
+        ));
+        var mcpBtn = makeEl("button", "task-btn", "去 MCP 服务器看看");
+        mcpBtn.type = "button";
+        mcpBtn.addEventListener("click", function () {
+          setView("settings");
+          var deadline = Date.now() + 2000;
+          function scrollToMcp() {
+            var target = document.getElementById("mcpPanel");
+            if (target) {
+              if (typeof target.scrollIntoView === "function") {
+                target.scrollIntoView({ behavior: "smooth", block: "start" });
+              }
+              return;
+            }
+            if (Date.now() < deadline) {
+              window.setTimeout(scrollToMcp, 80);
+            }
+          }
+          window.setTimeout(scrollToMcp, 60);
+        });
+        mcpRow.appendChild(mcpBtn);
+        card.appendChild(mcpRow);
+      } else if (item.type === "prompt" && Array.isArray(item.prompts)) {
+        var names = item.prompts.map(function (p) { return String(p.name || ""); }).filter(Boolean);
+        card.appendChild(makeEl(
+          "div",
+          "plugin-extra",
+          "包含 " + item.prompts.length + " 条提示词" + (names.length ? "：" + names.join("、") : "")
+        ));
+      } else if (item.type === "tool" && item.entry) {
+        card.appendChild(makeEl("div", "plugin-extra", "入口脚本：" + String(item.entry)));
+      }
+
+      var actions = makeEl("div", "plugin-card-actions");
+      var toggleLabel = makeEl("label", "remote-check plugin-toggle");
+      var toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.checked = enabled;
+      toggle.setAttribute("aria-label", "启用插件 " + (item.name || ""));
+      toggle.addEventListener("change", function () {
+        toggle.disabled = true;
+        var path = "/api/plugins/" + encodeURIComponent(item.id) +
+          (toggle.checked ? "/enable" : "/disable");
+        apiJson(path, "POST", {}).then(function () {
+          toast(toggle.checked ? "已启用插件：" + item.name : "已停用插件：" + item.name);
+          loadPlugins();
+          loadMcpServers();
+        }, function (err) {
+          toggle.disabled = false;
+          toggle.checked = !toggle.checked;
+          toast("切换插件状态失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      });
+      toggleLabel.appendChild(toggle);
+      toggleLabel.appendChild(makeEl("span", "", enabled ? "启用" : "停用"));
+      actions.appendChild(toggleLabel);
+
+      var delBtn = makeEl("button", "task-btn danger", "卸载");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", function () {
+        var extra = item.type === "mcp" ? "它自动添加的 MCP 服务器也会一并删掉。" : "";
+        if (!window.confirm("确定卸载插件「" + (item.name || item.id) + "」吗？" + extra)) {
+          return;
+        }
+        delBtn.disabled = true;
+        api("/api/plugins/" + encodeURIComponent(item.id), { method: "DELETE" }).then(function () {
+          toast("已卸载插件：" + (item.name || item.id));
+          loadPlugins();
+          loadMcpServers();
+          loadPluginSources();
+        }, function (err) {
+          delBtn.disabled = false;
+          toast("卸载失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      });
+      actions.appendChild(delBtn);
+      card.appendChild(actions);
+      pluginList.appendChild(card);
+    });
+  }
+
+  function appendPluginConfirmRow(label, value) {
+    if (!pluginConfirmDetail) {
+      return;
+    }
+    var row = makeEl("div", "plugin-confirm-row");
+    row.appendChild(makeEl("span", "plugin-confirm-label", label));
+    row.appendChild(makeEl("span", "plugin-confirm-value", value));
+    pluginConfirmDetail.appendChild(row);
+  }
+
+  function openPluginConfirm(preview) {
+    if (!pluginConfirmOverlay || !pluginConfirmDetail) {
+      return;
+    }
+    state.plugins.pending = preview;
+    pluginSetError(pluginConfirmError, "");
+    pluginConfirmDetail.textContent = "";
+    var perms = Array.isArray(preview.permissions) ? preview.permissions : [];
+    appendPluginConfirmRow("名称", String(preview.name || preview.id || ""));
+    appendPluginConfirmRow("插件 id", String(preview.id || ""));
+    appendPluginConfirmRow("版本", String(preview.version || ""));
+    appendPluginConfirmRow("类型", preview.type_label || pluginTypeLabel(preview.type));
+    appendPluginConfirmRow("来源", String(preview.source || ""));
+    appendPluginConfirmRow("权限", perms.length ? perms.join("、") : "未声明任何权限");
+    appendPluginConfirmRow("说明", String(preview.description || "（没有说明）"));
+    if (preview.installed) {
+      appendPluginConfirmRow("提示", "这个插件已经安装过了，需要先卸载再安装。");
+    }
+    if (pluginConfirmInstallBtn) {
+      pluginConfirmInstallBtn.disabled = false;
+      pluginConfirmInstallBtn.textContent = "确认安装";
+    }
+    pluginConfirmOverlay.hidden = false;
+  }
+
+  function closePluginConfirm() {
+    state.plugins.pending = null;
+    if (pluginConfirmOverlay) {
+      pluginConfirmOverlay.hidden = true;
+    }
+    pluginSetError(pluginConfirmError, "");
+    if (pluginConfirmInstallBtn) {
+      pluginConfirmInstallBtn.disabled = false;
+      pluginConfirmInstallBtn.textContent = "确认安装";
+    }
+  }
+
+  function beginPluginInstall(source) {
+    var raw = String(source || "").trim();
+    if (!raw) {
+      pluginSetError(pluginInstallError, "请先填写插件地址、本地插件包路径或插件源里的插件 id");
+      return;
+    }
+    pluginSetError(pluginInstallError, "");
+    if (pluginInstallBtn) {
+      pluginInstallBtn.disabled = true;
+      pluginInstallBtn.textContent = "正在检查…";
+    }
+    apiJson("/api/plugins/inspect", "POST", { source: raw }).then(function (data) {
+      if (pluginInstallBtn) {
+        pluginInstallBtn.disabled = false;
+        pluginInstallBtn.textContent = "安装";
+      }
+      var preview = data && data.plugin ? data.plugin : (data && data.item ? data.item : null);
+      if (!preview) {
+        pluginSetError(pluginInstallError, "没有读到插件清单");
+        return;
+      }
+      preview.install_source = raw;
+      openPluginConfirm(preview);
+    }, function (err) {
+      if (pluginInstallBtn) {
+        pluginInstallBtn.disabled = false;
+        pluginInstallBtn.textContent = "安装";
+      }
+      pluginSetError(
+        pluginInstallError,
+        "插件校验没通过：" + (err && err.message ? err.message : "网络错误")
+      );
+    });
+  }
+
+  function confirmPluginInstall() {
+    var preview = state.plugins.pending;
+    if (!preview) {
+      return;
+    }
+    var source = preview.install_source || preview.source || preview.id || "";
+    pluginSetError(pluginConfirmError, "");
+    if (pluginConfirmInstallBtn) {
+      pluginConfirmInstallBtn.disabled = true;
+      pluginConfirmInstallBtn.textContent = "正在安装…";
+    }
+    apiJson("/api/plugins/install", "POST", { source: source }).then(function (data) {
+      var item = data && data.plugin ? data.plugin : (data && data.item ? data.item : {});
+      toast("已安装插件：" + (item.name || preview.name || ""));
+      closePluginConfirm();
+      loadPlugins();
+      loadMcpServers();
+      loadPluginSources();
+    }, function (err) {
+      if (pluginConfirmInstallBtn) {
+        pluginConfirmInstallBtn.disabled = false;
+        pluginConfirmInstallBtn.textContent = "确认安装";
+      }
+      pluginSetError(
+        pluginConfirmError,
+        "安装失败：" + (err && err.message ? err.message : "网络错误")
+      );
+    });
+  }
+
+  function loadPluginSources() {
+    return api("/api/plugin-sources").then(function (data) {
+      state.plugins.sources = data && Array.isArray(data.sources) ? data.sources : [];
+      var flat = [];
+      state.plugins.sources.forEach(function (src) {
+        var list = Array.isArray(src.plugins) ? src.plugins : [];
+        list.forEach(function (p) {
+          var row = {};
+          Object.keys(p || {}).forEach(function (key) {
+            row[key] = p[key];
+          });
+          row.source_id = src.id;
+          row.source_url = src.url;
+          flat.push(row);
+        });
+      });
+      state.plugins.catalog = flat;
+      state.plugins.sourcesLoaded = true;
+      renderPluginSources();
+      renderPluginCatalog();
+      return flat;
+    }, function (err) {
+      state.plugins.sourcesLoaded = true;
+      if (pluginSourceList) {
+        pluginSourceList.textContent = "";
+        pluginSourceList.appendChild(makeEl(
+          "div",
+          "plugins-empty",
+          "读取插件源失败：" + (err && err.message ? err.message : "网络错误")
+        ));
+      }
+      return [];
+    });
+  }
+
+  function renderPluginSources() {
+    if (!pluginSourceList) {
+      return;
+    }
+    var sources = state.plugins.sources || [];
+    pluginSourceList.textContent = "";
+    if (!sources.length) {
+      pluginSourceList.appendChild(makeEl(
+        "div",
+        "plugins-empty",
+        "还没有添加插件源。填一个 JSON 索引地址就能拉插件列表。"
+      ));
+      return;
+    }
+    sources.forEach(function (src) {
+      var row = makeEl("div", "plugin-source-row");
+      var info = makeEl("div", "plugin-source-info");
+      info.appendChild(makeEl("div", "plugin-source-url", String(src.url || "")));
+      var count = Array.isArray(src.plugins) ? src.plugins.length : 0;
+      if (src.error) {
+        info.appendChild(makeEl("div", "plugin-source-state is-fail", String(src.error)));
+      } else {
+        info.appendChild(makeEl("div", "plugin-source-state", "已拉取到 " + count + " 个插件"));
+      }
+      row.appendChild(info);
+      var delBtn = makeEl("button", "task-btn danger", "删除");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", function () {
+        delBtn.disabled = true;
+        api("/api/plugin-sources?id=" + encodeURIComponent(src.id), { method: "DELETE" }).then(function () {
+          toast("已删除插件源");
+          loadPluginSources();
+        }, function (err) {
+          delBtn.disabled = false;
+          pluginSetError(
+            pluginSourceError,
+            "删除插件源失败：" + (err && err.message ? err.message : "网络错误")
+          );
+        });
+      });
+      row.appendChild(delBtn);
+      pluginSourceList.appendChild(row);
+    });
+  }
+
+  function renderPluginCatalog() {
+    if (!pluginSourcePlugins) {
+      return;
+    }
+    var query = pluginSourceSearch ? String(pluginSourceSearch.value || "").trim().toLowerCase() : "";
+    var installedIds = {};
+    (state.plugins.items || []).forEach(function (item) {
+      installedIds[String(item.id || "")] = true;
+    });
+    var items = (state.plugins.catalog || []).filter(function (item) {
+      if (!query) {
+        return true;
+      }
+      var hay = [
+        item.id, item.name, item.description, item.author, item.type, item.type_label
+      ].join(" ").toLowerCase();
+      return hay.indexOf(query) !== -1;
+    });
+    pluginSourcePlugins.textContent = "";
+    if (!(state.plugins.sources || []).length) {
+      pluginSourcePlugins.appendChild(makeEl(
+        "div",
+        "plugins-empty",
+        "还没有添加插件源，先在上面填一个 JSON 索引地址。"
+      ));
+      return;
+    }
+    if (!items.length) {
+      pluginSourcePlugins.appendChild(makeEl(
+        "div",
+        "plugins-empty",
+        query ? "没有找到匹配的插件。" : "插件源里还没有可安装的插件。"
+      ));
+      return;
+    }
+    items.forEach(function (item) {
+      var card = makeEl("div", "plugin-card plugin-catalog-card");
+      var head = makeEl("div", "plugin-card-head");
+      head.appendChild(makeEl("span", "plugin-name", String(item.name || item.id || "")));
+      if (item.version) {
+        head.appendChild(makeEl("span", "plugin-badge", "v" + String(item.version)));
+      }
+      head.appendChild(makeEl(
+        "span",
+        "plugin-badge plugin-type-badge",
+        item.type_label || pluginTypeLabel(item.type)
+      ));
+      if (installedIds[String(item.id || "")]) {
+        head.appendChild(makeEl("span", "plugin-badge", "已安装"));
+      }
+      card.appendChild(head);
+      if (item.description) {
+        card.appendChild(makeEl("div", "plugin-desc", String(item.description)));
+      }
+      var perms = Array.isArray(item.permissions) ? item.permissions : [];
+      if (perms.length) {
+        var permRow = makeEl("div", "plugin-perm-row");
+        permRow.appendChild(makeEl("span", "plugin-meta-label", "权限："));
+        perms.forEach(function (perm) {
+          permRow.appendChild(makeEl("span", "plugin-perm", String(perm)));
+        });
+        card.appendChild(permRow);
+      }
+      var meta = makeEl("div", "plugin-meta");
+      meta.appendChild(makeEl("span", "plugin-meta-label", "来自插件源："));
+      meta.appendChild(makeEl("span", "plugin-source", String(item.source_url || "")));
+      card.appendChild(meta);
+      var actions = makeEl("div", "plugin-card-actions");
+      var installBtn = makeEl("button", "task-btn primary", "安装");
+      installBtn.type = "button";
+      installBtn.addEventListener("click", function () {
+        if (!item.url && !item.id) {
+          pluginSetError(pluginInstallError, "这个插件条目没有可用的安装地址或 id");
+          return;
+        }
+        beginPluginInstall(item.url || item.id);
+      });
+      actions.appendChild(installBtn);
+      card.appendChild(actions);
+      pluginSourcePlugins.appendChild(card);
+    });
+  }
+
+  function addPluginSource() {
+    var url = pluginSourceUrl ? String(pluginSourceUrl.value || "").trim() : "";
+    if (!url) {
+      pluginSetError(pluginSourceError, "请填写插件源地址（一个 JSON 索引 URL）");
+      return;
+    }
+    pluginSetError(pluginSourceError, "");
+    if (pluginSourceAddBtn) {
+      pluginSourceAddBtn.disabled = true;
+      pluginSourceAddBtn.textContent = "正在添加…";
+    }
+    apiJson("/api/plugin-sources", "POST", { url: url }).then(function () {
+      if (pluginSourceAddBtn) {
+        pluginSourceAddBtn.disabled = false;
+        pluginSourceAddBtn.textContent = "添加插件源";
+      }
+      if (pluginSourceUrl) {
+        pluginSourceUrl.value = "";
+      }
+      toast("已添加插件源，正在拉取列表…");
+      loadPluginSources();
+    }, function (err) {
+      if (pluginSourceAddBtn) {
+        pluginSourceAddBtn.disabled = false;
+        pluginSourceAddBtn.textContent = "添加插件源";
+      }
+      pluginSetError(
+        pluginSourceError,
+        "添加插件源失败：" + (err && err.message ? err.message : "网络错误")
+      );
+    });
+  }
+
+  function pluginsBindEvents() {
+    if (pluginsBackBtn) {
+      pluginsBackBtn.addEventListener("click", function () { setView("chat"); });
+    }
+    if (pluginsRefreshBtn) {
+      pluginsRefreshBtn.addEventListener("click", function () {
+        loadPlugins();
+        loadPluginSources();
+      });
+    }
+    if (pluginInstallBtn) {
+      pluginInstallBtn.addEventListener("click", function () {
+        beginPluginInstall(pluginInstallSource ? pluginInstallSource.value : "");
+      });
+    }
+    if (pluginInstallSource) {
+      pluginInstallSource.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          beginPluginInstall(pluginInstallSource.value);
+        }
+      });
+    }
+    if (pluginSourceAddBtn) {
+      pluginSourceAddBtn.addEventListener("click", addPluginSource);
+    }
+    if (pluginSourceUrl) {
+      pluginSourceUrl.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          addPluginSource();
+        }
+      });
+    }
+    if (pluginSourcesRefreshBtn) {
+      pluginSourcesRefreshBtn.addEventListener("click", function () {
+        pluginSetError(pluginSourceError, "");
+        loadPluginSources();
+      });
+    }
+    if (pluginSourceSearch) {
+      pluginSourceSearch.addEventListener("input", renderPluginCatalog);
+    }
+    if (pluginConfirmCloseBtn) {
+      pluginConfirmCloseBtn.addEventListener("click", closePluginConfirm);
+    }
+    if (pluginConfirmCancelBtn) {
+      pluginConfirmCancelBtn.addEventListener("click", closePluginConfirm);
+    }
+    if (pluginConfirmInstallBtn) {
+      pluginConfirmInstallBtn.addEventListener("click", confirmPluginInstall);
+    }
+    if (pluginConfirmOverlay) {
+      pluginConfirmOverlay.addEventListener("click", function (event) {
+        if (event.target === pluginConfirmOverlay) {
+          closePluginConfirm();
+        }
+      });
+    }
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && pluginConfirmOverlay && !pluginConfirmOverlay.hidden) {
+        closePluginConfirm();
+      }
+    });
+  }
+
   function setView(view) {
-    if (["sessions", "chat", "task", "files", "convert", "understand", "browser", "git", "map", "automation", "phone", "computer", "settings", "mobile"].indexOf(view) === -1) {
+    if (["sessions", "chat", "task", "files", "convert", "understand", "plugins", "browser", "git", "map", "automation", "phone", "computer", "settings", "mobile"].indexOf(view) === -1) {
       return;
     }
     state.view = view;
@@ -14256,6 +14846,7 @@
     var onFiles = view === "files";
     var onConvert = view === "convert";
     var onUnderstand = view === "understand";
+    var onPlugins = view === "plugins";
     var onBrowser = view === "browser";
     var onPhone = view === "phone";
     var onComputer = view === "computer";
@@ -14361,6 +14952,10 @@
     }
     if (onComputer) {
       computerOnShow();
+    }
+    if (onPlugins) {
+      loadPlugins();
+      loadPluginSources();
     }
   }
 
@@ -15316,6 +15911,7 @@
     filesBindEvents();
     convertBindEvents();
     understandBindEvents();
+    pluginsBindEvents();
     browserBindEvents();
     automationBindEvents();
     desktop2BindEvents();
