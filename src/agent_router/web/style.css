@@ -2903,13 +2903,18 @@ button:focus-visible{outline-offset:1px}
   color:var(--text-muted);background:var(--surface-0);white-space:nowrap;
 }
 .lane-chip.has-agent-color{color:var(--agent-reply-color);border-color:currentColor}
-.agent-side-item.has-agent-color .agent-side-name{color:var(--agent-reply-color)}
+.agent-side-item.has-agent-color .agent-side-name,
+.agent-side-item.has-agent-color .agent-side-main .agent-side-name{color:var(--agent-reply-color)}
+/* T46b：左栏智能体名字旁边的快捷键小字也跟着智能体颜色走 */
+.agent-side-item.has-agent-color .agent-side-main .agent-side-hotkey{color:var(--agent-reply-color);border-color:currentColor}
 .group-member.has-agent-color .group-member-name{color:var(--agent-reply-color)}
 .msg.agent.has-agent-color .msg-body,
 .msg.agent.has-agent-color .msg-text{color:var(--agent-reply-color)}
 .msg.agent.has-agent-color .who{color:var(--agent-reply-color)}
 :root[data-theme="light"] .lane-chip.has-agent-color{color:var(--agent-reply-color-light,var(--agent-reply-color))}
-:root[data-theme="light"] .agent-side-item.has-agent-color .agent-side-name{color:var(--agent-reply-color-light,var(--agent-reply-color))}
+:root[data-theme="light"] .agent-side-item.has-agent-color .agent-side-name,
+:root[data-theme="light"] .agent-side-item.has-agent-color .agent-side-main .agent-side-name{color:var(--agent-reply-color-light,var(--agent-reply-color))}
+:root[data-theme="light"] .agent-side-item.has-agent-color .agent-side-main .agent-side-hotkey{color:var(--agent-reply-color-light,var(--agent-reply-color));border-color:currentColor}
 :root[data-theme="light"] .group-member.has-agent-color .group-member-name{color:var(--agent-reply-color-light,var(--agent-reply-color))}
 :root[data-theme="light"] .msg.agent.has-agent-color .msg-body,
 :root[data-theme="light"] .msg.agent.has-agent-color .msg-text,

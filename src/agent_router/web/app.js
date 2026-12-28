@@ -632,7 +632,8 @@
       hotkeyBusy: false,
       lastAt: 0,
       busy: false,
-      loaded: false
+      loaded: false,
+      loadSeq: 0
     },
     sessionAgents: {},
     // T33 群聊前端状态
@@ -3668,7 +3669,15 @@
     var statusText = makeEl("span", "agent-side-status-text");
     status.appendChild(statusText);
     main.appendChild(status);
-    main.addEventListener("click", function () {
+    // T46b：点整行（主按钮区域）选中智能体并打开它的第一个对话；
+    // 点「编辑」「默认」标记不触发，「＋ 会话」在行外本来就不会冒泡到这里
+    li.addEventListener("click", function (event) {
+      var target = event && event.target;
+      if (target && target.closest && (
+        target.closest(".agent-side-edit") || target.closest(".agent-side-badge")
+      )) {
+        return;
+      }
       chooseAgent(id);
     });
     li.appendChild(main);
@@ -3790,9 +3799,14 @@
     }
     state.agents.busy = true;
     state.agents.lastAt = Date.now();
+    // T46b：记录请求序号，保存智能体后本地已更新时丢弃更早发出的旧列表响应，避免颜色被旧数据盖回去
+    var seq = state.agents.loadSeq;
     return api("/api/agents").then(function (data) {
       var firstLoad = !state.agents.loaded;
       state.agents.busy = false;
+      if (seq !== state.agents.loadSeq) {
+        return data;
+      }
       state.agents.loaded = true;
       state.agents.items = Array.isArray(data.items) ? data.items : [];
       state.agents.defaultId = data.default_id ||
@@ -3839,6 +3853,8 @@
     }
     renderSessions();
     renderAgents();
+    // T46b：选中智能体后自动打开它的第一个对话（与快捷键共用同一条路径）
+    switchToAgentChat(agentId);
   }
 
   function copyInstallHint(text) {
@@ -4333,10 +4349,10 @@
     }
   }
 
-  function agentLatestSession(agentId) {
+  // T46b：按当前会话列表顺序取该智能体最上面那条非群聊会话
+  // （会话列表把群聊置顶，其余保持 state.sessions 的原顺序）
+  function agentFirstSession(agentId) {
     var list = Array.isArray(state.sessions) ? state.sessions : [];
-    var best = null;
-    var bestTime = -1;
     for (var i = 0; i < list.length; i += 1) {
       var session = list[i];
       if (!session || !session.id || session.kind === "group") {
@@ -4345,13 +4361,9 @@
       if (agentForSession(session.id) !== agentId) {
         continue;
       }
-      var stamp = Number(session.updated_at || session.created_at || 0) || 0;
-      if (!best || stamp > bestTime) {
-        best = session;
-        bestTime = stamp;
-      }
+      return session;
     }
-    return best;
+    return null;
   }
 
   function focusMessageInput() {
@@ -4365,7 +4377,8 @@
     }
   }
 
-  // 切到某个智能体的聊天窗口：当前就是它就复用；有会话选最近那个；没有会话直接新建
+  // T46b：切到某个智能体的聊天窗口：当前就是它就保持不动；有会话选列表最上面那条；没有会话直接新建
+  // 左侧点选智能体和 T46 快捷键都走这里，共用同一套行为
   function switchToAgentChat(agentId) {
     var active = activeSession();
     if (active && active.kind !== "group" && agentForSession(active.id) === agentId) {
@@ -4375,9 +4388,9 @@
       focusMessageInput();
       return;
     }
-    var latest = agentLatestSession(agentId);
-    if (latest) {
-      selectSession(latest.id);
+    var first = agentFirstSession(agentId);
+    if (first) {
+      selectSession(first.id);
       if (state.view !== "chat") {
         setView("chat");
       }
@@ -4654,6 +4667,29 @@
     }
   }
 
+  // T46b：把保存接口返回的最新智能体合并进 state.agents.items（随后调用方立刻重画界面）
+  function mergeSavedAgentLocally(updated) {
+    if (!updated || !updated.id) {
+      return;
+    }
+    var items = Array.isArray(state.agents.items) ? state.agents.items : [];
+    var replaced = false;
+    for (var i = 0; i < items.length; i += 1) {
+      if (items[i] && items[i].id === updated.id) {
+        items[i] = updated;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) {
+      items.push(updated);
+    }
+    state.agents.items = items;
+    // 让保存前已经发出、还没回来的旧 /api/agents 响应失效
+    state.agents.loadSeq = (state.agents.loadSeq || 0) + 1;
+    state.agents.loaded = true;
+  }
+
   function saveEditAgent() {
     var id = state.agents.editingId;
     if (!id || !agentEditSaveBtn) {
@@ -4677,6 +4713,11 @@
     agentEditSaveBtn.textContent = "正在保存…";
     apiJson("/api/agents/" + encodeURIComponent(id), "PATCH", payload).then(function (data) {
       toast("已保存智能体：" + ((data && data.agent && data.agent.name) || payload.name));
+      // T46b：先把接口返回的最新智能体写回本地，立刻按新颜色重画左栏、当前对话和智能体标签，
+      // 保存/恢复默认后不用刷新页面就能看到颜色变化
+      mergeSavedAgentLocally(data && data.agent);
+      renderAgents();
+      renderChat();
       closeEditDialog();
       loadAgents();
     }, function (err) {
