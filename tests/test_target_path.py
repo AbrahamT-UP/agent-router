@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -96,6 +98,26 @@ class NormalizeLocalTargetTest(unittest.TestCase):
             r"\\server\share\a.apk",
         )
 
+    def test_file_uri_backslash_absolute_path(self):
+        # Windows 上 "file://" + str(Path(...)) 会得到 file://\tmp\x.apk 这种写法
+        self.assertEqual(
+            understand._normalize_local_target(r"file://\tmp\x.apk"),
+            r"\tmp\x.apk",
+        )
+        self.assertEqual(
+            understand._normalize_local_target(r"file://\C:\Users\x\a.apk"),
+            r"C:\Users\x\a.apk",
+        )
+
+    def test_file_uri_with_native_path_string(self):
+        # 在 Mac 和 Windows 上都成立的写法：用本机 Path 拼出临时路径再拼 file://
+        with tempfile.TemporaryDirectory() as tmpdir:
+            apk = Path(tmpdir) / "山那边_v5.2.apk"
+            self.assertEqual(
+                understand._normalize_local_target("file://" + str(apk)),
+                str(apk),
+            )
+
     def test_http_urls_not_treated_as_local(self):
         for url in ("http://example.com/a.apk", "https://example.com/a%20b.apk"):
             self.assertEqual(understand._normalize_local_target(url), url)
@@ -104,10 +126,13 @@ class NormalizeLocalTargetTest(unittest.TestCase):
 class ResolveApkTargetRegressionTest(unittest.TestCase):
     def test_apk_file_uri_still_resolves_to_apk(self):
         # 现有用例用 "file://" + 本地路径调用 analyze，确认仍能识别为 APK 分支
-        apk = Path("/tmp/山那边_v5.2.apk")
-        got = understand._resolve_apk_target("file://" + str(apk))
-        self.assertEqual(got, apk)
+        # 用临时目录替代写死的 /tmp，保证跨平台路径一致
+        with tempfile.TemporaryDirectory() as tmpdir:
+            apk = Path(tmpdir) / "山那边_v5.2.apk"
+            got = understand._resolve_apk_target("file://" + str(apk))
+            self.assertEqual(got, apk)
 
+    @unittest.skipIf(os.name == "nt", "POSIX 字面量路径在 Windows 上语义不同")
     def test_apk_file_uri_unix_three_slashes(self):
         got = understand._resolve_apk_target("file:///tmp/%E5%B1%B1%E9%82%A3%E8%BE%B9_v5.2.apk")
         self.assertEqual(got, Path("/tmp/山那边_v5.2.apk"))

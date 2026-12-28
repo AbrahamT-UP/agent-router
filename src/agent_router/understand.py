@@ -2348,6 +2348,10 @@ def _normalize_local_target(text: str) -> str:
             # file:////server/share → UNC
             is_unc = True
             rest = rest.lstrip("/")
+        elif rest.startswith("\\\\"):
+            # file://\\server\share → UNC（反斜杠形式）
+            is_unc = True
+            rest = rest.lstrip("\\")
         elif re.match(r"^[A-Za-z]:", rest):
             # file://C:\... 或 file://C:/...（盘符直接跟在 file:// 后面）
             is_windows = True
@@ -2356,18 +2360,25 @@ def _normalize_local_target(text: str) -> str:
             if re.match(r"^/+[A-Za-z]:([\\/]|$)", rest):
                 is_windows = True
                 rest = rest.lstrip("/")
+        elif rest.startswith("\\"):
+            # file://\tmp\x.apk：Windows 上 str(Path(...)) 是反斜杠，
+            # 直接当作本地绝对路径，不要误判成带主机名的 UNC URI
+            if re.match(r"^\\+[A-Za-z]:([\\/]|$)", rest):
+                is_windows = True
+                rest = rest.lstrip("\\")
         else:
             # file://host/path：localhost 当作本机，其余按 UNC 主机处理
-            slash = rest.find("/")
-            if slash < 0:
+            # 主机名后面的分隔符兼容正斜杠和反斜杠
+            sep = re.search(r"[\\/]", rest)
+            if sep is None:
                 host, path_part = rest, ""
             else:
-                host, path_part = rest[:slash], rest[slash:]
+                host, path_part = rest[:sep.start()], rest[sep.start():]
             if host.lower() == "localhost":
                 rest = path_part or "/"
-                if re.match(r"^/[A-Za-z]:([\\/]|$)", rest):
+                if re.match(r"^[\\/]+[A-Za-z]:([\\/]|$)", rest):
                     is_windows = True
-                    rest = rest[1:]
+                    rest = rest.lstrip("\\/")
             else:
                 is_unc = True
                 rest = host + path_part
