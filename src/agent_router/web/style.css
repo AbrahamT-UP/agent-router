@@ -3007,7 +3007,8 @@ button:focus-visible{outline-offset:1px}
   padding:6px 8px;max-height:150px;overflow:auto;
 }
 .agent-mcp-item{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text);min-width:0;cursor:pointer}
-.agent-mcp-item input{flex:0 0 auto;margin:0}
+/* 勾选框不要被 .agent-field input 的 width:100%、height:33px 拉成一大块（T48 验收发现） */
+.agent-mcp-item input{flex:0 0 auto;width:auto;height:auto;padding:0;margin:0;accent-color:var(--green);cursor:pointer}
 .agent-mcp-name{color:var(--text-strong);overflow-wrap:anywhere;min-width:0}
 .agent-mcp-meta{margin-left:auto;font-size:10px;color:var(--text-muted);white-space:nowrap}
 /* 对话里的 MCP 工具调用小卡片 */
