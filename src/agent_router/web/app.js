@@ -296,6 +296,10 @@
   var agentEditCancelBtn = document.getElementById("agentEditCancelBtn");
   var agentEditTestResult = document.getElementById("agentEditTestResult");
   var agentEditError = document.getElementById("agentEditError");
+  // T47 回复语音播报
+  var AUTO_SPEAK_STORAGE_KEY = "ar-auto-speak-reply";
+  var autoSpeakEnabled = document.getElementById("autoSpeakEnabled");
+  var speechStateEl = document.getElementById("speechState");
   var compressEnabled = document.getElementById("compressEnabled");
   var compressStats = document.getElementById("compressStats");
   var taskCompress = document.getElementById("taskCompress");
@@ -580,6 +584,16 @@
     gitBusy: false,
     lastMessagesPollAt: 0,
     messagesSig: "",
+    // T47：当前聊天记录属于哪个会话（切会话/首次加载不触发自动播报）
+    messagesSessionId: "",
+    // T47：回复语音播报状态（播放中消息 id、原文、自动播报开关、轮询时间）
+    speak: {
+      auto: false,
+      playingId: "",
+      playingText: "",
+      busy: false,
+      lastPollAt: 0
+    },
     stats: {
       sessionId: "",
       data: null,
@@ -1830,6 +1844,25 @@
 
       item.appendChild(meta);
       item.appendChild(body);
+      // T47：每条智能体回复下面加「🔊 念 / ⏹ 停」按钮
+      if (roleClass === "agent" && !isCoord && typeof msg.content === "string" &&
+          msg.content.trim() && msgMeta.pending !== true) {
+        var speakMsgId = speechMessageId(msg);
+        var isSpeaking = !!state.speak.playingId && state.speak.playingId === speakMsgId;
+        var speakBtn = makeEl(
+          "button",
+          "msg-speak-btn" + (isSpeaking ? " is-playing" : ""),
+          isSpeaking ? "⏹ 停" : "🔊 念"
+        );
+        speakBtn.type = "button";
+        speakBtn.dataset.action = "speak";
+        speakBtn.dataset.msgId = speakMsgId;
+        speakBtn.setAttribute("aria-pressed", isSpeaking ? "true" : "false");
+        speakBtn.title = isSpeaking ? "停止播报这条回复" : "把这条回复念出来";
+        var msgActions = makeEl("div", "msg-actions");
+        msgActions.appendChild(speakBtn);
+        item.appendChild(msgActions);
+      }
       if (roleClass === "agent" && !isCoord) {
         var usageText = buildMessageUsage(msg, work);
         if (usageText) {
@@ -5578,6 +5611,239 @@
     renderTaskOverview();
   }
 
+  // ---------- T47 回复语音播报 ----------
+
+  function speechMessageId(msg) {
+    if (!msg || msg.id === undefined || msg.id === null) {
+      return "";
+    }
+    return String(msg.id);
+  }
+
+  function speechMessageText(msg) {
+    return msg && typeof msg.content === "string" ? msg.content : "";
+  }
+
+  function updateSpeechButtons() {
+    if (!messageFeed) {
+      return;
+    }
+    var buttons = messageFeed.querySelectorAll(".msg-speak-btn");
+    for (var i = 0; i < buttons.length; i += 1) {
+      var btn = buttons[i];
+      var id = btn.dataset.msgId || "";
+      var playing = !!state.speak.playingId && state.speak.playingId === id;
+      btn.textContent = playing ? "⏹ 停" : "🔊 念";
+      btn.classList.toggle("is-playing", playing);
+      btn.setAttribute("aria-pressed", playing ? "true" : "false");
+      btn.title = playing ? "停止播报这条回复" : "把这条回复念出来";
+    }
+  }
+
+  function stopSpeakRequest(silent) {
+    var had = !!state.speak.playingId;
+    state.speak.playingId = "";
+    state.speak.playingText = "";
+    updateSpeechButtons();
+    if (!had) {
+      return Promise.resolve(true);
+    }
+    return apiJson("/api/speech/stop", "POST", {}).then(function () {
+      return true;
+    }, function (err) {
+      if (!silent) {
+        toast("停止播报失败：" + (err && err.message ? err.message : "网络错误"));
+      }
+      return false;
+    });
+  }
+
+  function playSpeechMessage(msg, opts) {
+    var isAuto = !!(opts && opts.auto);
+    var text = speechMessageText(msg);
+    if (!msg || !text.trim()) {
+      if (!isAuto) {
+        toast("这条回复没有可播报的内容");
+      }
+      return Promise.resolve(false);
+    }
+    if (state.speak.busy) {
+      return Promise.resolve(false);
+    }
+    var id = speechMessageId(msg);
+    var prevId = state.speak.playingId;
+    var prevText = state.speak.playingText;
+    state.speak.busy = true;
+    return apiJson("/api/speech/play", "POST", {
+      text: text,
+      message_id: id
+    }).then(function (data) {
+      state.speak.busy = false;
+      state.speak.playingId = id;
+      state.speak.playingText = text;
+      state.speak.lastPollAt = Date.now();
+      updateSpeechButtons();
+      if (data && data.message && data.truncated && !isAuto) {
+        toast(data.message);
+      }
+      return true;
+    }, function (err) {
+      state.speak.busy = false;
+      // 请求失败时服务端没停旧播报，恢复原按钮状态
+      state.speak.playingId = prevId || "";
+      state.speak.playingText = prevText || "";
+      updateSpeechButtons();
+      toast((isAuto ? "自动播报失败：" : "播报失败：") +
+        (err && err.message ? err.message : "网络错误"));
+      return false;
+    });
+  }
+
+  function toggleSpeechMessage(msg) {
+    if (!msg) {
+      return;
+    }
+    var id = speechMessageId(msg);
+    if (state.speak.playingId && state.speak.playingId === id) {
+      stopSpeakRequest(false);
+      return;
+    }
+    playSpeechMessage(msg, {});
+  }
+
+  function speechPollTick() {
+    if (!state.speak.playingId || state.speak.busy) {
+      return;
+    }
+    if (Date.now() - state.speak.lastPollAt < 600) {
+      return;
+    }
+    state.speak.lastPollAt = Date.now();
+    var polledId = state.speak.playingId;
+    api("/api/speech/status").then(function (data) {
+      if (state.speak.playingId !== polledId) {
+        return;
+      }
+      if (!data || !data.playing) {
+        state.speak.playingId = "";
+        state.speak.playingText = "";
+        updateSpeechButtons();
+      }
+    }, function () {});
+  }
+
+  function speechIsAssistantReply(msg) {
+    if (!msg || msg.role !== "assistant") {
+      return false;
+    }
+    var meta = msg.meta && typeof msg.meta === "object" ? msg.meta : {};
+    if (meta.coordinator || meta.pending === true) {
+      return false;
+    }
+    return typeof msg.content === "string" && msg.content.trim() !== "";
+  }
+
+  function findAutoSpeakReply(prevMessages, nextMessages) {
+    var prevById = {};
+    (prevMessages || []).forEach(function (msg) {
+      prevById[speechMessageId(msg)] = msg;
+    });
+    var chosen = null;
+    (nextMessages || []).forEach(function (msg) {
+      if (!speechIsAssistantReply(msg)) {
+        return;
+      }
+      var id = speechMessageId(msg);
+      if (!id) {
+        return;
+      }
+      var prev = prevById[id];
+      var prevContent = prev ? speechMessageText(prev) : null;
+      var prevMeta = prev && prev.meta && typeof prev.meta === "object" ? prev.meta : {};
+      var changed = !prev || prevContent !== speechMessageText(msg) ||
+        (prevMeta.pending === true && !(msg.meta && msg.meta.pending === true));
+      if (changed) {
+        chosen = msg;
+      }
+    });
+    return chosen;
+  }
+
+  function handleMessagesSpeech(prevMessages, nextMessages, isInitial) {
+    if (isInitial) {
+      // 切会话或首次加载：停掉旧朗读，但不自动念历史回复
+      stopSpeakRequest(true);
+      return;
+    }
+    var playingId = state.speak.playingId;
+    if (playingId) {
+      var oldMsg = null;
+      (prevMessages || []).forEach(function (msg) {
+        if (speechMessageId(msg) === playingId) {
+          oldMsg = msg;
+        }
+      });
+      var newMsg = null;
+      (nextMessages || []).forEach(function (msg) {
+        if (speechMessageId(msg) === playingId) {
+          newMsg = msg;
+        }
+      });
+      var oldText = oldMsg ? speechMessageText(oldMsg) : "";
+      var newText = newMsg ? speechMessageText(newMsg) : "";
+      // 正在念的回复被改过、重生成或删掉了：停止旧的朗读
+      if (!newMsg || oldText !== newText) {
+        stopSpeakRequest(true);
+      }
+    }
+    if (!state.speak.auto) {
+      return;
+    }
+    var reply = findAutoSpeakReply(prevMessages, nextMessages);
+    if (reply) {
+      playSpeechMessage(reply, { auto: true });
+    }
+  }
+
+  function readAutoSpeakPref() {
+    try {
+      return window.localStorage.getItem(AUTO_SPEAK_STORAGE_KEY) === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function saveAutoSpeakPref(enabled) {
+    try {
+      window.localStorage.setItem(AUTO_SPEAK_STORAGE_KEY, enabled ? "1" : "0");
+    } catch (e) {
+      /* 隐私模式下 localStorage 不可用，忽略即可 */
+    }
+  }
+
+  function renderAutoSpeakSetting() {
+    var enabled = !!state.speak.auto;
+    if (autoSpeakEnabled) {
+      autoSpeakEnabled.checked = enabled;
+    }
+    if (speechStateEl) {
+      speechStateEl.textContent = enabled ? "已开启" : "已关闭";
+      speechStateEl.classList.toggle("is-on", enabled);
+    }
+  }
+
+  function initAutoSpeakSetting() {
+    state.speak.auto = readAutoSpeakPref();
+    renderAutoSpeakSetting();
+  }
+
+  function saveAutoSpeakSetting(enabled) {
+    state.speak.auto = !!enabled;
+    saveAutoSpeakPref(state.speak.auto);
+    renderAutoSpeakSetting();
+    toast(state.speak.auto ? "已开启自动播报回复" : "已关闭自动播报回复");
+  }
+
   // ---------- 数据加载与操作 ----------
 
   function loadSessions() {
@@ -5594,6 +5860,7 @@
     if (!id) {
       state.messages = [];
       state.messagesSig = "";
+      state.messagesSessionId = "";
       renderChat();
       return Promise.resolve();
     }
@@ -5611,9 +5878,13 @@
         // 轮询回来内容没变就不重绘，避免整页抖动
         return;
       }
+      var prevMessages = state.messages.slice();
+      var isInitial = state.messagesSessionId !== id;
       state.messages = nextMessages;
       state.messagesSig = sig;
+      state.messagesSessionId = id;
       reconcileGroupWork(state.messages, id);
+      handleMessagesSpeech(prevMessages, nextMessages, isInitial);
       renderSessions();
       renderChat();
     });
@@ -5946,6 +6217,8 @@
     // T19b：手机画面每秒刷新（可暂停）；电脑操作页每秒刷新步骤
     phonePollTick();
     computerPollTick();
+    // T47：播报结束/被停止后把按钮恢复成「🔊 念」
+    speechPollTick();
   }
 
   function stopCurrentTask() {
@@ -5978,6 +6251,8 @@
     if (!task) {
       return;
     }
+    // T47：重生成前先停掉旧的朗读
+    stopSpeakRequest(true);
     retryTaskBtn.disabled = true;
     apiJson("/api/tasks/" + encodeURIComponent(task.id) + "/retry", "POST", {})
       .then(function (data) {
@@ -6012,6 +6287,7 @@
     saveActiveId(id);
     state.messages = [];
     state.messagesSig = "";
+    state.messagesSessionId = "";
     state.stats.sessionId = "";
     state.stats.data = null;
     state.task = null;
@@ -6045,6 +6321,7 @@
       }
       state.messages = [];
       state.messagesSig = "";
+      state.messagesSessionId = session && session.id ? session.id : "";
       state.stats.sessionId = "";
       state.stats.data = null;
       state.task = null;
@@ -13494,6 +13771,7 @@
       renderNotifications();
       renderRemoteHosts();
       renderCompressSetting();
+      renderAutoSpeakSetting();
       state.lastMobilePollAt = Date.now();
       loadMobileStatus(true);
       loadNotifications();
@@ -13622,6 +13900,22 @@
   });
   if (messageFeed) {
     messageFeed.addEventListener("click", function (event) {
+      // T47：每条智能体回复下面的「🔊 念 / ⏹ 停」按钮
+      var speakBtn = event.target.closest(".msg-speak-btn");
+      if (speakBtn) {
+        var speakId = speakBtn.dataset.msgId || "";
+        var speakMsg = null;
+        for (var mi = 0; mi < state.messages.length; mi += 1) {
+          if (speechMessageId(state.messages[mi]) === speakId) {
+            speakMsg = state.messages[mi];
+            break;
+          }
+        }
+        if (speakMsg) {
+          toggleSpeechMessage(speakMsg);
+        }
+        return;
+      }
       var toggle = event.target.closest(".group-work-toggle");
       if (toggle) {
         toggleGroupWork(toggle.dataset.taskId);
@@ -13834,6 +14128,11 @@
   if (compressEnabled) {
     compressEnabled.addEventListener("change", function () {
       saveCompressSetting(compressEnabled.checked);
+    });
+  }
+  if (autoSpeakEnabled) {
+    autoSpeakEnabled.addEventListener("change", function () {
+      saveAutoSpeakSetting(autoSpeakEnabled.checked);
     });
   }
   if (taskRawBtn) {
@@ -14459,6 +14758,7 @@
 
   function boot() {
     initTheme();
+    initAutoSpeakSetting();
     initAgentColorPicker();
     initAgentHotkeyInput();
     // T46：快捷键触发用捕获阶段监听，命中智能体快捷键时先拦住其它快捷键和浏览器默认行为

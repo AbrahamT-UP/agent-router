@@ -110,6 +110,11 @@ T19b 桌面体验（下半）接口：
   POST   /api/tasks/<id>/confirm             确认执行等待确认的高危任务
   POST   /api/tasks/<id>/reject              取消等待确认的高危任务（标为已取消）
   POST   /api/voice/transcribe               语音转写（multipart 或 base64 JSON，限 10MB）
+
+T47 回复语音播报接口：
+  POST   /api/speech/play                    念一段回复 {"text","message_id"}，服务端清理后交系统 TTS（后台进程）
+  POST   /api/speech/stop                    停止当前播报（幂等）
+  GET    /api/speech/status                  查当前是否正在播报
   GET    /api/android/devices                检测 adb，列设备与可用模拟器
   GET    /api/android/screen?serial=<序列号>  截屏 PNG（超时 3 秒，不缓存）
   POST   /api/android/tap                    点击 {"serial","x","y"}（屏幕像素坐标）
@@ -172,7 +177,7 @@ from . import codemap
 from . import compress
 from . import config as cfgmod
 from . import convert as convert_mod
-from . import coordinator, db, engines, executor, files as files_mod, git_hosts, groupchat, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, understand, updates, voice, wizard
+from . import coordinator, db, engines, executor, files as files_mod, git_hosts, groupchat, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, speech, understand, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -1201,6 +1206,11 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._voice_get()
             return
 
+        # ---------- T47 回复语音播报 ----------
+        if path == "/api/speech/status":
+            self._send_json(speech.status())
+            return
+
         if path == "/api/mobile/status":
             self._mobile_status()
             return
@@ -1614,6 +1624,13 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         # ---------- T19b 桌面体验（下半） ----------
         if path == "/api/voice/transcribe" and method == "POST":
             self._voice_transcribe()
+            return
+        # ---------- T47 回复语音播报 ----------
+        if path == "/api/speech/play" and method == "POST":
+            self._speech_play()
+            return
+        if path == "/api/speech/stop" and method == "POST":
+            self._speech_stop()
             return
         if path == "/api/computer/setting" and method == "POST":
             self._computer_setting_post()
@@ -6160,6 +6177,58 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             return
         result = voice.transcribe_audio(audio, str(filename)[:200])
         self._send_json(result)
+
+    # ---------- T47 回复语音播报 ----------
+
+    def _speech_play(self) -> None:
+        """把清理后的回复交给系统 TTS 念；后台起进程，接口立刻返回。"""
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        if "text" not in data:
+            self._api_error(400, "缺少要播报的文本 text")
+            return
+        text = data.get("text")
+        if not isinstance(text, str):
+            self._api_error(400, "要播报的文本必须是字符串")
+            return
+        message_id = data.get("message_id", "")
+        if message_id is None:
+            message_id = ""
+        if not isinstance(message_id, str):
+            self._api_error(400, "message_id 必须是字符串")
+            return
+        try:
+            result = speech.play_text(text, message_id=message_id)
+        except speech.NoTTSError as exc:
+            self._api_error(400, str(exc))
+            return
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"语音播报启动失败：{exc}")
+            return
+        self._send_json(result)
+
+    def _speech_stop(self) -> None:
+        """停止当前播报；没在播报也返回成功（幂等）。"""
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        try:
+            stopped = speech.stop()
+        except Exception as exc:
+            self._api_error(500, f"停止播报失败：{exc}")
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "playing": False,
+                "stopped": bool(stopped),
+                "message": "已停止播报" if stopped else "当前没有在播报",
+            }
+        )
 
     # ---------- T19b 安卓模拟器 ----------
 

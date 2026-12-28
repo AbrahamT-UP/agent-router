@@ -407,6 +407,19 @@
             </div>
           </div>
 
+          <!-- T47 回复语音播报：自动播报开关（默认关，存本地 localStorage） -->
+          <div class="settings-card" id="speechPanel">
+            <div class="settings-head">
+              <span class="task-section-title">语音播报</span>
+              <span class="settings-state" id="speechState">已关闭</span>
+            </div>
+            <p class="settings-hint">打开后，本工作台里智能体回复完成时自动用系统语音念出来；每条回复下面也能点「🔊 念」单独听。播报走本机系统语音（Mac 用 say，Windows 用 PowerShell），设置会记在这台电脑上。</p>
+            <label class="remote-check compress-toggle">
+              <input type="checkbox" id="autoSpeakEnabled">
+              <span>自动播报回复</span>
+            </label>
+          </div>
+
           <!-- T29 智能体与模型：命令行 AI 检测/切换默认 + 模型供应商 Key 管理 -->
           <div class="settings-card" id="agentPanel">
             <div class="settings-head">
