@@ -231,6 +231,21 @@ _BUILTIN_PROVIDERS: tuple[ProviderPreset, ...] = (
         ),
         verified=False,
     ),
+    ProviderPreset(
+        id="ollama",
+        name="本机 Ollama",
+        protocol="openai",
+        base_url="http://127.0.0.1:11434/v1",
+        models=("qwen3", "llama3.2", "llama3.1"),
+        key_env="OLLAMA_API_KEY",
+        console_url="https://ollama.com",
+        notes=(
+            "本机 Ollama 的 OpenAI 兼容地址，默认不需要 Key；"
+            "带工具调用的模型推荐 qwen3 / llama3.2。"
+            "base_url 未联网核实（2026-12-27），以本机 Ollama 实际地址为准。"
+        ),
+        verified=False,
+    ),
 )
 
 PRESETS: dict[str, ProviderPreset] = {p.id: p for p in _BUILTIN_PROVIDERS}

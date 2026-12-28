@@ -440,6 +440,64 @@
             </div>
           </div>
 
+          <!-- T48 MCP 服务器：stdio 子进程 / Streamable HTTP，供直连模型的智能体调用工具 -->
+          <div class="settings-card" id="mcpPanel">
+            <div class="settings-head">
+              <span class="task-section-title">MCP 服务器</span>
+              <span class="settings-state" id="mcpState">0 个</span>
+            </div>
+            <p class="settings-hint">给直连模型的智能体挂外部工具（历史、文件、数据库等）。支持 stdio 子进程和 Streamable HTTP 两种方式；先在这里添加并启用，再到智能体编辑弹窗里勾选要用的服务器。</p>
+            <div class="settings-actions">
+              <button type="button" class="task-btn primary" id="mcpNewBtn">＋ 新建 MCP 服务器</button>
+              <button type="button" class="task-btn" id="mcpRefreshBtn">刷新</button>
+            </div>
+            <div class="mcp-form-box" id="mcpFormBox" hidden>
+              <div class="mcp-form-title" id="mcpFormTitle">新建 MCP 服务器</div>
+              <div class="agent-form-grid">
+                <label class="agent-field">
+                  <span>名字</span>
+                  <input id="mcpName" type="text" placeholder="例如：本机文件系统" autocomplete="off">
+                </label>
+                <label class="agent-field">
+                  <span>类型</span>
+                  <select id="mcpTransport" aria-label="MCP 传输类型">
+                    <option value="stdio">stdio（启动子进程）</option>
+                    <option value="http">HTTP（Streamable HTTP）</option>
+                  </select>
+                </label>
+                <label class="agent-field agent-field-wide" id="mcpCommandField">
+                  <span>命令</span>
+                  <input id="mcpCommand" type="text" placeholder="例如：npx 或 python3" autocomplete="off">
+                </label>
+                <label class="agent-field agent-field-wide" id="mcpArgsField">
+                  <span>参数（每行一个，或 JSON 数组）</span>
+                  <textarea id="mcpArgs" rows="2" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;/Users/me/docs" spellcheck="false"></textarea>
+                </label>
+                <label class="agent-field agent-field-wide" id="mcpEnvField">
+                  <span>环境变量（JSON 对象，可留空）</span>
+                  <textarea id="mcpEnv" rows="2" placeholder='{"API_KEY": "xxx"}' spellcheck="false"></textarea>
+                </label>
+                <label class="agent-field agent-field-wide" id="mcpUrlField">
+                  <span>URL</span>
+                  <input id="mcpUrl" type="text" placeholder="http://127.0.0.1:3001/mcp" autocomplete="off">
+                </label>
+                <label class="remote-check mcp-enabled-field agent-field-wide">
+                  <input type="checkbox" id="mcpEnabled" checked>
+                  <span>启用这个 MCP 服务器</span>
+                </label>
+              </div>
+              <div class="agent-form-hint" id="mcpFormHint">stdio 会按「命令 + 参数」启动子进程，用 stdin/stdout 走 MCP 的 JSON-RPC；HTTP 会直接 POST 到上面的 URL。</div>
+              <div class="agent-form-error" id="mcpFormError"></div>
+              <div class="agent-form-actions">
+                <button type="button" class="task-btn" id="mcpCancelBtn">取消</button>
+                <button type="button" class="task-btn primary" id="mcpSaveBtn">保存</button>
+              </div>
+            </div>
+            <div class="mcp-server-list" id="mcpServerList">
+              <div class="agent-empty">正在读取 MCP 服务器…</div>
+            </div>
+          </div>
+
           <div class="settings-card" id="compressPanel">
             <div class="settings-head">
               <span class="task-section-title">省 token</span>
@@ -1360,6 +1418,14 @@
             <button type="button" class="task-btn agent-hotkey-clear" id="agentEditHotkeyClearBtn">清除</button>
           </div>
           <div class="agent-form-hint">点输入框后按下组合键（至少一个修饰键 + A-Z / 0-9 / F1-F12，例如 Alt+1）；Esc 取消录制。只在工作台窗口聚焦时生效。</div>
+        </div>
+        <!-- T48 MCP 工具：勾选这个智能体要用的 MCP 服务器（只对直连模型的智能体生效） -->
+        <div class="agent-field agent-field-wide agent-mcp-field">
+          <span>MCP 工具</span>
+          <div class="agent-mcp-list" id="agentEditMcpList">
+            <div class="agent-form-hint">正在读取 MCP 服务器…</div>
+          </div>
+          <div class="agent-form-hint">命令行智能体自己管 MCP，这里的设置只对直连模型的智能体生效</div>
         </div>
         <label class="agent-field">
           <span>供应商</span>

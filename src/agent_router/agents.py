@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import colorsys
+import json
 import re
 import secrets
 import shlex
@@ -19,6 +20,7 @@ import time
 
 from . import clis
 from . import config as cfgmod
+from . import db
 from . import providers
 from . import runner
 from . import wizard
@@ -26,6 +28,19 @@ from . import wizard
 DEFAULT_AGENT_NAME = "默认智能体"
 CUSTOM_CLI_ID = "custom"
 CUSTOM_CLI_NAME = "自定义命令"
+# T48：直连模型的智能体（不经过命令行，直接调 OpenAI 兼容模型接口；含本机 Ollama）
+DIRECT_CLI_ID = "direct"
+DIRECT_CLI_NAME = "直连模型（OpenAI 兼容）"
+_DIRECT_CLI_ALIASES = {
+    "direct",
+    "api",
+    "model",
+    "openai",
+    "ollama",
+    "direct_model",
+    "直连",
+    "直连模型",
+}
 
 # 这些任务状态都算「正在干活」（排队、运行、等确认、等补充输入）
 ACTIVE_TASK_STATUSES = ("queued", "running", "waiting_confirm", "needs_input")
@@ -153,10 +168,18 @@ def _ensure_provider_entry(cfg: dict, provider_id: str) -> None:
 
 
 def migrate_agents(cfg: dict) -> bool:
-    """config 里没有 agents 或为空时补一条默认智能体；改了就返回 True。"""
+    """config 里没有 agents 或为空时补一条默认智能体；改了就返回 True。
+
+    老智能体没有 mcp_ids 字段时补成 '[]'（JSON 数组字符串）。
+    """
     raw = cfg.get("agents")
     if isinstance(raw, list) and raw:
-        return False
+        changed = False
+        for item in raw:
+            if isinstance(item, dict) and "mcp_ids" not in item:
+                item["mcp_ids"] = "[]"
+                changed = True
+        return changed
     provider_id = _default_provider_id(cfg)
     agent = {
         "id": new_agent_id(),
@@ -167,6 +190,7 @@ def migrate_agents(cfg: dict) -> bool:
         "model": _provider_model_default(cfg, provider_id),
         "base_url": "",
         "work_dir": "",
+        "mcp_ids": "[]",
         "created_at": int(time.time()),
     }
     cfg["agents"] = [agent]
@@ -388,6 +412,8 @@ def _normalize_cli(cfg: dict, raw: str, command: str) -> tuple[str, str]:
     cli = str(raw or "").strip().lower()
     if not cli:
         raise AgentError("请选择智能体类型（cli）")
+    if cli in _DIRECT_CLI_ALIASES:
+        return DIRECT_CLI_ID, ""
     if cli == CUSTOM_CLI_ID:
         if not command:
             raise AgentError("自定义智能体必须填写命令（command）")
@@ -399,11 +425,100 @@ def _normalize_cli(cfg: dict, raw: str, command: str) -> tuple[str, str]:
     return spec.id, ""
 
 
-def _normalize_provider_id(raw) -> str:
+def is_direct_cli(cli: str) -> bool:
+    """是不是直连模型的智能体（不跑命令行子进程）。"""
+    return str(cli or "").strip().lower() == DIRECT_CLI_ID
+
+
+def is_direct_agent(agent: dict | None) -> bool:
+    if not isinstance(agent, dict):
+        return False
+    if agent.get("direct") is True:
+        return True
+    return is_direct_cli(str(agent.get("cli") or ""))
+
+
+def parse_mcp_ids(raw) -> list[str]:
+    """把 agent.mcp_ids（JSON 数组字符串或列表）解析成 id 列表，异常值当空。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return []
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[str] = []
+    for item in parsed:
+        if isinstance(item, str) and item.strip() and item.strip() not in out:
+            out.append(item.strip())
+    return out
+
+
+def _normalize_mcp_ids(raw) -> list[str]:
+    """校验请求里传来的 mcp_ids：数组或 JSON 数组字符串，元素是字符串。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise AgentError("mcp_ids 必须是 JSON 数组") from exc
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        raise AgentError("mcp_ids 必须是数组")
+    if not isinstance(parsed, list):
+        raise AgentError("mcp_ids 必须是数组")
+    if len(parsed) > 100:
+        raise AgentError("MCP 服务器最多勾选 100 个")
+    out: list[str] = []
+    for item in parsed:
+        if not isinstance(item, str):
+            raise AgentError("mcp_ids 的每一项必须是字符串")
+        mid = item.strip()
+        if not mid:
+            continue
+        if len(mid) > 64 or "\x00" in mid:
+            raise AgentError("MCP 服务器编号不合法")
+        if mid not in out:
+            out.append(mid)
+    return out
+
+
+def _validate_mcp_ids(ids: list[str], db_path=None) -> list[str]:
+    """确认每个 id 在 mcp_servers 表里真的存在。"""
+    if not ids:
+        return []
+    conn = None
+    try:
+        conn = db.connect(db_path) if db_path else db.connect()
+        for mid in ids:
+            if db.get_mcp_server(conn, mid) is None:
+                raise AgentError(f"MCP 服务器不存在：{mid}")
+    finally:
+        if conn is not None:
+            conn.close()
+    return ids
+
+
+def _normalize_provider_id(raw, cfg: dict | None = None) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise AgentError("请选择模型供应商（provider_id）")
     pid = providers.canonical_provider_id(raw)
-    if pid not in providers.PRESETS:
+    configured = _provider_map(cfg or {})
+    if pid not in providers.PRESETS and not isinstance(configured.get(pid), dict):
         known = "、".join(providers.PRESETS.keys())
         raise AgentError(f"没有这个供应商：{raw}（内置的有：{known}）")
     return pid
@@ -427,7 +542,7 @@ def _set_key_from_data(agent_id: str, data: dict) -> str:
         raise AgentError(str(exc)) from exc
 
 
-def create_agent(cfg: dict, data: dict) -> dict:
+def create_agent(cfg: dict, data: dict, *, db_path=None) -> dict:
     """新建智能体，写回 cfg；返回新建的智能体字典。"""
     if not isinstance(data, dict):
         raise AgentError("请求体应该是 JSON 对象")
@@ -435,13 +550,16 @@ def create_agent(cfg: dict, data: dict) -> dict:
     name = _as_str(data, "name", "智能体名字", allow_empty=False, max_len=100)
     command = _as_str(data, "command", "自定义命令", max_len=4000)
     cli, command = _normalize_cli(cfg, data.get("cli", ""), command)
-    provider_id = _normalize_provider_id(data.get("provider_id", ""))
+    provider_id = _normalize_provider_id(data.get("provider_id", ""), cfg)
     model = _as_str(data, "model", "模型名", max_len=200)
     base_url = _as_str(data, "base_url", "接口地址", max_len=1000)
     work_dir = _as_str(data, "work_dir", "工作目录", max_len=1000)
     color = normalize_agent_color(data.get("color"))
     hotkey = normalize_agent_hotkey(data.get("hotkey"))
     _check_hotkey_conflict(cfg, "", hotkey)
+    mcp_ids: list[str] = []
+    if "mcp_ids" in data:
+        mcp_ids = _validate_mcp_ids(_normalize_mcp_ids(data.get("mcp_ids")), db_path)
     _ensure_provider_entry(cfg, provider_id)
 
     existing_ids = {str(a.get("id") or "") for a in _agent_list(cfg)}
@@ -459,6 +577,7 @@ def create_agent(cfg: dict, data: dict) -> dict:
         "work_dir": work_dir,
         "color": color,
         "hotkey": hotkey,
+        "mcp_ids": json.dumps(mcp_ids, ensure_ascii=False),
         "created_at": int(time.time()),
     }
     cfg.setdefault("agents", []).append(agent)
@@ -468,7 +587,7 @@ def create_agent(cfg: dict, data: dict) -> dict:
     return agent
 
 
-def update_agent(cfg: dict, agent_id: str, data: dict) -> dict:
+def update_agent(cfg: dict, agent_id: str, data: dict, *, db_path=None) -> dict:
     """局部更新智能体；api_key 只写密钥文件，返回的 agent 不含明文。"""
     if not isinstance(data, dict):
         raise AgentError("请求体应该是 JSON 对象")
@@ -481,6 +600,9 @@ def update_agent(cfg: dict, agent_id: str, data: dict) -> dict:
     if "hotkey" in data:
         next_hotkey = normalize_agent_hotkey(data.get("hotkey"))
         _check_hotkey_conflict(cfg, str(agent.get("id") or ""), next_hotkey)
+    next_mcp_ids = None
+    if "mcp_ids" in data:
+        next_mcp_ids = _validate_mcp_ids(_normalize_mcp_ids(data.get("mcp_ids")), db_path)
     if "name" in data:
         agent["name"] = _as_str(data, "name", "智能体名字", allow_empty=False, max_len=100)
     if "command" in data:
@@ -489,7 +611,7 @@ def update_agent(cfg: dict, agent_id: str, data: dict) -> dict:
             raise AgentError("自定义智能体必须填写命令（command）")
         agent["command"] = command
     if "provider_id" in data:
-        pid = _normalize_provider_id(data.get("provider_id"))
+        pid = _normalize_provider_id(data.get("provider_id"), cfg)
         _ensure_provider_entry(cfg, pid)
         agent["provider_id"] = pid
     if "model" in data:
@@ -504,6 +626,9 @@ def update_agent(cfg: dict, agent_id: str, data: dict) -> dict:
     if next_hotkey is not None:
         # 传空字符串 = 清空快捷键；不传就不改
         agent["hotkey"] = next_hotkey
+    if next_mcp_ids is not None:
+        # 传空数组 = 取消全部勾选；不传就不改
+        agent["mcp_ids"] = json.dumps(next_mcp_ids, ensure_ascii=False)
     if "api_key" in data:
         _set_key_from_data(agent["id"], data)
     cfgmod.save_config(cfg)
@@ -571,6 +696,8 @@ def _custom_command_found(command: str) -> bool:
 
 
 def _cli_name(cli: str) -> str:
+    if is_direct_cli(cli):
+        return DIRECT_CLI_NAME
     if cli == CUSTOM_CLI_ID:
         return CUSTOM_CLI_NAME
     spec = clis.CLI_REGISTRY.get(cli)
@@ -624,7 +751,12 @@ def agent_public(
     active = {} if active is None else active
     cli = str(agent.get("cli") or "")
     cli_name = _cli_name(cli)
-    if cli == CUSTOM_CLI_ID:
+    direct = is_direct_agent(agent)
+    if direct:
+        # 直连模型不依赖本机 CLI，永远算「已就绪」
+        found = True
+        version = ""
+    elif cli == CUSTOM_CLI_ID:
         found = _custom_command_found(str(agent.get("command") or ""))
         version = ""
     else:
@@ -635,6 +767,22 @@ def agent_public(
     except Exception:
         provider_name = provider_id
     key = effective_agent_key(cfg, agent)
+    key_ok = bool(key)
+    if direct and not key_ok:
+        # 本机 Ollama 等本机地址默认不需要 Key
+        entry = _provider_map(cfg).get(provider_id)
+        preset = providers.PRESETS.get(provider_id)
+        base_url = str(
+            agent.get("base_url")
+            or (entry.get("base_url") if isinstance(entry, dict) else "")
+            or (preset.base_url if preset else "")
+        ).strip()
+        try:
+            from . import direct_model
+
+            key_ok = direct_model.is_local_endpoint(base_url)
+        except Exception:
+            key_ok = False
     has_key = bool(key)
     running_task_id = str(active.get(str(agent.get("id") or "")) or "")
     color, color_light = _agent_color_pair(agent)
@@ -643,7 +791,7 @@ def agent_public(
         status = "running"
     elif not found:
         status = "no_cli"
-    elif not has_key:
+    elif not key_ok:
         status = "no_key"
     else:
         status = "idle"
@@ -652,6 +800,7 @@ def agent_public(
         "name": str(agent.get("name") or ""),
         "cli": cli,
         "cli_name": cli_name,
+        "direct": bool(direct),
         "found": bool(found),
         "version": version,
         "provider_id": provider_id,
@@ -660,6 +809,7 @@ def agent_public(
         "color": color,
         "color_light": color_light,
         "hotkey": hotkey,
+        "mcp_ids": parse_mcp_ids(agent.get("mcp_ids")),
         "has_key": has_key,
         "key_masked": providers.mask_key(key),
         "status": status,
@@ -709,6 +859,19 @@ def list_candidates(cfg: dict) -> list[dict]:
                 "description": spec.description,
             }
         )
+    # T48：直连模型的智能体（不依赖命令行，直接调 OpenAI 兼容接口，含本机 Ollama）
+    items.append(
+        {
+            "cli": DIRECT_CLI_ID,
+            "name": DIRECT_CLI_NAME,
+            "found": True,
+            "version": "",
+            "install_hint": "",
+            "added": DIRECT_CLI_ID in added,
+            "description": "不经过命令行，直接调 OpenAI 兼容模型接口（本机 Ollama 也能用）；支持挂 MCP 工具。",
+            "direct": True,
+        }
+    )
     return items
 
 

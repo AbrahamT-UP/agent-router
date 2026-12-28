@@ -404,6 +404,23 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE tasks ADD COLUMN note TEXT NOT NULL DEFAULT '';
         """,
     ),
+    (
+        15,
+        """
+        -- T48 MCP 服务器：stdio 子进程或 Streamable HTTP，args 存 JSON 数组，env 存 JSON 对象
+        CREATE TABLE IF NOT EXISTS mcp_servers (
+            id          TEXT PRIMARY KEY,
+            name        TEXT NOT NULL UNIQUE,
+            transport   TEXT NOT NULL DEFAULT 'stdio',
+            command     TEXT NOT NULL DEFAULT '',
+            args        TEXT NOT NULL DEFAULT '[]',
+            env         TEXT NOT NULL DEFAULT '{}',
+            url         TEXT NOT NULL DEFAULT '',
+            enabled     INTEGER NOT NULL DEFAULT 1,
+            created_at  INTEGER NOT NULL
+        );
+        """,
+    ),
 ]
 
 # T15：压缩原文限制
@@ -1818,3 +1835,153 @@ def compress_stats(conn: sqlite3.Connection, task_id: str | None = None) -> dict
         "saved_tokens": saved_tokens,
         "saved_percent": saved_percent,
     }
+
+
+# ---------- T48 MCP 服务器 ----------
+
+def _parse_mcp_json(raw, fallback):
+    if raw is None:
+        return fallback
+    if isinstance(raw, (list, dict)):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw or "null")
+        except (TypeError, ValueError):
+            return fallback
+        if isinstance(parsed, type(fallback)):
+            return parsed
+    return fallback
+
+
+def _mcp_server_public(row) -> dict:
+    """把 mcp_servers 行整理成接口格式：enabled 转布尔，args/env 解析成 Python 对象。"""
+    d = dict(row)
+    d["enabled"] = bool(d.get("enabled"))
+    d["args"] = _parse_mcp_json(d.get("args"), [])
+    d["env"] = _parse_mcp_json(d.get("env"), {})
+    d["created_at"] = int(d.get("created_at") or 0)
+    return d
+
+
+def create_mcp_server(
+    conn: sqlite3.Connection,
+    name: str,
+    transport: str = "stdio",
+    command: str = "",
+    args: list | None = None,
+    env: dict | None = None,
+    url: str = "",
+    enabled: bool = True,
+    server_id: str = "",
+) -> str:
+    """新建一条 MCP 服务器记录，返回 id。名字重复抛 ValueError（中文）。"""
+    clean_name = str(name or "").strip()
+    if not clean_name:
+        raise ValueError("MCP 服务器名字不能为空")
+    existing = conn.execute(
+        "SELECT id FROM mcp_servers WHERE name=?", (clean_name,)
+    ).fetchone()
+    if existing is not None:
+        raise ValueError(f"MCP 服务器名字已经存在：{clean_name}")
+    sid = str(server_id or "").strip() or new_id("mcp_")
+    args_list = args if isinstance(args, list) else []
+    env_dict = env if isinstance(env, dict) else {}
+    with conn:
+        conn.execute(
+            "INSERT INTO mcp_servers(id, name, transport, command, args, env, url, enabled, created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                sid,
+                clean_name,
+                str(transport or "stdio").strip() or "stdio",
+                str(command or ""),
+                json.dumps(args_list, ensure_ascii=False),
+                json.dumps(env_dict, ensure_ascii=False),
+                str(url or ""),
+                1 if enabled else 0,
+                now_ms(),
+            ),
+        )
+    return sid
+
+
+def get_mcp_server(conn: sqlite3.Connection, server_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT id, name, transport, command, args, env, url, enabled, created_at"
+        " FROM mcp_servers WHERE id=?",
+        (str(server_id or ""),),
+    ).fetchone()
+    return _mcp_server_public(row) if row else None
+
+
+def get_mcp_server_by_name(conn: sqlite3.Connection, name: str) -> dict | None:
+    row = conn.execute(
+        "SELECT id, name, transport, command, args, env, url, enabled, created_at"
+        " FROM mcp_servers WHERE name=?",
+        (str(name or ""),),
+    ).fetchone()
+    return _mcp_server_public(row) if row else None
+
+
+def list_mcp_servers(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT id, name, transport, command, args, env, url, enabled, created_at"
+        " FROM mcp_servers ORDER BY created_at, rowid"
+    ).fetchall()
+    return [_mcp_server_public(r) for r in rows]
+
+
+def update_mcp_server(conn: sqlite3.Connection, server_id: str, **fields) -> bool:
+    """局部更新 MCP 服务器；支持 name/transport/command/args/env/url/enabled。"""
+    current = get_mcp_server(conn, server_id)
+    if current is None:
+        return False
+    allowed = ("name", "transport", "command", "args", "env", "url", "enabled")
+    clean: dict = {}
+    for key in allowed:
+        if key not in fields:
+            continue
+        value = fields[key]
+        if key == "name":
+            value = str(value or "").strip()
+            if not value:
+                raise ValueError("MCP 服务器名字不能为空")
+            other = conn.execute(
+                "SELECT id FROM mcp_servers WHERE name=? AND id<>?",
+                (value, str(server_id)),
+            ).fetchone()
+            if other is not None:
+                raise ValueError(f"MCP 服务器名字已经存在：{value}")
+        elif key == "args":
+            if not isinstance(value, list):
+                raise ValueError("参数必须是 JSON 数组")
+            value = json.dumps(value, ensure_ascii=False)
+        elif key == "env":
+            if not isinstance(value, dict):
+                raise ValueError("环境变量必须是 JSON 对象")
+            value = json.dumps(value, ensure_ascii=False)
+        elif key == "enabled":
+            value = 1 if value else 0
+        elif key == "transport":
+            value = str(value or "").strip()
+        else:
+            value = str(value or "")
+        clean[key] = value
+    if not clean:
+        return True
+    cols = ", ".join(f"{k}=?" for k in clean)
+    with conn:
+        cur = conn.execute(
+            f"UPDATE mcp_servers SET {cols} WHERE id=?",
+            (*clean.values(), str(server_id)),
+        )
+    return cur.rowcount > 0
+
+
+def delete_mcp_server(conn: sqlite3.Connection, server_id: str) -> bool:
+    with conn:
+        cur = conn.execute(
+            "DELETE FROM mcp_servers WHERE id=?", (str(server_id),)
+        )
+    return cur.rowcount > 0

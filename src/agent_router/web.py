@@ -140,12 +140,19 @@ T29 设置页「智能体与模型」接口：
   POST   /api/agent/provider-test            用已存 Key 测连通 {"id"}
 
 T30 多智能体后端接口：
-  GET    /api/agents                         智能体列表（状态按 tasks 表现算，Key 打码）
-  GET    /api/agents/candidates              可选 CLI 候选（4 个内置 + hermes）
-  POST   /api/agents                         新建智能体（可同时存单独 Key）
-  PATCH  /api/agents/<id>                    局部更新智能体（改名/模型/供应商/Key/命令）
+  GET    /api/agents                         智能体列表（状态按 tasks 表现算，Key 打码；含 mcp_ids）
+  GET    /api/agents/candidates              可选 CLI 候选（4 个内置 + hermes + 直连模型）
+  POST   /api/agents                         新建智能体（可同时存单独 Key 与 mcp_ids）
+  PATCH  /api/agents/<id>                    局部更新智能体（改名/模型/供应商/Key/命令/mcp_ids）
   DELETE /api/agents/<id>                    删除智能体（至少保留一个，删默认自动顺延）
   POST   /api/agents/<id>/test               用该智能体的 provider/base_url/model/Key 测连通
+
+T48 MCP 服务器接口：
+  GET    /api/mcp/servers                    MCP 服务器列表（启用项带 tool_count；连不上带 error，不 500）
+  POST   /api/mcp/servers                    新建 MCP 服务器（stdio / Streamable HTTP）
+  PATCH  /api/mcp/servers/<id>               修改 MCP 服务器（局部更新）
+  DELETE /api/mcp/servers/<id>               删除 MCP 服务器
+  POST   /api/mcp/servers/<id>/test          试连并返回工具清单（name + description）
 """
 
 from __future__ import annotations
@@ -177,7 +184,7 @@ from . import codemap
 from . import compress
 from . import config as cfgmod
 from . import convert as convert_mod
-from . import coordinator, db, engines, executor, files as files_mod, git_hosts, groupchat, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, speech, understand, updates, voice, wizard
+from . import coordinator, db, direct_model, engines, executor, files as files_mod, git_hosts, groupchat, mcp_client, mobile, notifications, pdfedit, remote_hosts, review, safety, shortcuts, speech, understand, updates, voice, wizard
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 HEALTH_PATH = "/api/health"
@@ -212,6 +219,8 @@ _BAD_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"|?*]')
 _CONVERT_JOB_PATH_RE = re.compile(r"^/api/convert/jobs/([A-Za-z0-9_-]{1,64})$")
 _AGENT_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})$")
 _AGENT_TEST_PATH_RE = re.compile(r"^/api/agents/([A-Za-z0-9_-]{1,64})/test$")
+_MCP_SERVER_PATH_RE = re.compile(r"^/api/mcp/servers/([A-Za-z0-9_-]{1,64})$")
+_MCP_TEST_PATH_RE = re.compile(r"^/api/mcp/servers/([A-Za-z0-9_-]{1,64})/test$")
 _UNDERSTAND_ID_PATH_RE = re.compile(r"^/api/understand/([A-Za-z0-9_-]{1,64})$")
 
 # T28 转换任务限制
@@ -548,6 +557,9 @@ def make_message_finalizer(db_path, message_id: str):
             "num_turns": task.get("num_turns", 0),
             "voice_level": msg_voice,
         }
+        tool_calls = task_meta.get("mcp_tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            meta["mcp_tool_calls"] = tool_calls
         conn = db.connect(db_path)
         try:
             db.update_message(
@@ -599,6 +611,10 @@ def make_group_message_finalizer(db_path, session_id: str, agent_id: str, agent_
             if not error:
                 error = _task_finished_text(task) if status in ("failed", "timeout", "cancelled") else "任务失败"
             meta["error"] = error
+        task_meta = task.get("meta") if isinstance(task.get("meta"), dict) else {}
+        tool_calls = task_meta.get("mcp_tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            meta["mcp_tool_calls"] = tool_calls
         conn = db.connect(db_path)
         try:
             db.add_message(
@@ -995,6 +1011,9 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 "num_turns": task.get("num_turns", 0),
                 "voice_level": msg_voice,
             }
+            tool_calls = task_meta.get("mcp_tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                meta["mcp_tool_calls"] = tool_calls
             conn = db.connect(self._db_path())
             try:
                 db.update_message(
@@ -1355,6 +1374,11 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._agent_settings_get()
             return
 
+        # ---------- T48 MCP 服务器 ----------
+        if path == "/api/mcp/servers":
+            self._mcp_list_servers()
+            return
+
         # ---------- T30 多智能体 ----------
         if path == "/api/agents":
             self._agents_list_get()
@@ -1383,6 +1407,23 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/understand/run":
             self._understand_run()
             return
+
+        # ---------- T48 MCP 服务器 ----------
+        if path == "/api/mcp/servers" and method == "POST":
+            self._mcp_create_server()
+            return
+        m = _MCP_TEST_PATH_RE.match(path)
+        if m and method == "POST":
+            self._mcp_test_server(m.group(1))
+            return
+        m = _MCP_SERVER_PATH_RE.match(path)
+        if m:
+            if method == "PATCH":
+                self._mcp_patch_server(m.group(1))
+                return
+            if method == "DELETE":
+                self._mcp_delete_server(m.group(1))
+                return
 
         # ---------- T30 多智能体 ----------
         if method == "POST" and path == "/api/agents":
@@ -6540,6 +6581,288 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             }
         self._send_json(result)
 
+    # ---------- T48 MCP 服务器 ----------
+
+    @staticmethod
+    def _mcp_parse_args(raw) -> list:
+        """参数接受 JSON 数组字符串或列表，统一转成字符串列表。"""
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            value = raw.strip()
+            if not value:
+                return []
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError('参数必须是 JSON 数组，例如 ["--port", "3000"]') from exc
+        elif isinstance(raw, (list, tuple)):
+            parsed = list(raw)
+        else:
+            raise ValueError("参数必须是 JSON 数组")
+        if not isinstance(parsed, list):
+            raise ValueError("参数必须是 JSON 数组")
+        if len(parsed) > 200:
+            raise ValueError("参数太多了（最多 200 个）")
+        out: list[str] = []
+        for item in parsed:
+            if isinstance(item, (dict, list)):
+                raise ValueError("参数里的每一项都必须是字符串或数字")
+            text = str(item)
+            if "\x00" in text:
+                raise ValueError("参数不合法")
+            out.append(text)
+        return out
+
+    @staticmethod
+    def _mcp_parse_env(raw) -> dict:
+        """环境变量接受 JSON 对象字符串或字典。"""
+        if raw is None:
+            return {}
+        if isinstance(raw, str):
+            value = raw.strip()
+            if not value:
+                return {}
+            try:
+                parsed = json.loads(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError('环境变量必须是 JSON 对象，例如 {"KEY": "VALUE"}') from exc
+        elif isinstance(raw, dict):
+            parsed = dict(raw)
+        else:
+            raise ValueError("环境变量必须是 JSON 对象")
+        if not isinstance(parsed, dict):
+            raise ValueError("环境变量必须是 JSON 对象")
+        if len(parsed) > 200:
+            raise ValueError("环境变量太多了（最多 200 个）")
+        out: dict = {}
+        for key, value in parsed.items():
+            name = str(key or "").strip()
+            if not name or "\x00" in name or "=" in name:
+                raise ValueError("环境变量名字不合法")
+            text = "" if value is None else str(value)
+            if "\x00" in text:
+                raise ValueError("环境变量值不合法")
+            out[name] = text
+        return out
+
+    @staticmethod
+    def _mcp_parse_enabled(raw, default: bool = True) -> bool:
+        if raw is None:
+            return default
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return raw != 0
+        if isinstance(raw, str):
+            lower = raw.strip().lower()
+            if lower in ("1", "true", "yes", "on", "是", "启用"):
+                return True
+            if lower in ("0", "false", "no", "off", "否", "停用", ""):
+                return False
+            raise ValueError("启用开关必须是 true 或 false")
+        return bool(raw)
+
+    def _mcp_build_fields(self, data: dict, existing: dict | None) -> dict:
+        """校验并整理 MCP 服务器字段；existing 不为空时按局部更新处理。"""
+        merged: dict = {}
+        if existing:
+            merged.update(
+                {
+                    "name": existing.get("name") or "",
+                    "transport": existing.get("transport") or "stdio",
+                    "command": existing.get("command") or "",
+                    "args": list(existing.get("args") or []),
+                    "env": dict(existing.get("env") or {}),
+                    "url": existing.get("url") or "",
+                    "enabled": bool(existing.get("enabled")),
+                }
+            )
+        if "name" in data or existing is None:
+            raw_name = data.get("name")
+            if not isinstance(raw_name, str):
+                raise ValueError("MCP 服务器名字必须是字符串")
+            name = raw_name.strip()
+            if not name:
+                raise ValueError("MCP 服务器名字不能为空")
+            if len(name) > 100 or "\x00" in name:
+                raise ValueError("MCP 服务器名字不合法（太长或包含空字节）")
+            merged["name"] = name
+        if "transport" in data or existing is None:
+            raw_transport = data.get("transport", "stdio")
+            if raw_transport is None:
+                raw_transport = "stdio"
+            if not isinstance(raw_transport, str):
+                raise ValueError("传输方式必须是字符串")
+            transport = raw_transport.strip().lower() or "stdio"
+            if transport not in ("stdio", "http"):
+                raise ValueError("传输方式只能是 stdio 或 http")
+            merged["transport"] = transport
+        if "command" in data or existing is None:
+            raw_command = data.get("command", "")
+            if raw_command is None:
+                raw_command = ""
+            if not isinstance(raw_command, str):
+                raise ValueError("命令必须是字符串")
+            command = raw_command.strip()
+            if len(command) > 4000 or "\x00" in command:
+                raise ValueError("命令不合法")
+            merged["command"] = command
+        if "args" in data or existing is None:
+            merged["args"] = self._mcp_parse_args(data.get("args"))
+        if "env" in data or existing is None:
+            merged["env"] = self._mcp_parse_env(data.get("env"))
+        if "url" in data or existing is None:
+            raw_url = data.get("url", "")
+            if raw_url is None:
+                raw_url = ""
+            if not isinstance(raw_url, str):
+                raise ValueError("URL 必须是字符串")
+            url = raw_url.strip()
+            if len(url) > 2000 or "\x00" in url:
+                raise ValueError("URL 不合法")
+            merged["url"] = url
+        if "enabled" in data or existing is None:
+            default_enabled = True if existing is None else bool(existing.get("enabled"))
+            merged["enabled"] = self._mcp_parse_enabled(
+                data.get("enabled", default_enabled), default_enabled
+            )
+        if merged["transport"] == "stdio" and not merged.get("command"):
+            raise ValueError("stdio 类型必须填写命令（command）")
+        if merged["transport"] == "http":
+            url = str(merged.get("url") or "")
+            parsed_url = urlsplit(url)
+            if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+                raise ValueError("HTTP 类型的 URL 要以 http:// 或 https:// 开头并包含主机名")
+        return merged
+
+    def _mcp_list_servers(self) -> None:
+        conn = self._connect()
+        try:
+            servers = db.list_mcp_servers(conn)
+        except Exception as exc:
+            self._api_error(500, f"读取 MCP 服务器列表失败：{exc}")
+            return
+        finally:
+            conn.close()
+        items: list[dict] = []
+        for server in servers:
+            tool_count = 0
+            error = ""
+            if server.get("enabled"):
+                try:
+                    tools = mcp_client.list_tools(server)
+                    tool_count = len(tools)
+                except Exception as exc:  # 单个服务器连不上不影响整张列表
+                    error = str(exc) or "连接失败"
+            items.append(mcp_client.public_server(server, tool_count=tool_count, error=error))
+        self._send_json({"ok": True, "servers": items, "items": items})
+
+    def _mcp_create_server(self) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        try:
+            fields = self._mcp_build_fields(data, None)
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+        conn = self._connect()
+        try:
+            sid = db.create_mcp_server(
+                conn,
+                fields["name"],
+                fields["transport"],
+                fields["command"],
+                fields["args"],
+                fields["env"],
+                fields["url"],
+                fields["enabled"],
+            )
+            server = db.get_mcp_server(conn, sid)
+        except ValueError as exc:
+            self._api_error(400, str(exc))
+            return
+        except Exception as exc:
+            self._api_error(500, f"新建 MCP 服务器失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        mcp_client.invalidate_server(sid)
+        item = mcp_client.public_server(server or {"id": sid, **fields}, tool_count=0)
+        self._send_json({"ok": True, "id": sid, "server": item})
+
+    def _mcp_patch_server(self, server_id: str) -> None:
+        data = self._read_json(self._json_body_limit())
+        if data is None:
+            return
+        conn = self._connect()
+        try:
+            existing = db.get_mcp_server(conn, server_id)
+            if not existing:
+                self._api_error(404, "MCP 服务器不存在")
+                return
+            try:
+                fields = self._mcp_build_fields(data, existing)
+            except ValueError as exc:
+                self._api_error(400, str(exc))
+                return
+            try:
+                db.update_mcp_server(
+                    conn,
+                    server_id,
+                    name=fields["name"],
+                    transport=fields["transport"],
+                    command=fields["command"],
+                    args=fields["args"],
+                    env=fields["env"],
+                    url=fields["url"],
+                    enabled=fields["enabled"],
+                )
+            except ValueError as exc:
+                self._api_error(400, str(exc))
+                return
+            server = db.get_mcp_server(conn, server_id)
+        except Exception as exc:
+            self._api_error(500, f"更新 MCP 服务器失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        mcp_client.invalidate_server(server_id)
+        item = mcp_client.public_server(server or {}, tool_count=0)
+        self._send_json({"ok": True, "server": item})
+
+    def _mcp_delete_server(self, server_id: str) -> None:
+        conn = self._connect()
+        try:
+            deleted = db.delete_mcp_server(conn, server_id)
+        except Exception as exc:
+            self._api_error(500, f"删除 MCP 服务器失败：{type(exc).__name__}")
+            return
+        finally:
+            conn.close()
+        if not deleted:
+            self._api_error(404, "MCP 服务器不存在")
+            return
+        mcp_client.invalidate_server(server_id)
+        self._send_json({"ok": True, "deleted_id": server_id})
+
+    def _mcp_test_server(self, server_id: str) -> None:
+        data = self._read_json(self._json_body_limit(), allow_empty=True)
+        if data is None:
+            return
+        conn = self._connect()
+        try:
+            server = db.get_mcp_server(conn, server_id)
+        finally:
+            conn.close()
+        if not server:
+            self._api_error(404, "MCP 服务器不存在")
+            return
+        result = mcp_client.test_server(server)
+        result["server_id"] = server_id
+        self._send_json(result)
+
     # ---------- T30 多智能体 ----------
 
     def _agents_list_get(self) -> None:
@@ -6583,7 +6906,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if cfg is None:
             return
         try:
-            agent = agents.create_agent(cfg, data)
+            agent = agents.create_agent(cfg, data, db_path=self._db_path())
         except agents.AgentError as exc:
             self._api_error(exc.status, str(exc))
             return
@@ -6602,7 +6925,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if cfg is None:
             return
         try:
-            agent = agents.update_agent(cfg, agent_id, data)
+            agent = agents.update_agent(cfg, agent_id, data, db_path=self._db_path())
         except agents.AgentError as exc:
             self._api_error(exc.status, str(exc))
             return

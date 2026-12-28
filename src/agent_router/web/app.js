@@ -296,6 +296,29 @@
   var agentEditCancelBtn = document.getElementById("agentEditCancelBtn");
   var agentEditTestResult = document.getElementById("agentEditTestResult");
   var agentEditError = document.getElementById("agentEditError");
+  var agentEditMcpList = document.getElementById("agentEditMcpList");
+  // T48 MCP 服务器设置与卡片
+  var mcpStateEl = document.getElementById("mcpState");
+  var mcpNewBtn = document.getElementById("mcpNewBtn");
+  var mcpRefreshBtn = document.getElementById("mcpRefreshBtn");
+  var mcpFormBox = document.getElementById("mcpFormBox");
+  var mcpFormTitle = document.getElementById("mcpFormTitle");
+  var mcpName = document.getElementById("mcpName");
+  var mcpTransport = document.getElementById("mcpTransport");
+  var mcpCommandField = document.getElementById("mcpCommandField");
+  var mcpCommand = document.getElementById("mcpCommand");
+  var mcpArgsField = document.getElementById("mcpArgsField");
+  var mcpArgs = document.getElementById("mcpArgs");
+  var mcpEnvField = document.getElementById("mcpEnvField");
+  var mcpEnv = document.getElementById("mcpEnv");
+  var mcpUrlField = document.getElementById("mcpUrlField");
+  var mcpUrl = document.getElementById("mcpUrl");
+  var mcpEnabled = document.getElementById("mcpEnabled");
+  var mcpFormHint = document.getElementById("mcpFormHint");
+  var mcpFormError = document.getElementById("mcpFormError");
+  var mcpSaveBtn = document.getElementById("mcpSaveBtn");
+  var mcpCancelBtn = document.getElementById("mcpCancelBtn");
+  var mcpServerList = document.getElementById("mcpServerList");
   // T47 回复语音播报
   var AUTO_SPEAK_STORAGE_KEY = "ar-auto-speak-reply";
   var autoSpeakEnabled = document.getElementById("autoSpeakEnabled");
@@ -643,11 +666,17 @@
       editColor: "",
       editHotkey: "",
       editHotkeyRecording: false,
+      editMcpIds: [],
       hotkeyBusy: false,
       lastAt: 0,
       busy: false,
       loaded: false,
       loadSeq: 0
+    },
+    mcp: {
+      servers: [],
+      loaded: false,
+      editingId: ""
     },
     sessionAgents: {},
     // T33 群聊前端状态
@@ -1646,6 +1675,77 @@
     body.appendChild(card);
   }
 
+  // ---------- T48 MCP 工具调用可折叠卡片 ----------
+
+  function mcpDurationText(ms) {
+    var value = Number(ms) || 0;
+    if (value < 1000) {
+      return value + " 毫秒";
+    }
+    return (value / 1000).toFixed(value >= 10000 ? 0 : 1) + " 秒";
+  }
+
+  function clipText(text, limit) {
+    var value = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+    if (value.length > limit) {
+      return value.slice(0, limit) + "…";
+    }
+    return value;
+  }
+
+  function mcpToolRecordSummary(record) {
+    var server = record && record.server ? String(record.server) : "";
+    var tool = record && record.tool ? String(record.tool) : (record && record.name ? String(record.name) : "工具");
+    var argsText = record && record.arguments_json
+      ? String(record.arguments_json)
+      : (record && record.arguments ? JSON.stringify(record.arguments) : "{}");
+    var resultText = record && record.error
+      ? ("出错：" + record.error)
+      : (record && record.result_summary ? record.result_summary : (record && record.result ? record.result : ""));
+    return "🔧 " + server + "/" + tool +
+      " · 参数 " + clipText(argsText, 60) +
+      " · 用时 " + mcpDurationText(record && record.duration_ms) +
+      " · 结果 " + clipText(resultText, 80);
+  }
+
+  function buildMcpToolCard(record) {
+    if (!record || typeof record !== "object") {
+      return null;
+    }
+    var details = makeEl("details", "mcp-tool-card" + (record.error ? " is-error" : ""));
+    var summary = makeEl("summary", "mcp-tool-summary", mcpToolRecordSummary(record));
+    details.appendChild(summary);
+    var detail = makeEl("div", "mcp-tool-detail");
+    var argsText = record.arguments_json
+      ? String(record.arguments_json)
+      : JSON.stringify(record.arguments || {}, null, 2);
+    detail.appendChild(makeEl("div", "mcp-tool-label", "参数"));
+    detail.appendChild(makeEl("pre", "mcp-tool-pre", argsText));
+    detail.appendChild(makeEl("div", "mcp-tool-label", "结果"));
+    var resultText = record.error
+      ? ("调用失败：" + String(record.error))
+      : String(record.result || "（空结果）");
+    detail.appendChild(makeEl("pre", "mcp-tool-pre", resultText));
+    details.appendChild(detail);
+    return details;
+  }
+
+  function renderMcpToolCards(container, calls) {
+    if (!container || !Array.isArray(calls) || !calls.length) {
+      return;
+    }
+    var wrap = makeEl("div", "mcp-tool-cards");
+    calls.forEach(function (record) {
+      var card = buildMcpToolCard(record);
+      if (card) {
+        wrap.appendChild(card);
+      }
+    });
+    if (wrap.childNodes.length) {
+      container.appendChild(wrap);
+    }
+  }
+
   function restoreFeedScroll(nearBottom, prevTop) {
     if (!feedScroll) {
       return;
@@ -1807,6 +1907,10 @@
         renderCoordinatorBody(body, msg.meta);
       } else if (msg.content) {
         body.appendChild(makeEl("div", "msg-text", msg.content));
+      }
+      // T48：直连模型的 MCP 工具调用记录，渲染成可折叠小卡片
+      if (!isCoord && msgMeta && Array.isArray(msgMeta.mcp_tool_calls) && msgMeta.mcp_tool_calls.length) {
+        renderMcpToolCards(body, msgMeta.mcp_tool_calls);
       }
       if (isGroup && roleClass === "agent") {
         var errText = groupMessageError(msgMeta);
@@ -4630,6 +4734,418 @@
     renderEditColorPicker();
   }
 
+  // ---------- T48 MCP 服务器管理（设置页列表 / 表单 / 测试） ----------
+
+  function mcpTransportText(transport) {
+    return transport === "http" ? "HTTP" : "stdio";
+  }
+
+  function loadMcpServers() {
+    return api("/api/mcp/servers").then(function (data) {
+      var list = data && Array.isArray(data.servers)
+        ? data.servers
+        : (data && Array.isArray(data.items) ? data.items : []);
+      state.mcp.servers = list;
+      state.mcp.loaded = true;
+      renderMcpServers();
+      if (agentEditOverlay && !agentEditOverlay.hidden) {
+        renderEditMcpList();
+      }
+      return list;
+    }, function (err) {
+      state.mcp.loaded = true;
+      if (mcpServerList) {
+        mcpServerList.textContent = "";
+        mcpServerList.appendChild(makeEl(
+          "div",
+          "agent-empty",
+          "读取 MCP 服务器失败：" + (err && err.message ? err.message : "网络错误")
+        ));
+      }
+      return [];
+    });
+  }
+
+  function syncMcpTransportFields() {
+    var isHttp = !!(mcpTransport && mcpTransport.value === "http");
+    if (mcpCommandField) {
+      mcpCommandField.hidden = isHttp;
+    }
+    if (mcpArgsField) {
+      mcpArgsField.hidden = isHttp;
+    }
+    if (mcpEnvField) {
+      mcpEnvField.hidden = isHttp;
+    }
+    if (mcpUrlField) {
+      mcpUrlField.hidden = !isHttp;
+    }
+    if (mcpFormHint) {
+      mcpFormHint.textContent = isHttp
+        ? "HTTP 会直接 POST 到上面的 URL；响应可以是 JSON，也可以是 SSE（data: 行）。"
+        : "stdio 会按「命令 + 参数」启动子进程，用 stdin/stdout 每行一条 JSON 走 MCP 协议。";
+    }
+  }
+
+  function parseMcpArgsText() {
+    var raw = mcpArgs ? String(mcpArgs.value || "").trim() : "";
+    if (!raw) {
+      return [];
+    }
+    if (raw.charAt(0) === "[") {
+      try {
+        var parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) {
+          throw new Error("not array");
+        }
+        return parsed.map(function (item) {
+          return String(item);
+        });
+      } catch (e) {
+        throw new Error('参数 JSON 数组格式不对，例如 ["-y", "包名"]');
+      }
+    }
+    return raw.split(/\r?\n/).map(function (line) {
+      return line.trim();
+    }).filter(function (line) {
+      return !!line;
+    });
+  }
+
+  function parseMcpEnvText() {
+    var raw = mcpEnv ? String(mcpEnv.value || "").trim() : "";
+    if (!raw) {
+      return {};
+    }
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      throw new Error('环境变量必须是 JSON 对象，例如 {"KEY": "值"}');
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error('环境变量必须是 JSON 对象，例如 {"KEY": "值"}');
+    }
+    return parsed;
+  }
+
+  function openMcpForm(server) {
+    if (!mcpFormBox) {
+      return;
+    }
+    var item = server && typeof server === "object" ? server : null;
+    state.mcp.editingId = item && item.id ? String(item.id) : "";
+    mcpFormBox.hidden = false;
+    if (mcpFormTitle) {
+      mcpFormTitle.textContent = item ? "编辑 MCP 服务器" : "新建 MCP 服务器";
+    }
+    if (mcpName) {
+      mcpName.value = item ? String(item.name || "") : "";
+    }
+    if (mcpTransport) {
+      mcpTransport.value = item && item.transport === "http" ? "http" : "stdio";
+    }
+    if (mcpCommand) {
+      mcpCommand.value = item ? String(item.command || "") : "";
+    }
+    if (mcpArgs) {
+      mcpArgs.value = item && Array.isArray(item.args) ? item.args.map(String).join("\n") : "";
+    }
+    if (mcpEnv) {
+      var envObj = item && item.env && typeof item.env === "object" && !Array.isArray(item.env)
+        ? item.env
+        : {};
+      mcpEnv.value = Object.keys(envObj).length ? JSON.stringify(envObj, null, 2) : "";
+    }
+    if (mcpUrl) {
+      mcpUrl.value = item ? String(item.url || "") : "";
+    }
+    if (mcpEnabled) {
+      mcpEnabled.checked = item ? item.enabled !== false : true;
+    }
+    if (mcpFormError) {
+      mcpFormError.textContent = "";
+    }
+    if (mcpSaveBtn) {
+      mcpSaveBtn.disabled = false;
+      mcpSaveBtn.textContent = "保存";
+    }
+    syncMcpTransportFields();
+  }
+
+  function closeMcpForm() {
+    state.mcp.editingId = "";
+    if (mcpFormBox) {
+      mcpFormBox.hidden = true;
+    }
+    if (mcpFormError) {
+      mcpFormError.textContent = "";
+    }
+    if (mcpSaveBtn) {
+      mcpSaveBtn.disabled = false;
+      mcpSaveBtn.textContent = "保存";
+    }
+  }
+
+  function saveMcpServer() {
+    if (!mcpName || !mcpTransport) {
+      return;
+    }
+    if (mcpFormError) {
+      mcpFormError.textContent = "";
+    }
+    var payload;
+    try {
+      payload = {
+        name: mcpName.value.trim(),
+        transport: mcpTransport.value === "http" ? "http" : "stdio",
+        command: mcpCommand ? mcpCommand.value.trim() : "",
+        args: parseMcpArgsText(),
+        env: parseMcpEnvText(),
+        url: mcpUrl ? mcpUrl.value.trim() : "",
+        enabled: !!(mcpEnabled && mcpEnabled.checked)
+      };
+    } catch (err) {
+      if (mcpFormError) {
+        mcpFormError.textContent = err && err.message ? err.message : "表单填写不对";
+      }
+      return;
+    }
+    if (!payload.name) {
+      if (mcpFormError) {
+        mcpFormError.textContent = "请填写 MCP 服务器名字";
+      }
+      return;
+    }
+    var editingId = state.mcp.editingId || "";
+    if (mcpSaveBtn) {
+      mcpSaveBtn.disabled = true;
+      mcpSaveBtn.textContent = "正在保存…";
+    }
+    var request = editingId
+      ? apiJson("/api/mcp/servers/" + encodeURIComponent(editingId), "PATCH", payload)
+      : apiJson("/api/mcp/servers", "POST", payload);
+    request.then(function (data) {
+      if (mcpSaveBtn) {
+        mcpSaveBtn.disabled = false;
+        mcpSaveBtn.textContent = "保存";
+      }
+      var savedName = data && data.server && data.server.name ? data.server.name : payload.name;
+      toast((editingId ? "已保存 MCP 服务器：" : "已新建 MCP 服务器：") + savedName);
+      closeMcpForm();
+      loadMcpServers();
+    }, function (err) {
+      if (mcpSaveBtn) {
+        mcpSaveBtn.disabled = false;
+        mcpSaveBtn.textContent = "保存";
+      }
+      if (mcpFormError) {
+        mcpFormError.textContent = err && err.message ? err.message : "保存失败";
+      }
+    });
+  }
+
+  function renderMcpServers() {
+    if (!mcpServerList) {
+      return;
+    }
+    var servers = state.mcp.servers || [];
+    if (mcpStateEl) {
+      mcpStateEl.textContent = String(servers.length) + " 个";
+    }
+    mcpServerList.textContent = "";
+    if (!servers.length) {
+      mcpServerList.appendChild(makeEl(
+        "div",
+        "agent-empty",
+        state.mcp.loaded ? "还没有 MCP 服务器，点「＋ 新建 MCP 服务器」添加一个。" : "正在读取 MCP 服务器…"
+      ));
+      return;
+    }
+    servers.forEach(function (server) {
+      var enabled = server.enabled !== false;
+      var row = makeEl("div", "mcp-server-row" + (enabled ? "" : " is-disabled"));
+      var head = makeEl("div", "mcp-server-head");
+      head.appendChild(makeEl("span", "mcp-server-name", String(server.name || server.id || "")));
+      head.appendChild(makeEl("span", "mcp-server-badge", mcpTransportText(server.transport)));
+      var stateText = !enabled
+        ? "已停用"
+        : (server.error ? "连接失败" : (Number(server.tool_count) || 0) + " 个工具");
+      var stateClass = !enabled ? "is-off" : (server.error ? "is-fail" : "is-ok");
+      head.appendChild(makeEl("span", "mcp-server-state " + stateClass, stateText));
+      row.appendChild(head);
+
+      var target = server.transport === "http"
+        ? String(server.url || "（没有填 URL）")
+        : [String(server.command || "")].concat(
+          Array.isArray(server.args) ? server.args.map(String) : []
+        ).filter(function (part) {
+          return !!part;
+        }).join(" ") || "（没有填命令）";
+      row.appendChild(makeEl("div", "mcp-server-target", target));
+      if (server.error) {
+        row.appendChild(makeEl("div", "mcp-server-error", String(server.error)));
+      }
+
+      var actions = makeEl("div", "mcp-server-actions");
+      var toggleLabel = makeEl("label", "remote-check mcp-server-toggle");
+      var toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.checked = enabled;
+      toggle.setAttribute("aria-label", "启用 MCP 服务器 " + (server.name || ""));
+      toggle.addEventListener("change", function () {
+        toggle.disabled = true;
+        apiJson(
+          "/api/mcp/servers/" + encodeURIComponent(server.id),
+          "PATCH",
+          { enabled: toggle.checked }
+        ).then(function () {
+          toast(toggle.checked ? "已启用 MCP 服务器" : "已停用 MCP 服务器");
+          loadMcpServers();
+        }, function (err) {
+          toggle.disabled = false;
+          toggle.checked = !toggle.checked;
+          toast("切换失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      });
+      toggleLabel.appendChild(toggle);
+      toggleLabel.appendChild(makeEl("span", "", enabled ? "启用" : "停用"));
+      actions.appendChild(toggleLabel);
+
+      var testBtn = makeEl("button", "task-btn", "测试");
+      testBtn.type = "button";
+      testBtn.dataset.action = "test";
+      var editBtn = makeEl("button", "task-btn", "编辑");
+      editBtn.type = "button";
+      editBtn.dataset.action = "edit";
+      var delBtn = makeEl("button", "task-btn danger", "删除");
+      delBtn.type = "button";
+      delBtn.dataset.action = "delete";
+      actions.appendChild(testBtn);
+      actions.appendChild(editBtn);
+      actions.appendChild(delBtn);
+      row.appendChild(actions);
+
+      var resultEl = makeEl("div", "mcp-server-result");
+      row.appendChild(resultEl);
+
+      testBtn.addEventListener("click", function () {
+        testBtn.disabled = true;
+        resultEl.className = "mcp-server-result";
+        resultEl.textContent = "正在测试连接…";
+        apiJson(
+          "/api/mcp/servers/" + encodeURIComponent(server.id) + "/test",
+          "POST",
+          {}
+        ).then(function (data) {
+          testBtn.disabled = false;
+          resultEl.textContent = "";
+          if (data && data.ok) {
+            resultEl.className = "mcp-server-result is-ok";
+            var tools = Array.isArray(data.tools) ? data.tools : [];
+            resultEl.appendChild(makeEl(
+              "div",
+              "mcp-test-head",
+              data.message || ("连接成功，共 " + tools.length + " 个工具")
+            ));
+            if (!tools.length) {
+              resultEl.appendChild(makeEl("div", "mcp-test-empty", "（这个服务器没有提供工具）"));
+            }
+            tools.forEach(function (tool) {
+              var line = makeEl("div", "mcp-test-tool");
+              line.appendChild(makeEl("span", "mcp-test-tool-name", String(tool.name || "")));
+              line.appendChild(makeEl(
+                "span",
+                "mcp-test-tool-desc",
+                tool.description ? ("：" + String(tool.description)) : "：（没有说明）"
+              ));
+              resultEl.appendChild(line);
+            });
+          } else {
+            resultEl.className = "mcp-server-result is-fail";
+            resultEl.textContent = (data && (data.error || data.message)) || "连接失败";
+          }
+        }, function (err) {
+          testBtn.disabled = false;
+          resultEl.className = "mcp-server-result is-fail";
+          resultEl.textContent = "测试失败：" + (err && err.message ? err.message : "网络错误");
+        });
+      });
+
+      editBtn.addEventListener("click", function () {
+        openMcpForm(server);
+      });
+
+      delBtn.addEventListener("click", function () {
+        if (!window.confirm("确定删除 MCP 服务器「" + (server.name || "") + "」吗？")) {
+          return;
+        }
+        delBtn.disabled = true;
+        api("/api/mcp/servers/" + encodeURIComponent(server.id), { method: "DELETE" }).then(function () {
+          toast("已删除 MCP 服务器");
+          if (state.mcp.editingId === server.id) {
+            closeMcpForm();
+          }
+          loadMcpServers();
+        }, function (err) {
+          delBtn.disabled = false;
+          toast("删除失败：" + (err && err.message ? err.message : "网络错误"));
+        });
+      });
+
+      mcpServerList.appendChild(row);
+    });
+  }
+
+  function renderEditMcpList() {
+    if (!agentEditMcpList) {
+      return;
+    }
+    agentEditMcpList.textContent = "";
+    var servers = state.mcp.servers || [];
+    if (!servers.length) {
+      agentEditMcpList.appendChild(makeEl(
+        "div",
+        "agent-form-hint",
+        "还没有 MCP 服务器，可到设置页「MCP 服务器」里添加。"
+      ));
+      return;
+    }
+    servers.forEach(function (server) {
+      var id = String(server.id || "");
+      if (!id) {
+        return;
+      }
+      var item = makeEl("label", "agent-mcp-item");
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = id;
+      cb.checked = (state.agents.editMcpIds || []).indexOf(id) >= 0;
+      cb.addEventListener("change", function () {
+        var ids = Array.isArray(state.agents.editMcpIds) ? state.agents.editMcpIds.slice() : [];
+        var idx = ids.indexOf(id);
+        if (cb.checked && idx < 0) {
+          ids.push(id);
+        } else if (!cb.checked && idx >= 0) {
+          ids.splice(idx, 1);
+        }
+        state.agents.editMcpIds = ids;
+      });
+      item.appendChild(cb);
+      item.appendChild(makeEl("span", "agent-mcp-name", String(server.name || id)));
+      var metaParts = [mcpTransportText(server.transport)];
+      if (server.enabled === false) {
+        metaParts.push("已停用");
+      } else if (server.error) {
+        metaParts.push("连接失败");
+      } else {
+        metaParts.push((Number(server.tool_count) || 0) + " 个工具");
+      }
+      item.appendChild(makeEl("span", "agent-mcp-meta", metaParts.join(" · ")));
+      agentEditMcpList.appendChild(item);
+    });
+  }
+
   function openEditDialog(agentId) {
     var item = findAgent(agentId);
     if (!item || !agentEditOverlay) {
@@ -4644,6 +5160,13 @@
     state.agents.editHotkey = normalizeHotkeyString(item.hotkey) || String(item.hotkey || "");
     state.agents.editHotkeyRecording = false;
     renderEditHotkey();
+    state.agents.editMcpIds = Array.isArray(item.mcp_ids) ? item.mcp_ids.slice() : [];
+    renderEditMcpList();
+    loadMcpServers().then(function () {
+      if (state.agents.editingId === agentId && agentEditOverlay && !agentEditOverlay.hidden) {
+        renderEditMcpList();
+      }
+    });
     agentEditModel.value = item.model || "";
     agentEditKey.value = "";
     agentEditKeyMasked.textContent = "当前 Key：" + (
@@ -4674,6 +5197,7 @@
     state.agents.editColor = "";
     state.agents.editHotkey = "";
     state.agents.editHotkeyRecording = false;
+    state.agents.editMcpIds = [];
     renderEditHotkey();
     if (agentEditKey) {
       agentEditKey.value = "";
@@ -4736,7 +5260,9 @@
       // 空字符串 = 恢复默认色，保存时随其它字段一起提交
       color: state.agents.editColor || "",
       // T46：空字符串 = 清空快捷键，跟着其它字段一起提交
-      hotkey: state.agents.editHotkey || ""
+      hotkey: state.agents.editHotkey || "",
+      // T48：勾选的 MCP 服务器 id 数组
+      mcp_ids: Array.isArray(state.agents.editMcpIds) ? state.agents.editMcpIds.slice() : []
     };
     var keyVal = agentEditKey.value.trim();
     if (keyVal) {
@@ -4879,6 +5405,25 @@
   }
   if (agentManualSaveBtn) {
     agentManualSaveBtn.addEventListener("click", saveManualAgent);
+  }
+  if (mcpNewBtn) {
+    mcpNewBtn.addEventListener("click", function () {
+      openMcpForm(null);
+    });
+  }
+  if (mcpRefreshBtn) {
+    mcpRefreshBtn.addEventListener("click", function () {
+      loadMcpServers();
+    });
+  }
+  if (mcpTransport) {
+    mcpTransport.addEventListener("change", syncMcpTransportFields);
+  }
+  if (mcpSaveBtn) {
+    mcpSaveBtn.addEventListener("click", saveMcpServer);
+  }
+  if (mcpCancelBtn) {
+    mcpCancelBtn.addEventListener("click", closeMcpForm);
   }
   if (agentEditCloseBtn) {
     agentEditCloseBtn.addEventListener("click", closeEditDialog);
@@ -13777,6 +14322,7 @@
       loadNotifications();
       loadRemoteHosts();
       loadAgentSettings();
+      loadMcpServers();
       loadCompressSetting();
       loadCompressStats();
       loadAbout();
@@ -14789,6 +15335,7 @@
     loadVoiceSetting();
     loadTaskOverview();
     loadAgents();
+    loadMcpServers();
     loadSessions()
       .then(function (id) {
         if (id) {

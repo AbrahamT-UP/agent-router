@@ -17,12 +17,13 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import agents, clis, compress
 from . import config as cfgmod
-from . import db, notifications, providers, remote_hosts, runner, safety, voice, workspace
+from . import db, direct_model, notifications, providers, remote_hosts, runner, safety, voice, workspace
 
 # 权限模式：对外接受中文或英文，内部统一成这两个值
 MODE_READONLY = "readonly"
@@ -790,6 +791,146 @@ def _task_env(task=None, db_path=None) -> dict | None:
         return env
 
 
+def _direct_chat_messages(db_path, task: dict, task_meta: dict, prompt_text: str) -> list[dict]:
+    """直连模型对话上下文：带上会话里本次消息之前的最近若干条，再拼本次用户消息。"""
+    messages: list[dict] = []
+    session_id = str(task.get("session_id") or "")
+    current_mid = str(task_meta.get("from_message") or "")
+    if session_id:
+        try:
+            conn = db.connect(db_path)
+            try:
+                rows = db.list_messages(conn, session_id)
+            finally:
+                conn.close()
+            cut = len(rows)
+            if current_mid:
+                for index, row in enumerate(rows):
+                    if str(row.get("id") or "") == current_mid:
+                        cut = index
+                        break
+            prior = rows[:cut][-20:]
+            for row in prior:
+                role = str(row.get("role") or "")
+                content = str(row.get("content") or "").strip()
+                if role not in ("user", "assistant") or not content:
+                    continue
+                meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+                if meta.get("placeholder") is True or meta.get("pending") is True:
+                    continue
+                messages.append({"role": role, "content": content})
+        except Exception:
+            messages = []
+    messages.append({"role": "user", "content": prompt_text})
+    return messages
+
+
+def _run_direct_model_task(
+    db_path,
+    task: dict,
+    agent: dict,
+    prompt_text: str,
+) -> dict:
+    """T48：直连模型的智能体跑一轮对话（带 MCP 工具调用循环）。失败也返回中文说明。"""
+    started = time.monotonic()
+    out = {
+        "status": "failed",
+        "error": "",
+        "answer": "",
+        "exit_code": 1,
+        "duration_ms": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "num_turns": 0,
+        "tool_calls": [],
+    }
+    try:
+        cfg = cfgmod.load_config()
+        info = _agent_provider_info(cfg, agent)
+        pcfg = cfg.get("provider") if isinstance(cfg.get("provider"), dict) else {}
+        entries = pcfg.get("providers") if isinstance(pcfg.get("providers"), dict) else {}
+        pid = str(agent.get("provider_id") or "").strip()
+        provider_entry = entries.get(pid) if isinstance(entries.get(pid), dict) else None
+        api_key = _agent_api_key(agent, provider_entry)
+        kind = str(info.get("kind") or "openai").strip().lower()
+        base_url = str(info.get("base_url") or "").strip()
+        model = str(info.get("model") or "").strip()
+    except Exception as exc:
+        msg = f"读取直连模型配置失败：{exc}"
+        out["error"] = msg
+        out["answer"] = msg
+        out["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return out
+    if kind != "openai":
+        msg = "直连模型只支持 OpenAI 兼容的供应商（当前供应商不是 OpenAI 兼容接口）"
+        out["error"] = msg
+        out["answer"] = msg
+        out["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return out
+    if not base_url:
+        msg = "直连模型没有填写接口地址（base_url）"
+        out["error"] = msg
+        out["answer"] = msg
+        out["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return out
+    if not model:
+        msg = "直连模型没有填写模型名"
+        out["error"] = msg
+        out["answer"] = msg
+        out["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return out
+    if not api_key and not direct_model.is_local_endpoint(base_url):
+        msg = "直连模型没有配置 API Key"
+        out["error"] = msg
+        out["answer"] = msg
+        out["duration_ms"] = int((time.monotonic() - started) * 1000)
+        return out
+
+    # 只带上该智能体勾选且启用的 MCP 服务器
+    servers: list[dict] = []
+    mcp_ids = agents.parse_mcp_ids(agent.get("mcp_ids"))
+    if mcp_ids:
+        try:
+            conn = db.connect(db_path)
+            try:
+                for mid in mcp_ids:
+                    server = db.get_mcp_server(conn, mid)
+                    if server and server.get("enabled"):
+                        servers.append(server)
+            finally:
+                conn.close()
+        except Exception:
+            servers = []
+
+    task_meta = task.get("meta") if isinstance(task.get("meta"), dict) else {}
+    messages = _direct_chat_messages(db_path, task, task_meta, prompt_text)
+
+    result = direct_model.run_tool_loop(
+        base_url,
+        api_key,
+        model,
+        messages,
+        servers,
+    )
+    out["tool_calls"] = result.get("tool_calls") or []
+    out["tokens_in"] = int(result.get("tokens_in") or 0)
+    out["tokens_out"] = int(result.get("tokens_out") or 0)
+    out["num_turns"] = int(result.get("rounds") or 0)
+    out["duration_ms"] = int((time.monotonic() - started) * 1000)
+    if result.get("ok"):
+        out["status"] = "done"
+        out["answer"] = str(result.get("content") or "")
+        out["exit_code"] = 0
+        out["error"] = ""
+    else:
+        msg = str(result.get("error") or "直连模型调用失败")
+        out["status"] = "failed"
+        out["error"] = msg
+        out["answer"] = msg
+        out["exit_code"] = 1
+    return out
+
+
 def default_base_dir() -> str:
     """没指定任务目录时用的默认目录（配置 dirs.work_dir）。"""
     try:
@@ -999,6 +1140,10 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         task_meta = dict(task.get("meta") or {})
         # T30：按任务所属智能体选 CLI（显式传了 cli 的老调用保持原样）
         task_agent = None if task_meta.get("explicit_cli") else _task_agent(task)
+        # T48：直连模型的智能体不走命令行，直接调 OpenAI 兼容接口（可带 MCP 工具）
+        direct_agent = None
+        if task_agent is not None and agents.is_direct_agent(task_agent):
+            direct_agent = task_agent
         if task_agent is not None:
             cli = str(task_agent.get("cli") or cli) or cli
         # T19b：高危命令安全阀——命中破坏性写法且开启确认时，停在「等待确认」
@@ -1094,10 +1239,25 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
         actual_workdir: str | None = None
         diff_base_dir = base_dir
         run_allowed = True
+        direct_done = False
+        direct_tool_calls: list[dict] = []
+        if direct_agent is not None:
+            direct_result = _run_direct_model_task(db_path, task, direct_agent, launch_prompt)
+            status = str(direct_result.get("status") or "failed")
+            error = str(direct_result.get("error") or "")
+            answer = str(direct_result.get("answer") or "")
+            exit_code = direct_result.get("exit_code")
+            duration_ms = int(direct_result.get("duration_ms") or 0)
+            tokens_in = int(direct_result.get("tokens_in") or 0)
+            tokens_out = int(direct_result.get("tokens_out") or 0)
+            num_turns = int(direct_result.get("num_turns") or 0)
+            direct_tool_calls = list(direct_result.get("tool_calls") or [])
+            direct_done = True
+            run_allowed = False
 
         # 有原目录就在独立工作副本里跑；目录不存在（例如旧测试没传目录）沿用空 cwd
         # T10 审查跟进：reuse_workdir=True 时直接在原任务的工作副本里续跑，不再新建
-        if base_dir and Path(base_dir).is_dir():
+        if not direct_done and base_dir and Path(base_dir).is_dir():
             if reuse_workdir:
                 workspace_kind = task_meta.get("workspace_kind") or ""
                 base_commit = task_meta.get("base_commit") or ""
@@ -1481,6 +1641,8 @@ def _run_task(db_path, task_id: str, handle: TaskHandle, timeout, on_finish) -> 
             final_meta["usage_recorded"] = bool(
                 parser is not None and getattr(parser, "_usage_from_result", False)
             )
+            if direct_tool_calls:
+                final_meta["mcp_tool_calls"] = direct_tool_calls
             db.update_task(
                 conn,
                 task_id,
