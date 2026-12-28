@@ -2325,21 +2325,77 @@ def find_apk_call_chains(files: list[SourceFile], manifest_info: dict) -> list[d
 # ---------------------------------------------------------------------------
 
 
+def _normalize_local_target(text: str) -> str:
+    """把 file:// 写法统一还原成本地路径，普通路径和 http(s) 地址原样返回。
+
+    兼容的写法：
+    - file:///C:/Users/x/a.apk、file://C:\\Users\\x\\a.apk、file://C:/Users/x/a.apk
+      → C:\\Users\\x\\a.apk（Windows 盘符）
+    - file:///home/me/a.apk、file://localhost/home/me/a.apk → /home/me/a.apk
+    - file:////server/share/a.apk、file://server/share/a.apk → \\\\server\\share\\a.apk
+    - 路径里的百分号编码（%20、中文 %E5%B1%B1 等）会解码回真实字符
+    盘符、Unix 路径按字符串逻辑处理，所以在非 Windows 系统上也能正确产出 Windows 风格路径。
+    """
+    raw = str(text or "").strip()
+    if not raw or not re.match(r"^file:", raw, re.I):
+        return raw
+    rest = raw[5:]
+    is_windows = False
+    is_unc = False
+    if rest.startswith("//"):
+        rest = rest[2:]
+        if rest.startswith("//"):
+            # file:////server/share → UNC
+            is_unc = True
+            rest = rest.lstrip("/")
+        elif re.match(r"^[A-Za-z]:", rest):
+            # file://C:\... 或 file://C:/...（盘符直接跟在 file:// 后面）
+            is_windows = True
+        elif rest.startswith("/"):
+            # file:///... 形式：带盘符按 Windows，否则是 Unix 绝对路径
+            if re.match(r"^/+[A-Za-z]:([\\/]|$)", rest):
+                is_windows = True
+                rest = rest.lstrip("/")
+        else:
+            # file://host/path：localhost 当作本机，其余按 UNC 主机处理
+            slash = rest.find("/")
+            if slash < 0:
+                host, path_part = rest, ""
+            else:
+                host, path_part = rest[:slash], rest[slash:]
+            if host.lower() == "localhost":
+                rest = path_part or "/"
+                if re.match(r"^/[A-Za-z]:([\\/]|$)", rest):
+                    is_windows = True
+                    rest = rest[1:]
+            else:
+                is_unc = True
+                rest = host + path_part
+    else:
+        # file:/path、file:C:/path 这类不规范的写法也顺手兼容
+        if re.match(r"^[A-Za-z]:([\\/]|$)", rest):
+            is_windows = True
+        elif re.match(r"^/+[A-Za-z]:([\\/]|$)", rest):
+            is_windows = True
+            rest = rest.lstrip("/")
+        elif rest.startswith("\\\\"):
+            is_unc = True
+            rest = rest.lstrip("\\")
+        # 其余以 / 开头的是 Unix 绝对路径，保持原样
+    rest = urllib.parse.unquote(rest)
+    if is_windows and re.match(r"^[A-Za-z]:", rest):
+        return rest.replace("/", "\\")
+    if is_unc:
+        return "\\\\" + rest.replace("/", "\\").lstrip("\\")
+    return rest
+
+
 def _resolve_apk_target(target: str) -> Path | None:
     """target 以 .apk 结尾（支持 file:// 前缀）时返回本地路径，否则返回 None。"""
     raw = str(target or "").strip()
-    if not raw:
+    if not raw or re.match(r"^https?://", raw, re.I):
         return None
-    path_text = raw
-    if re.match(r"^file://", raw, re.I):
-        parsed = urllib.parse.urlparse(raw)
-        decoded = urllib.parse.unquote(parsed.path)
-        if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
-            path_text = f"//{parsed.netloc}{decoded}"
-        else:
-            path_text = decoded
-        if re.match(r"^/[A-Za-z]:", path_text):
-            path_text = path_text[1:]
+    path_text = _normalize_local_target(raw)
     if not path_text.lower().endswith(".apk"):
         return None
     return Path(path_text).expanduser()
@@ -4371,16 +4427,7 @@ def _maybe_analyze_native(target_text: str) -> dict | None:
     """target 是本地文件且文件头魔数属于 PE / ELF / Mach-O（或损坏的原生候选文件）时走原生体检。"""
     if re.match(r"^https?://", target_text, re.I):
         return None
-    path_text = target_text
-    if re.match(r"^file://", target_text, re.I):
-        parsed = urllib.parse.urlparse(target_text)
-        decoded = urllib.parse.unquote(parsed.path)
-        if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
-            path_text = f"//{parsed.netloc}{decoded}"
-        else:
-            path_text = decoded
-        if re.match(r"^/[A-Za-z]:", path_text):
-            path_text = path_text[1:]
+    path_text = _normalize_local_target(target_text)
     path = Path(path_text).expanduser()
     try:
         if not path.exists() or not path.is_file():
